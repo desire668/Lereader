@@ -11,6 +11,8 @@ struct ScrollReaderView: View {
 
     @State private var content: NSAttributedString?
     @State private var initialOffset = 0
+    /// 排版失败后点「重新排版」时自增，触发 `.task` 重新加载。
+    @State private var retryToken = 0
 
     var body: some View {
         ZStack {
@@ -39,15 +41,35 @@ struct ScrollReaderView: View {
                                    })
                     .id("\(vm.currentChapter)-\(vm.settings.layoutSignature)-\(vm.purificationVersion)")
             } else {
-                ProgressView()
-                    .tint(vm.theme.secondaryColor)
+                placeholder
             }
         }
         .task(id: loadKey) { await load() }
     }
 
+    /// 内容未就绪时的占位页：加载中或排版失败。
+    /// 滚动模式下正文视图不存在，占位页必须自带工具栏点击入口，否则无法退出。
+    private var placeholder: some View {
+        let failed = vm.currentChapterState == .failed
+        return ReaderPlaceholderView(theme: vm.theme,
+                                     icon: failed ? "exclamationmark.triangle" : "text.book.closed",
+                                     isLoading: !failed,
+                                     message: vm.chapterErrorText
+                                         ?? (failed ? "这一段没有可显示的正文" : "正在准备本章内容…"),
+                                     primaryTitle: failed ? (vm.document?.format == .remote ? "重新加载" : "重新排版") : nil,
+                                     onPrimary: failed ? retry : nil,
+                                     onTap: toggleChrome)
+    }
+
+    private func retry() {
+        Task {
+            await vm.retryCurrentChapter()
+            retryToken &+= 1
+        }
+    }
+
     private var loadKey: String {
-        "\(vm.currentChapter)-\(vm.settings.layoutSignature)-\(vm.theme.id)-\(vm.purificationVersion)"
+        "\(vm.currentChapter)-\(vm.settings.layoutSignature)-\(vm.theme.id)-\(vm.purificationVersion)-\(retryToken)"
     }
 
     private func load() async {

@@ -37,18 +37,17 @@ struct ReaderPagedView: View {
                                      size: availableSize,
                                      current: AnyView(pageUnit(snapshot)),
                                      incoming: AnyView(incomingView))
-            } else if vm.isLoading {
-                ProgressView()
-                    .tint(vm.theme.secondaryColor)
+                    // 翻页手势只挂在正文页上：占位页没有可翻的页面，
+                    // 手势留在这里只会和占位页自己的点击抢同一次触摸。
+                    .contentShape(Rectangle())
+                    // 高优先级：正文是 UITextView（自带手势），用 highPriority 保证横向拖动
+                    // 始终由翻页手势接管，不会被文本层吞掉。
+                    .highPriorityGesture(dragGesture, including: selectingText ? .none : .all)
             } else {
-                unavailableView
+                placeholder
             }
         }
         .frame(width: availableSize.width, height: availableSize.height)
-        .contentShape(Rectangle())
-        // 高优先级：正文是 UITextView（自带手势），用 highPriority 保证横向拖动
-        // 始终由翻页手势接管，不会被文本层吞掉。
-        .highPriorityGesture(dragGesture, including: selectingText ? .none : .all)
         .onChange(of: vm.currentChapter) { _, _ in
             selectingText = false
             resetTurnState()
@@ -58,30 +57,26 @@ struct ReaderPagedView: View {
         }
     }
 
-    private var unavailableView: some View {
-        VStack(spacing: 14) {
-            Image(systemName: vm.currentChapterState == .failed ? "exclamationmark.triangle" : "text.book.closed")
-                .font(.system(size: 30, weight: .light))
-            Text(vm.chapterErrorText
-                 ?? (vm.currentChapterState == .failed ? "这一段没有可显示的正文" : "正在准备本章内容…"))
-                .font(.system(size: 14))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-            HStack(spacing: 10) {
-                Button(vm.document?.format == .remote ? "重新加载" : "重新排版") {
-                    Task { await vm.retryCurrentChapter() }
-                }
-                .font(.system(size: 13, weight: .medium))
-                if vm.hasNextChapter {
-                    Button("下一章") {
-                        Task { await vm.jumpToChapter(offset: 1) }
-                    }
-                    .font(.system(size: 13, weight: .medium))
-                }
-            }
-            .padding(.top, 2)
-        }
-        .foregroundStyle(vm.theme.secondaryColor)
+    /// 加载中 / 排版失败 / 本章无可显示正文时的占位页。
+    ///
+    /// 占位页没有正文 UITextView，点击必须由占位页自己处理，否则工具栏唤不出来，
+    /// 读者在错误页上没有任何退出路径。
+    @ViewBuilder
+    private var placeholder: some View {
+        let failed = vm.currentChapterState == .failed
+        let loading = vm.isLoading
+        ReaderPlaceholderView(theme: vm.theme,
+                              icon: failed ? "exclamationmark.triangle" : "text.book.closed",
+                              isLoading: loading,
+                              message: vm.chapterErrorText
+                                  ?? (failed ? "这一段没有可显示的正文" : "正在准备本章内容…"),
+                              primaryTitle: loading ? nil : (vm.document?.format == .remote ? "重新加载" : "重新排版"),
+                              onPrimary: loading ? nil : { Task { await vm.retryCurrentChapter() } },
+                              secondaryTitle: (!loading && vm.hasNextChapter) ? "下一章" : nil,
+                              onSecondary: (!loading && vm.hasNextChapter)
+                                  ? { Task { await vm.jumpToChapter(offset: 1) } }
+                                  : nil,
+                              onTap: toggleChrome)
     }
 
     private var incomingView: some View {

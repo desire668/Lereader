@@ -196,7 +196,9 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             let token = inFlightToken
             Logger(subsystem: "com.swiftread.app", category: "PageCurl")
                 .info("programmatic turn: \(current.chapterIndex, privacy: .public)/\(current.pageIndex, privacy: .public) dir=\(direction == .forward ? "fwd" : "rev", privacy: .public)")
-            controller.setViewControllers([host], direction: direction, animated: true)
+            // 之前没有任何可见页（章节排版失败 / 首次加载后占位页消失）：直接落位，
+            // 不要从空白页卷一次。
+            controller.setViewControllers([host], direction: direction, animated: visible != nil)
             // 看门狗：completion 可能不来，超时后释放在途标记并追平一次。
             // 系统正常追上时上面那条分支会先清空标记，这里随即空转。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self, weak controller] in

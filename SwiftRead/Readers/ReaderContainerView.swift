@@ -220,18 +220,7 @@ struct ReaderContainerView: View {
         let contentSize = CGSize(width: size.width,
                                  height: max(120, size.height - insets.top - insets.bottom))
         if vm.isLoading && vm.currentSnapshot == nil {
-            ZStack {
-                Color.clear
-                VStack(spacing: 14) {
-                    ProgressView().tint(vm.theme.secondaryColor)
-                    // 文档还没就绪（远程书在取目录）是「加载」；文档就绪后排版才是「排版」。
-                    Text(vm.document == nil ? "正在加载《\(book.title)》" : "正在排版《\(book.title)》")
-                        .font(.system(size: 13))
-                        .foregroundStyle(vm.theme.secondaryColor)
-                }
-            }
-            .padding(.top, insets.top)
-            .padding(.bottom, insets.bottom)
+            chapterPlaceholder()
         } else if vm.settings.readingMode == .scroll {
             ScrollReaderView(vm: vm,
                              availableSize: contentSize,
@@ -253,27 +242,34 @@ struct ReaderContainerView: View {
             // 仿真翻页：系统 UIPageViewController.pageCurl（Apple Books 同源内核）。
             // 拖动由系统手势负责（无需先唤起工具栏）；点按由页面宿主内的 tap
             // 分发到九宫格，正文与空白区共用同一分发器。
-            PageCurlContainerView(vm: vm,
-                                  availableSize: size,
-                                  contentInsets: insets,
-                                  onNoteRequest: { range, text in
-                                      noteDraft = ReaderNoteDraft(range: range, text: text)
-                                  },
-                                  onPurifyRequest: { text in
-                                      purifyRequest = ReaderPurifyRequest(text: text)
-                                  },
-                                  onSelectionMenuRequest: { text, range, anchor, canAddNote in
-                                      presentSelectionMenu(text: text, range: range, anchor: anchor, canAddNote: canAddNote)
-                                  },
-                                  onSelectionMenuDismiss: {
-                                      if selectionMenu != nil { selectionMenu = nil }
-                                  },
-                                  onImageTap: { preview, _ in
-                                      presentImage(preview)
-                                  },
-                                  onTapAction: { point in
-                                      handleCurlTap(point, size: size)
-                                  })
+            ZStack {
+                PageCurlContainerView(vm: vm,
+                                      availableSize: size,
+                                      contentInsets: insets,
+                                      onNoteRequest: { range, text in
+                                          noteDraft = ReaderNoteDraft(range: range, text: text)
+                                      },
+                                      onPurifyRequest: { text in
+                                          purifyRequest = ReaderPurifyRequest(text: text)
+                                      },
+                                      onSelectionMenuRequest: { text, range, anchor, canAddNote in
+                                          presentSelectionMenu(text: text, range: range, anchor: anchor, canAddNote: canAddNote)
+                                      },
+                                      onSelectionMenuDismiss: {
+                                          if selectionMenu != nil { selectionMenu = nil }
+                                      },
+                                      onImageTap: { preview, _ in
+                                          presentImage(preview)
+                                      },
+                                      onTapAction: { point in
+                                          handleCurlTap(point, size: size)
+                                      })
+                // 没有可显示的页时（章节排版失败 / 首次加载）pageCurl 里没有任何页面，
+                // 宿主 tap 虽然还在，但读者看不到原因、也没有重试入口；这里用占位页接管。
+                if vm.currentSnapshot == nil {
+                    chapterPlaceholder()
+                }
+            }
         } else {
             ReaderPagedView(vm: vm, availableSize: size, contentInsets: insets, onNoteRequest: { range, text in
                 noteDraft = ReaderNoteDraft(range: range, text: text)
@@ -287,6 +283,28 @@ struct ReaderContainerView: View {
                 presentImage(preview)
             })
         }
+    }
+
+    /// 整屏占位页：加载中 / 本章排版失败 / 本章无可显示正文。
+    /// 自带工具栏显隐的点击入口，保证读者停在错误页时仍能退出阅读器。
+    @ViewBuilder
+    private func chapterPlaceholder() -> some View {
+        let loading = vm.isLoading
+        let failed = vm.currentChapterState == .failed
+        ReaderPlaceholderView(theme: vm.theme,
+                              icon: failed ? "exclamationmark.triangle" : "text.book.closed",
+                              isLoading: loading,
+                              message: loading
+                                  // 文档还没就绪（远程书在取目录）是「加载」；文档就绪后排版才是「排版」。
+                                  ? (vm.document == nil ? "正在加载《\(book.title)》" : "正在排版《\(book.title)》")
+                                  : (vm.chapterErrorText ?? (failed ? "这一段没有可显示的正文" : "正在准备本章内容…")),
+                              primaryTitle: loading ? nil : (vm.document?.format == .remote ? "重新加载" : "重新排版"),
+                              onPrimary: loading ? nil : { Task { await vm.retryCurrentChapter() } },
+                              secondaryTitle: (!loading && vm.hasNextChapter) ? "下一章" : nil,
+                              onSecondary: (!loading && vm.hasNextChapter)
+                                  ? { Task { await vm.jumpToChapter(offset: 1) } }
+                                  : nil,
+                              onTap: toggleChrome)
     }
 
     // MARK: - 长按菜单
