@@ -3898,6 +3898,139 @@ struct UnitTests {
             check("并发闸门全部任务完成", String(result.completed), "30")
         }
 
+        // ===== 21. 书海阁适配（分类分隔符 / 属性顺序 / @webjs / 付费）=====
+        print("\n—— 21. 书海阁适配 ——")
+
+        let shgSource = BookSource(id: UUID(), name: "书海阁", group: "书海阁",
+                                   sourceURL: "https://book.washai.net", type: 0,
+                                   enabled: true, enabledExplore: true,
+                                   exploreURL: "", searchURL: "", header: "", comment: "",
+                                   weight: 0, lastUpdateTime: 0, importedAt: Date(),
+                                   collectionName: nil, rawJSON: Data("{}".utf8))
+
+        // 21a. exploreUrl 的 `&&&` 分隔（书源把 8 个分类写在一行）
+        let shgExplore = "玄幻奇幻::https://book.washai.net/book/bookclass.html?c=1&page={{page}}"
+            + "&&&武侠仙侠::https://book.washai.net/book/bookclass.html?c=2&page={{page}}"
+            + "&&&都市言情::https://book.washai.net/book/bookclass.html?c=3&page={{page}}"
+            + "&&&历史军事::https://book.washai.net/book/bookclass.html?c=4&page={{page}}"
+            + "&&&科幻灵异::https://book.washai.net/book/bookclass.html?c=5&page={{page}}"
+            + "&&&游戏竞技::https://book.washai.net/book/bookclass.html?c=6&page={{page}}"
+            + "&&&女生频道::https://book.washai.net/book/bookclass.html?c=7&page={{page}}"
+            + "&&&次元同人::https://book.washai.net/book/bookclass.html?c=8&page={{page}}"
+        let shgCats = LegadoExplore.categories(from: shgExplore, source: shgSource)
+        check("&&& 分隔解析出 8 个分类", "\(shgCats.count)", "8")
+        check("分类顺序与名称", shgCats.map(\.name).joined(separator: ","),
+              "玄幻奇幻,武侠仙侠,都市言情,历史军事,科幻灵异,游戏竞技,女生频道,次元同人")
+        check("每个分类 URL 独立", "\(Set(shgCats.map(\.url)).count)", "8")
+        check("第 8 个分类 URL 正确",
+              shgCats.last?.url ?? "", "https://book.washai.net/book/bookclass.html?c=8&page={{page}}")
+        check("换行分隔仍然有效",
+              "\(LegadoExplore.categories(from: "A::http://a/1\nB::http://a/2", source: shgSource).count)", "2")
+        check("单分类不受影响",
+              "\(LegadoExplore.categories(from: "全部::http://a/list", source: shgSource).count)", "1")
+
+        // 21b. HTML 属性序列化顺序（书源 JS 按 data-page=" 前缀取值的场景）
+        let pagerHTML = #"<div id="indexPager" data-book-id="1" data-page="1" data-page-size="100" data-total="833"></div>"#
+        let pagerDoc = HTMLDocument.parse(pagerHTML)
+        let pagerNode = pagerDoc.select("#indexPager").first
+        check("属性读取 data-page", pagerNode?.attributes["data-page"] ?? "", "1")
+        check("属性读取 data-page-size", pagerNode?.attributes["data-page-size"] ?? "", "100")
+        let serialized = pagerNode?.outerHTML ?? ""
+        check("序列化保留 data-page 值", "\(serialized.contains("data-page=\"1\""))", "true")
+        // 关键：data-page=" 不能先命中 data-page-size（顺序必须与原文一致）
+        if let range = serialized.range(of: "data-page=\"") {
+            let value = serialized[range.upperBound...].prefix(3)
+            check("data-page 前缀不被 data-page-size 抢占", String(value), "1\" ")
+        } else {
+            check("data-page 前缀不被 data-page-size 抢占", "missing", "1\" ")
+        }
+        let order = pagerNode?.attributeOrder ?? []
+        check("属性顺序按原文记录", order.first ?? "", "id")
+        check("data-page 在 data-page-size 之前",
+              "\((order.firstIndex(of: "data-page") ?? 99) < (order.firstIndex(of: "data-page-size") ?? 99))", "true")
+
+        // 21c. @webjs 识别
+        check("@webjs 规则识别", BookSourceService.webJSBody("@webjs:(function(){return 1})()") ?? "nil",
+              "(function(){return 1})()")
+        check("普通选择器不误判", BookSourceService.webJSBody("#bookDesc@text") ?? "nil", "nil")
+        check("@js 不被当成 @webjs", BookSourceService.webJSBody("@js:1+1") ?? "nil", "nil")
+        check("大小写不敏感", BookSourceService.webJSBody("@WebJS:1") ?? "nil", "1")
+
+        // 21d. 付费章节识别
+        check("付费提示识别", "\(BookSourceService.isPaidChapterMarker("【本章为付费章节，本书源无法免费取得正文】"))", "true")
+        check("正常正文不误判", "\(BookSourceService.isPaidChapterMarker("萧炎望着天空，心中想着下一步该怎么走。"))", "false")
+        check("长正文含付费字样不误判",
+              "\(BookSourceService.isPaidChapterMarker(String(repeating: "正文内容", count: 60) + "付费章节"))", "false")
+        check("VIP 章节提示识别", "\(BookSourceService.isPaidChapterMarker("VIP章节"))", "true")
+
+        // 21e. JsonPath 桥（Packages.com.jayway.jsonpath.JsonPath.read 的底层）
+        let ldJSON = #"{"@type":"Book","author":{"name":"林小翰"},"description":"这是真简介"}"#
+        let ldData = ldJSON.data(using: .utf8)!
+        let ldRoot = try! JSONSerialization.jsonObject(with: ldData, options: [.fragmentsAllowed])
+        check("JsonPath 取 description",
+              LegadoJSONPath.values("$.description", in: ldRoot).first as? String ?? "", "这是真简介")
+        check("JsonPath 取嵌套 author.name",
+              LegadoJSONPath.values("$.author.name", in: ldRoot).first as? String ?? "", "林小翰")
+        check("JsonPath 取不存在的字段", "\(LegadoJSONPath.values("$.nope", in: ldRoot).count)", "0")
+
+        // 21f. 详情页真实选择器（书海阁 ruleBookInfo）
+        let shgDetail = """
+        <h1 id="bookName">测试书名</h1>
+        <a id="bookAuthor">测试作者</a>
+        <img id="bookCoverImg" src="/localPic/a.jpg"/>
+        <a id="allIndexLink" href="/book/indexList-123.html">目录</a>
+        <a id="lastIndexLink">第10章 终章 [免费]</a>
+        <a id="bookCatBadge">玄幻奇幻</a>
+        <em id="bookWordCount">100万字</em>
+        """
+        let shgDoc = HTMLDocument.parse(shgDetail)
+        let shgCtx = LegadoRuleContext(source: shgSource, baseURL: URL(string: "https://book.washai.net/book/1.html"))
+        check("详情 name 选择器", LegadoRuleEngine.value("#bookName@text", in: shgDoc, context: shgCtx), "测试书名")
+        check("详情 author 选择器", LegadoRuleEngine.value("#bookAuthor@text", in: shgDoc, context: shgCtx), "测试作者")
+        check("详情 tocUrl 选择器",
+              LegadoRuleEngine.value("#allIndexLink@href", in: shgDoc, context: shgCtx), "/book/indexList-123.html")
+        check("详情 lastChapter 去 [免费] 标记",
+              LegadoRuleEngine.applyRegex("第10章 终章 [免费]", pattern: #"\s*\[[^\]]*\]$"#, replacement: ""),
+              "第10章 终章")
+        // 封面相对路径由服务层 resolve(coverRaw, base:) 补全，规则层只取原值。
+        let rawCover = LegadoRuleEngine.value("#bookCoverImg@src", in: shgDoc, context: shgCtx)
+        check("封面原始值取出", rawCover, "/localPic/a.jpg")
+        check("封面相对路径可补全",
+              BookSourceService.shared.resolve(rawCover, base: URL(string: "https://book.washai.net/book/1.html")),
+              "https://book.washai.net/localPic/a.jpg")
+
+        // 21g. 目录分页 JS（data-page 驱动的下一页地址）
+        let pagerPage1 = #"<div class="indexPager" id="indexPager" data-book-id="123" data-page="1" data-page-size="100" data-total="833"><span class="pgInfo">第1/9页</span></div>"#
+        let pagerDoc1 = HTMLDocument.parse(pagerPage1)
+        let nextRule = """
+        <js>var s = String(src);
+        var i = s.indexOf('indexPager');
+        var blk = i < 0 ? '' : s.substring(i, i + 400);
+        function attr(name) {
+          var key = 'data-' + name + '="';
+          var a = blk.indexOf(key);
+          if (a < 0) return '';
+          var z = blk.indexOf('"', a + key.length);
+          return blk.substring(a + key.length, z);
+        }
+        var page = parseInt(attr('page') || '0');
+        var size = parseInt(attr('page-size') || '0');
+        var total = parseInt(attr('total') || '0');
+        var bid = attr('book-id');
+        var out = '';
+        if (page > 0 && size > 0 && total > 0 && bid && page * size < total) {
+          out = '/book/indexList/' + bid + '/' + (page + 1) + '.html';
+        }
+        result = out;</js>
+        """
+        let nextValues = LegadoRuleEngine.values(nextRule, in: pagerDoc1, context: shgCtx)
+        check("目录下一页地址生成", nextValues.first ?? "nil", "/book/indexList/123/2.html")
+        // 末页（page*size >= total）不再给下一页
+        let lastPageHTML = #"<div class="indexPager" id="indexPager" data-book-id="123" data-page="9" data-page-size="100" data-total="833"></div>"#
+        let lastDoc = HTMLDocument.parse(lastPageHTML)
+        check("末页不再返回下一页",
+              "\(LegadoRuleEngine.values(nextRule, in: lastDoc, context: shgCtx).count)", "0")
+
         print("\n结果：\(passed) 通过，\(failed) 失败")
         exit(failed == 0 ? 0 : 1)
     }

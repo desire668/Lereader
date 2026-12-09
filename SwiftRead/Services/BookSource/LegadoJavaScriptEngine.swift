@@ -221,7 +221,30 @@ final class LegadoJavaScriptEngine {
         Packages.java.lang = Packages.java.lang || {};
         Packages.java.lang.String = String;
         Packages.java.lang.System = { currentTimeMillis: function () { return Date.now(); } };
+        // JsonPath：书源常用 `Packages.com.jayway.jsonpath.JsonPath.read(json, '$.x')`
+        // 从 JSON 字符串里取值（书海阁的简介规则靠它读 ld+json）。
+        // 必须挂到 globalThis 上：后续 LegadoJavaRuntime 的 prelude 会用 globalThis.Packages
+        // 重建命名空间，用局部 `var Packages` 赋值会被遮蔽掉。
+        globalThis.Packages = Packages;
+        Packages.com = Packages.com || {};
+        Packages.com.jayway = Packages.com.jayway || {};
+        Packages.com.jayway.jsonpath = Packages.com.jayway.jsonpath || {};
+        Packages.com.jayway.jsonpath.JsonPath = {
+            read: function (jsonText, path) {
+                if (typeof java.__jsonpath !== 'function') { return null; }
+                var value = java.__jsonpath(String(jsonText), String(path));
+                return (value === undefined) ? null : value;
+            }
+        };
+        globalThis.com = globalThis.com || {};
+        globalThis.com.jayway = Packages.com.jayway;
         var java = (typeof java === 'undefined') ? {} : java;
+        // 合并原生桥（ajax / getString / __jsonpath 等）：放在 runtime 建命名空间之前，
+        // 既保留原生实现，又不覆盖 java.lang / java.nio 等包。
+        if (typeof __javaBridge !== 'undefined' && __javaBridge) {
+            for (var __k in __javaBridge) { java[__k] = __javaBridge[__k]; }
+        }
+        globalThis.java = java;
         java.util = java.util || Packages.java.util;
         java.lang = java.lang || Packages.java.lang;
         // 书源变量：由原生 BookSourceVariableStore 提供，跨 JSContext / App 重启保持。
@@ -385,6 +408,24 @@ final class LegadoJavaScriptEngine {
             let doc = HTMLDocument.parse(self.inputProxy(js))
             return doc.select(selector).map(\.textContent).joined()
         }
+        // JsonPath 桥：`Packages.com.jayway.jsonpath.JsonPath.read(json, path)`。
+        // 返回 JSON 编码的值（字符串带引号，对象/数组为 JSON），由 JS 侧原样转交；
+        // 取不到时返回 NSNull 让 JS 得到 null。
+        let jsonPathRead: @convention(block) (String, String) -> Any = { jsonText, path in
+            guard let data = jsonText.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+                return NSNull()
+            }
+            let values = LegadoJSONPath.values(path, in: root)
+            guard let first = values.first else { return NSNull() }
+            if let string = first as? String { return string }
+            if JSONSerialization.isValidJSONObject(first),
+               let encoded = try? JSONSerialization.data(withJSONObject: first),
+               let text = String(data: encoded, encoding: .utf8) {
+                return text
+            }
+            return LegadoJSONPath.stringify(first) ?? NSNull()
+        }
 
         java?.setObject(ajax, forKeyedSubscript: "ajax" as NSString)
         java?.setObject(base64Decode, forKeyedSubscript: "base64Decode" as NSString)
@@ -393,7 +434,10 @@ final class LegadoJavaScriptEngine {
         java?.setObject(md5, forKeyedSubscript: "md5Encode" as NSString)
         java?.setObject(html2Text, forKeyedSubscript: "htmlFormat" as NSString)
         java?.setObject(getString, forKeyedSubscript: "getString" as NSString)
-        js.setObject(java, forKeyedSubscript: "java" as NSString)
+        java?.setObject(jsonPathRead, forKeyedSubscript: "__jsonpath" as NSString)
+        // 桥对象先放进 `__javaBridge` 暂存：installPolyfills 会把它合并进 globalThis.java，
+        // 直接 setObject("java") 会覆盖 LegadoJavaRuntime 后续建立的 java 命名空间。
+        js.setObject(java, forKeyedSubscript: "__javaBridge" as NSString)
     }
 
     private func inputProxy(_ js: JSContext) -> String {

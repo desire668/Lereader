@@ -100,6 +100,10 @@ enum BookSourceServiceError: LocalizedError {
     case ruleFailed(String)
     case emptyResult
     case unsupported(String)
+    /// 书源返回「需要购买 / VIP」标记：不是解析失败，必须单独提示，也不能重试。
+    case paidChapter
+    /// 需要网页上下文（@webjs）但当前环境不可用。
+    case webContextUnavailable(String)
 
     var errorDescription: String? {
         switch self {
@@ -109,6 +113,8 @@ enum BookSourceServiceError: LocalizedError {
         case .ruleFailed(let m): return "书源规则执行失败：\(m)"
         case .emptyResult: return "没有获取到内容，可能是规则不匹配或站点结构已变化"
         case .unsupported(let m): return m
+        case .paidChapter: return "本章为付费章节，该书源无法免费取得正文"
+        case .webContextUnavailable(let m): return m
         }
     }
 }
@@ -894,6 +900,18 @@ final class BookSourceService {
         let rule = source.ruleDictionary("ruleContent")
         let contentRule = rule["content"] ?? ""
         guard !contentRule.isEmpty else { throw BookSourceServiceError.noContentRule }
+
+        // `@webjs:` 规则必须先在章节页的网页上下文里跑脚本（取阅读凭证 + 请求正文），
+        // 普通 HTTP 请求无法替代：书海阁的 queryReadPage 要求页面上下文里 renew 出的
+        // Cookie 与 X-Browser-Token，直连一律 400。
+        if let webCode = Self.webJSBody(contentRule) {
+            return try await webJSContent(code: webCode,
+                                          chapter: chapter,
+                                          book: book,
+                                          source: source,
+                                          rule: rule)
+        }
+
         guard !chapter.url.isEmpty,
               let spec = prepareRequest(chapter.url, source: source, base: chapter.requestSpec) else {
             throw BookSourceServiceError.ruleFailed("章节地址为空")
@@ -963,6 +981,100 @@ final class BookSourceService {
             if !value.isEmpty { title = value }
         }
         return RemoteChapterContent(title: title, text: normalizeContent(text))
+    }
+
+    // MARK: - 网页上下文正文（@webjs）
+
+    /// 识别 `@webjs:` 规则体。阅读 Max 用 `@webjs:`，部分书源写 `@webJs:`，都按小写匹配。
+    static func webJSBody(_ rule: String) -> String? {
+        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("@webjs:") else { return nil }
+        return String(trimmed.dropFirst("@webjs:".count))
+    }
+
+    /// 在章节页的网页上下文里执行规则脚本，把结果转成正文。
+    ///
+    /// 与普通正文链路的分工：
+    /// - 页面加载、Cookie、renew 换证、取正文接口全部由书源脚本自己完成（不改写规则）；
+    /// - 这里只负责把脚本结果（HTML / 纯文本 / 付费标记）翻译成 `RemoteChapterContent`；
+    /// - 脚本返回空串时按「获取失败」抛出，不落缓存，重进本章可重试。
+    private func webJSContent(code: String,
+                              chapter: RemoteChapter,
+                              book: RemoteBook,
+                              source: BookSource,
+                              rule: [String: String]) async throws -> RemoteChapterContent {
+        #if canImport(WebKit)
+        guard !chapter.url.isEmpty else { throw BookSourceServiceError.ruleFailed("章节地址为空") }
+        let pageURL = resolve(chapter.url, base: URL(string: source.sourceURL))
+        let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
+
+        let output: String
+        do {
+            output = try await WebJSExecutionService.shared.run(code: code,
+                                                               pageURL: pageURL,
+                                                               referer: referer,
+                                                               timeout: TimeInterval(BookSourceRuntime.shared.contentTimeout))
+        } catch {
+            throw BookSourceServiceError.ruleFailed(error.localizedDescription)
+        }
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 脚本用空串表示「没取到」：按失败处理，交给阅读器提示并允许重试。
+        guard !trimmed.isEmpty else { throw BookSourceServiceError.emptyResult }
+        // 付费标记：书源脚本会返回一句固定提示文字，不能当成正文展示。
+        if Self.isPaidChapterMarker(trimmed) {
+            throw BookSourceServiceError.paidChapter
+        }
+
+        // 脚本返回的可能是 HTML 片段（contentHtml）或纯文本，按是否含标签分流。
+        let text: String
+        if trimmed.contains("<") && trimmed.contains(">") {
+            text = HTMLDocument.parse(trimmed).root.plainTextValue
+        } else {
+            text = HTMLEntity.decode(trimmed)
+        }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw BookSourceServiceError.emptyResult
+        }
+
+        var title = chapter.name
+        // 书源若另配了 title 规则，取章节页 DOM 求值；没配就沿用目录里的标题，
+        // 不为一个标题再发一次网络请求。
+        if let titleRule = rule["title"], !titleRule.isEmpty,
+           let pageDocument = await cachedChapterDocument(pageURL, source: source) {
+            let context = LegadoRuleContext(source: source, baseURL: URL(string: pageURL),
+                                            book: ["name": book.name, "author": book.author,
+                                                   "bookUrl": book.bookURL, "origin": book.bookURL],
+                                            chapter: ["title": chapter.name, "url": chapter.url])
+            let value = LegadoRuleEngine.value(titleRule, in: pageDocument, context: context)
+            if !value.isEmpty { title = value }
+        }
+        return RemoteChapterContent(title: title, text: normalizeContent(text))
+        #else
+        throw BookSourceServiceError.webContextUnavailable("当前环境不支持网页上下文规则（@webjs）")
+        #endif
+    }
+
+    /// 付费章节提示文字判定（书源脚本返回的固定文案，不是正文）。
+    static func isPaidChapterMarker(_ text: String) -> Bool {
+        let compact = text.replacingOccurrences(of: " ", with: "")
+        guard compact.count <= 80 else { return false }
+        let markers = ["付费章节", "本章为付费", "需要购买", "VIP章节", "订阅本章", "无法免费取得"]
+        return markers.contains { compact.contains($0) }
+    }
+
+    /// 章节页的 DOM（供 @webjs 规则里的 title 等选择器使用）。
+    /// 取不到时返回 nil，正文不受影响。
+    private func cachedChapterDocument(_ url: String, source: BookSource) async -> HTMLDocument? {
+        guard let response = try? await fetchPage(url: url,
+                                                  method: "GET",
+                                                  body: nil,
+                                                  charset: nil,
+                                                  extraHeaders: [:],
+                                                  source: source,
+                                                  referer: nil,
+                                                  timeout: 12) else { return nil }
+        return HTMLDocument.parse(response.text)
     }
 
     /// 把分页规则解析成一组请求：

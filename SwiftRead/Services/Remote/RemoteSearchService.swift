@@ -72,6 +72,8 @@ enum SearchSourceFailure: String, Sendable {
         if let service = error as? BookSourceServiceError {
             switch service {
             case .emptyResult: return .empty
+            case .paidChapter: return .rule
+            case .webContextUnavailable: return .rule
             case .noSearchRule, .noExploreRule, .noContentRule, .ruleFailed, .unsupported:
                 return .rule
             }

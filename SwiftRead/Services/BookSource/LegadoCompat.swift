@@ -162,7 +162,12 @@ enum LegadoExplore {
 
     private static func parseLineCategories(_ raw: String, source: BookSource) -> [BookSourceCategory] {
         var items: [BookSourceCategory] = []
-        for line in raw.components(separatedBy: .newlines) {
+        // 阅读 3.0 的 exploreUrl 支持两种分隔：换行，以及单行内的 `&&&`。
+        // 书海阁等书源把全部分类写在一行用 `&&&` 串起来，只按换行切会退化成 1 个分类
+        //（第一段的 `::` 之后全是 URL，后续分类被吞进同一个地址）。
+        let lines = raw.replacingOccurrences(of: "&&&", with: "\n")
+            .components(separatedBy: .newlines)
+        for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             let parts = trimmed.components(separatedBy: "::")

@@ -43,6 +43,7 @@ cp "$ROOT/SwiftRead/Services/"{ReaderPerformanceSettings,ReaderPerformanceStore}
 cp "$ROOT/SwiftRead/Models/"{Book,ReadingProgress,ReplacementRule,PageContent}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/"{BookFilePathSafety,LibraryStore}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/HTMLEntity.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/WebJSExecutionService.swift" "$WORK/"
 cp "$ROOT/tools/source-compat/tests/BookFileStoreTestStub.swift" "$WORK/"
 cp "$ROOT/tools/source-compat/tests/UnitTests.swift" "$WORK/"
 

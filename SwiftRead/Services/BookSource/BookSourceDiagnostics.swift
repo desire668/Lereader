@@ -483,10 +483,13 @@ final class BookSourceDiagnostics: ObservableObject {
             switch service {
             case .noExploreRule, .noSearchRule, .noContentRule:
                 return "unsupported"
-            case .unsupported:
+            case .unsupported, .webContextUnavailable:
                 return "unsupported"
             case .emptyResult:
                 return "engine"
+            case .paidChapter:
+                // 付费章节不是故障：单独归类，避免被当成书源解析失败。
+                return "paid"
             case .ruleFailed(let message):
                 let lower = message.lowercased()
                 if lower.contains("超时") { return "timeout" }

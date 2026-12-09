@@ -8,6 +8,13 @@ import Foundation
 final class HTMLNode {
     let tag: String
     var attributes: [String: String]
+    /// 属性出现顺序（原始 HTML 顺序）。
+    ///
+    /// 序列化 `outerHTML` 时必须按这个顺序输出：字典本身无序，随意输出会让
+    /// `data-page` / `data-page-size` 这类「前缀相同」的属性互换位置，而书源 JS
+    /// 常用 `indexOf('data-page="')` + 固定窗口截取，顺序一变就取错值（书海阁
+    /// 目录分页拿不到 data-page 就是这样挂的）。
+    var attributeOrder: [String] = []
     var children: [HTMLNode] = []
     weak var parent: HTMLNode?
     /// 文本节点内容（tag == "#text"）
@@ -16,6 +23,13 @@ final class HTMLNode {
     init(tag: String, attributes: [String: String] = [:]) {
         self.tag = tag
         self.attributes = attributes
+        self.attributeOrder = attributes.keys.sorted()
+    }
+
+    /// 按原始顺序设置属性（解析器使用）。
+    func setAttribute(_ name: String, _ value: String) {
+        if attributes[name] == nil { attributeOrder.append(name) }
+        attributes[name] = value
     }
 
     var isText: Bool { tag == "#text" }
@@ -74,7 +88,11 @@ final class HTMLNode {
 
     var outerHTML: String {
         if isText { return text }
-        let attrs = attributes.map { " \($0.key)=\"\($0.value)\"" }.joined()
+        // 按原始属性顺序序列化（见 attributeOrder 注释）。
+        let ordered = attributeOrder.isEmpty
+            ? attributes.map { ($0.key, $0.value) }
+            : attributeOrder.compactMap { key in attributes[key].map { (key, $0) } }
+        let attrs = ordered.map { " \($0.0)=\"\($0.1)\"" }.joined()
         let open = "<\(tag)\(attrs)>"
         let close = HTMLDocument.voidTags.contains(tag) ? "" : "</\(tag)>"
         return open + innerHTML + close
@@ -164,8 +182,9 @@ final class HTMLDocument {
             }
             flushText()
             let raw = String(scalars[(index + 1)..<tagEnd])
-            let (tag, attrs, selfClosing) = parseTag(raw)
+            let (tag, attrs, order, selfClosing) = parseTag(raw)
             let node = HTMLNode(tag: tag, attributes: attrs)
+            node.attributeOrder = order
             stack.last?.children.append(node)
             node.parent = stack.last
             index = tagEnd + 1
@@ -219,7 +238,7 @@ final class HTMLDocument {
         return nil
     }
 
-    private func parseTag(_ raw: String) -> (String, [String: String], Bool) {
+    private func parseTag(_ raw: String) -> (String, [String: String], [String], Bool) {
         var content = raw
         var selfClosing = false
         if content.hasSuffix("/") {
@@ -233,6 +252,7 @@ final class HTMLDocument {
             name.append(scanner[i]); i += 1
         }
         var attrs: [String: String] = [:]
+        var order: [String] = []
         while i < scanner.count {
             while i < scanner.count, scanner[i].isWhitespace { i += 1 }
             guard i < scanner.count else { break }
@@ -258,10 +278,13 @@ final class HTMLDocument {
                 }
             }
             if !key.isEmpty {
-                attrs[key.lowercased()] = HTMLDocument.decodeEntities(value)
+                let normalized = key.lowercased()
+                // 重复属性按 HTML 语义保留首次出现的位置与值。
+                if attrs[normalized] == nil { order.append(normalized) }
+                attrs[normalized] = HTMLDocument.decodeEntities(value)
             }
         }
-        return (name.lowercased(), attrs, selfClosing)
+        return (name.lowercased(), attrs, order, selfClosing)
     }
 
     static func decodeEntities(_ text: String) -> String {
