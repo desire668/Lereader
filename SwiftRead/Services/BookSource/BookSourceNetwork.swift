@@ -71,9 +71,14 @@ final class BookSourceNetwork {
         request.timeoutInterval = TimeInterval(timeout ?? BookSourceRuntime.shared.contentTimeout)
 
         var merged = headers
-        // 浏览器 UA 兜底，避免大量站点直接返回 403。
+        // UA 兜底：书源没写 User-Agent 时给一个，避免部分站点直接 403。
+        //
+        // 刻意**不用**完整的 Safari UA（`...Version/17.0 Mobile/15E148 Safari/604.1`）：
+        // 有些站点（墨阁阅读等）会校验「UA 声称是 Safari」与「TLS 指纹不是浏览器」
+        // 的矛盾，一旦不符就对搜索/目录/正文一律返回 429，表现为整站取不到内容。
+        // 用不带浏览器标识的通用 UA，既满足「有 UA」的站点，也不会触发这类判定。
         if merged.keys.first(where: { $0.lowercased() == "user-agent" }) == nil {
-            merged["User-Agent"] = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+            merged["User-Agent"] = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)"
         }
         if let referer, merged.keys.first(where: { $0.lowercased() == "referer" }) == nil {
             merged["Referer"] = referer

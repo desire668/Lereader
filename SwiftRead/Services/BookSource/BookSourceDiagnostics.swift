@@ -490,6 +490,11 @@ final class BookSourceDiagnostics: ObservableObject {
             case .paidChapter:
                 // 付费章节不是故障：单独归类，避免被当成书源解析失败。
                 return "paid"
+            case .rateLimited:
+                // 站点限流是临时状态，单独归类便于提示「稍后重试」。
+                return "rate_limited"
+            case .loginRequired:
+                return "login_required"
             case .ruleFailed(let message):
                 let lower = message.lowercased()
                 if lower.contains("超时") { return "timeout" }

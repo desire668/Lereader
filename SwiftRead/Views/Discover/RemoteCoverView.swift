@@ -12,22 +12,23 @@ struct RemoteCoverView: View {
     @State private var failed = false
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: compact ? 6 : 8, style: .continuous)
-                .fill(Color.primary.opacity(0.06))
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .clipShape(RoundedRectangle(cornerRadius: compact ? 6 : 8, style: .continuous))
-            } else {
-                Image(systemName: failed ? "book.closed" : "photo")
-                    .font(.system(size: compact ? 16 : 22, weight: .light))
-                    .foregroundStyle(.tertiary)
+        // 尺寸由调用方的 frame 决定，图片必须在这里就裁剪到容器内：
+        // 之前 `.fill` 的图片会撑大 ZStack 再整体裁剪，导致封面溢出到相邻行。
+        Color.primary.opacity(0.06)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: failed ? "book.closed" : "photo")
+                        .font(.system(size: compact ? 16 : 22, weight: .light))
+                        .foregroundStyle(.tertiary)
+                }
             }
-        }
-        .clipped()
-        .task(id: urlString) { await load() }
+            .clipShape(RoundedRectangle(cornerRadius: compact ? 6 : 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: compact ? 6 : 8, style: .continuous))
+            .task(id: urlString) { await load() }
     }
 
     private func load() async {

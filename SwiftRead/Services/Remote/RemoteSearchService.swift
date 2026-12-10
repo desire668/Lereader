@@ -73,6 +73,8 @@ enum SearchSourceFailure: String, Sendable {
             switch service {
             case .emptyResult: return .empty
             case .paidChapter: return .rule
+            case .rateLimited: return .blocked
+            case .loginRequired: return .authenticationRequired
             case .webContextUnavailable: return .rule
             case .noSearchRule, .noExploreRule, .noContentRule, .ruleFailed, .unsupported:
                 return .rule

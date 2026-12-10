@@ -90,13 +90,21 @@ actor RemoteChapterCache {
 
     func text(for chapter: RemoteChapter, link: RemoteBookLink) async throws -> String {
         let key = Self.cacheKey(chapter: chapter, link: link)
-        if let cached = memory[key], Date().timeIntervalSince(cached.date) < ttl {
+        // 旧缓存可能存着「限流 / 需登录」提示文案（修复前这类响应会被当成正文落盘）。
+        // 命中这类内容时视为未缓存，丢掉并重新请求，避免用户一直被旧提示挡住。
+        if let cached = memory[key], Date().timeIntervalSince(cached.date) < ttl,
+           !Self.isNonChapterBody(cached.text) {
             return cached.text
         }
         let file = Self.fileURL(key: key, link: link, root: directory)
-        if let disk = Self.readCache(file, ttl: ttl) {
+        if let disk = Self.readCache(file, ttl: ttl), !Self.isNonChapterBody(disk) {
             store(disk, for: key)
             return disk
+        }
+        // 命中的是提示文案：删除该条缓存，走下面的真实请求。
+        if Self.isNonChapterBody(memory[key]?.text ?? "") || Self.isNonChapterBody(Self.readCache(file, ttl: ttl) ?? "") {
+            memory[key] = nil
+            try? FileManager.default.removeItem(at: file)
         }
         if let running = inflight[key] {
             return try await running.value
@@ -220,6 +228,19 @@ actor RemoteChapterCache {
     /// 某章在这本书的缓存目录里的文件名。
     static func fileName(chapterID: String, link: RemoteBookLink) -> String {
         digest(cacheKey(chapterID: chapterID, link: link)) + ".txt"
+    }
+
+    /// 判断一段缓存内容是否是「非正文提示」（限流 / 需登录 / 待补章）。
+    ///
+    /// 这类文案在修复前会被当成正文写进缓存。读取时识别出来并当作未命中，
+    /// 让用户能重新拿到真实正文，而不必手动清缓存。
+    static func isNonChapterBody(_ text: String) -> Bool {
+        do {
+            try BookSourceService.throwIfNotChapterBody(text, json: nil)
+            return false
+        } catch {
+            return true
+        }
     }
 
     private static func digest(_ text: String) -> String {

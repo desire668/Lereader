@@ -102,6 +102,10 @@ enum BookSourceServiceError: LocalizedError {
     case unsupported(String)
     /// 书源返回「需要购买 / VIP」标记：不是解析失败，必须单独提示，也不能重试。
     case paidChapter
+    /// 站点限流（如「阅读速度过快」）：稍等可自动恢复，不能当成正文，也不能当成永久失败。
+    case rateLimited(retryAfter: Int?)
+    /// 章节需要登录才能阅读。
+    case loginRequired
     /// 需要网页上下文（@webjs）但当前环境不可用。
     case webContextUnavailable(String)
 
@@ -114,6 +118,13 @@ enum BookSourceServiceError: LocalizedError {
         case .emptyResult: return "没有获取到内容，可能是规则不匹配或站点结构已变化"
         case .unsupported(let m): return m
         case .paidChapter: return "本章为付费章节，该书源无法免费取得正文"
+        case .rateLimited(let retryAfter):
+            if let retryAfter, retryAfter > 0 {
+                let minutes = max(1, Int((Double(retryAfter) / 60.0).rounded(.up)))
+                return "站点限流：阅读速度过快，约 \(minutes) 分钟后可继续阅读本章"
+            }
+            return "站点限流：阅读速度过快，请稍后重试本章"
+        case .loginRequired: return "本章需要登录该书源站点后才能阅读"
         case .webContextUnavailable(let m): return m
         }
     }
@@ -741,6 +752,8 @@ final class BookSourceService {
         guard !listRule.isEmpty else { return ([], .noRule) }
         let nameRule = rule["chapterName"] ?? "text"
         let urlRule = rule["chapterUrl"] ?? "href"
+        // 分卷目录的卷标题标记（如墨阁的 `$.isVolume`）：命中即跳过，避免卷名被当成章节。
+        let volumeRule = (rule["isVolume"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let context = LegadoRuleContext(source: source, baseURL: base,
                                         book: ["name": book.name, "author": book.author,
                                                "bookUrl": book.bookURL, "origin": book.bookURL])
@@ -779,7 +792,8 @@ final class BookSourceService {
             for item in items {
                 if let chapter = makeChapter(fromJSON: item, nameRule: nameRule, urlRule: urlRule,
                                              context: context, base: base,
-                                             fallbackURL: book.bookURL) {
+                                             fallbackURL: book.bookURL,
+                                             volumeRule: volumeRule) {
                     chapters.append(chapter)
                 }
             }
@@ -800,14 +814,16 @@ final class BookSourceService {
                 guard let data = fragment.data(using: .utf8) else { continue }
                 if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                     if let chapter = makeChapter(fromJSON: object, nameRule: nameRule, urlRule: urlRule,
-                                                 context: context, base: base) {
+                                                 context: context, base: base,
+                                                 volumeRule: volumeRule) {
                         objectChapters.append(chapter)
                     }
                 } else if let array = try? JSONSerialization.jsonObject(with: data) as? [Any] {
                     for element in array {
                         guard let dict = element as? [String: Any] else { continue }
                         if let chapter = makeChapter(fromJSON: dict, nameRule: nameRule, urlRule: urlRule,
-                                                     context: context, base: base) {
+                                                     context: context, base: base,
+                                                     volumeRule: volumeRule) {
                             objectChapters.append(chapter)
                         }
                     }
@@ -846,12 +862,23 @@ final class BookSourceService {
                      urlRule: String,
                      context: LegadoRuleContext,
                      base: URL,
-                     fallbackURL: String = "") -> RemoteChapter? {
+                     fallbackURL: String = "",
+                     volumeRule: String? = nil) -> RemoteChapter? {
         let name = jsonFieldValue(nameRule, item: item, context: context)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
         var rawURL = jsonFieldValue(urlRule, item: item, context: context)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 卷标题（分卷目录里的「第一卷：xxx」）不是章节：书源用 isVolume 标记，
+        // 这类条目没有自己的正文地址。必须整条跳过，不能回退成书页地址——
+        // 否则阅读页会拿详情页去套正文规则，显示「没有获取到内容」。
+        if let volumeRule, !volumeRule.isEmpty,
+           isTruthy(jsonFieldValue(volumeRule, item: item, context: context)) {
+            return nil
+        }
+        if rawURL.isEmpty, isVolumeLikeItem(item, name: name) { return nil }
+
         // 单页型书源（优质粉鲍等短剧集）：列表只有占位项、无 chapterUrl 规则，
         // 章节地址回退到书页本身。
         if rawURL.isEmpty { rawURL = fallbackURL }
@@ -862,6 +889,40 @@ final class BookSourceService {
         }
         let needsSpec = spec.method != "GET" || spec.body != nil || !spec.headers.isEmpty
         return RemoteChapter(name: name, url: spec.url, requestSpec: needsSpec ? spec : nil)
+    }
+
+    /// 书源用 `true` / `1` / `"true"` 等标记的布尔字段。
+    private func isTruthy(_ value: String) -> Bool {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["true", "1", "yes", "y", "是"].contains(lower)
+    }
+
+    /// 没有 `isVolume` 规则时，按条目字段与名称兜底识别卷标题。
+    ///
+    /// 只在「确实没有章节地址」时才调用，因此不会误伤正常的单页型书源：
+    /// 那些书源的列表项同样没有地址，但名称不是卷名样式，且通常带正文标记。
+    private func isVolumeLikeItem(_ item: Any, name: String) -> Bool {
+        guard let dict = item as? [String: Any] else { return false }
+        // 站点常见的卷标记字段
+        for key in ["isVolume", "volume", "isVolumeTitle"] {
+            if let flag = dict[key] as? Bool, flag { return true }
+            if let text = dict[key] as? String, isTruthy(text) { return true }
+            if let number = dict[key] as? NSNumber, number.boolValue { return true }
+        }
+        // 站点把卷条目的 kind 标成 volume（本条目 no=0、url 为空）
+        if let kind = dict["kind"] as? String, kind.lowercased().contains("volume") { return true }
+        // 名称样式兜底：以「第X卷」开头、且**不含章节正文标识**。
+        // 只靠名字太容易误伤（有书把第一章叫「第一卷 风起」），所以还要求
+        // 条目自身缺少章节常见字段（no / url / readable / wordCount 全无）。
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        let looksLikeVolumeTitle = trimmed.hasPrefix("第") && trimmed.contains("卷") && trimmed.count <= 24
+        guard looksLikeVolumeTitle else { return false }
+        let hasChapterFields = dict.keys.contains { key in
+            ["no", "url", "readable", "wordCount", "wordcount", "index"].contains(key.lowercased())
+        }
+        // 有章节字段但没有 url，说明是站点自己的结构差异，交给上层按空地址跳过即可，
+        // 不能凭名字判定成卷，避免误删真实章节。
+        return !hasChapterFields
     }
 
     /// 下一页目录请求：JSON 路径直接给出地址数组，其余交给 pageRequests。
@@ -934,6 +995,10 @@ final class BookSourceService {
         // 正文响应也可能是 JSON（松鹤阅读的章节接口），模板 `{{$.data...}}` 需要对象根。
         let contentJSON = Self.jsonValue(from: response.text)
         var text = extractContentText(contentRule, document: document, json: contentJSON, context: context)
+        // 有些站点在「限流 / 需登录 / 正在补章」时仍返回 200，并把提示文案塞进正文字段
+        //（墨阁阅读的 `$.text` 就是这样）。这类文案不是正文：必须在落缓存前拦掉，
+        // 否则用户看到的是「阅读速度过快」而不是小说内容，且会被当成正常正文缓存下来。
+        try Self.throwIfNotChapterBody(text, json: contentJSON)
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw BookSourceServiceError.emptyResult
         }
@@ -1061,6 +1126,50 @@ final class BookSourceService {
         guard compact.count <= 80 else { return false }
         let markers = ["付费章节", "本章为付费", "需要购买", "VIP章节", "订阅本章", "无法免费取得"]
         return markers.contains { compact.contains($0) }
+    }
+
+    /// 正文接口返回「非正文提示」时抛出对应的语义化错误。
+    ///
+    /// 部分站点（墨阁阅读等）在限流、未登录、章节待补时依然返回 HTTP 200，
+    /// 并把提示文案放进正文同样的字段里。`$.text` 这类规则会「成功」取到这段话，
+    /// 于是阅读页显示「阅读速度过快 / 本章暂时锁定」而不是小说。
+    /// 这里按**站点自带的语义字段**优先判定，再退回文案特征，避免误伤正常正文：
+    /// - JSON 里 `paceLimited` / `transient` + `code` 这类结构化标记；
+    /// - 文案仅在「很短 + 命中强特征词」时才认定（正常章节不会这么短）。
+    static func throwIfNotChapterBody(_ text: String, json: Any?) throws {
+        let compact = text.replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // 长文本一律当正文放过：限流/登录提示都只有一两百字，真实章节远长于此。
+        guard compact.count <= 400 else { return }
+
+        // 1) 结构化标记（最可靠）
+        if let dict = json as? [String: Any] {
+            let code = (dict["code"] as? String) ?? ""
+            let paceLimited = (dict["paceLimited"] as? Bool) ?? false
+            if paceLimited || code.hasPrefix("pace_") {
+                let retry = (dict["retryAfter"] as? NSNumber)?.intValue
+                    ?? (dict["retryAfter"] as? Int)
+                throw BookSourceServiceError.rateLimited(retryAfter: retry)
+            }
+            if code == "need_login" || code == "login_required" || code == "needLogin" {
+                throw BookSourceServiceError.loginRequired
+            }
+            if code == "content_unavailable" || code == "chapter_unavailable" {
+                // 站点自己说「这一章还在补」：属于临时性失败，按限流同类的可重试错误处理。
+                throw BookSourceServiceError.rateLimited(retryAfter: (dict["retryAfter"] as? NSNumber)?.intValue)
+            }
+        }
+
+        // 2) 文案特征（站点没有结构化字段时的兜底）
+        let rateMarkers = ["阅读速度过快", "pace_visitor", "请等待约", "稍后刷新本章", "正在补，还没拿到可读正文"]
+        if rateMarkers.contains(where: { compact.contains($0) }) {
+            throw BookSourceServiceError.rateLimited(retryAfter: nil)
+        }
+        let loginMarkers = ["本章暂时锁定", "登录后即可继续读", "需要登录后阅读", "请先登录"]
+        if loginMarkers.contains(where: { compact.contains($0) }) {
+            throw BookSourceServiceError.loginRequired
+        }
     }
 
     /// 章节页的 DOM（供 @webjs 规则里的 title 等选择器使用）。
@@ -1431,9 +1540,9 @@ final class BookSourceService {
             }
             let context = LegadoRuleContext(source: source, baseURL: URL(string: source.sourceURL))
             let text = LegadoJavaScriptEngine.shared.evaluate(code, result: "", context: context).first ?? ""
-            return parseHeaders(text)
+            return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(text), source: source)
         }
-        return parseHeaders(raw)
+        return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(raw), source: source)
     }
 
     /// 把书源里的地址变成一次真实请求：展开模板 → 展开分页 → 解析 `,{...}` 选项 → 补全相对地址。
