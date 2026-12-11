@@ -48,6 +48,10 @@ final class SearchPerfProbe {
 /// 独立的 Tab 页面，不是发现页的子页：搜索范围默认「全部已启用书源」，
 /// 从某个书源页进入时由 `TabRouter` 带着书源上下文切过来，范围自动锁定该书源。
 ///
+/// 页面结构固定为三段：顶部搜索框（固定，不随结果滚动）+ 搜索历史 + 搜索结果。
+/// 搜索范围、置顶站点类型、精确搜索这三项设置收在搜索框右侧「+」弹出的半屏面板里，
+/// 搜索历史不进面板 —— 它是这个页面上的内容。
+///
 /// 搜索执行全部复用 M15-B：`MultiSourceSearchEngine`（并发、限流、单源失败分类）
 /// + `BookSourceService.search`（规则执行）。本页只负责状态、范围、精确过滤与展示。
 struct GlobalSearchView: View {
@@ -56,8 +60,11 @@ struct GlobalSearchView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var store = BookSourceStore.shared
     @StateObject private var vm = GlobalSearchViewModel()
+    @StateObject private var searchSettings = SearchSettingsStore.shared
+    @StateObject private var history = SearchHistoryStore.shared
 
-    @State private var showScopePicker = false
+    @State private var showSettings = false
+    @State private var historyExpanded = false
     @State private var detail: SearchDetailTarget?
     @FocusState private var inputFocused: Bool
 
@@ -72,7 +79,6 @@ struct GlobalSearchView: View {
     /// 都会触发重渲染——把解析放进渲染路径会让每次 Tab 切换都全量反序列化书源。
     /// 这里只在范围或书源集合真实变化时重算一次。
     @State private var resolution: SearchScopeResolution = SearchScopeResolution()
-    @State private var scopeTitle = "全部书源"
 
     private func refreshScopeResolution() {
         #if DEBUG
@@ -82,7 +88,6 @@ struct GlobalSearchView: View {
         #else
         resolution = SearchScopeResolver.resolve(vm.scope, all: store.sources)
         #endif
-        scopeTitle = SearchScopeResolver.title(for: vm.scope, all: store.sources)
     }
 
     var body: some View {
@@ -94,80 +99,197 @@ struct GlobalSearchView: View {
                 Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    scopeBar
-                    Divider().opacity(0.4)
+                    searchHeader
+                    if !history.keywords.isEmpty {
+                        historySection
+                        Divider().opacity(0.35)
+                    }
                     content
                 }
             }
             .navigationTitle("搜索")
             .navigationBarTitleDisplayMode(.inline)
-            // 底部输入区跟着安全区走：键盘弹出时自动抬到键盘上方，列表高度同步收缩。
-            .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
-            .sheet(item: $detail) { target in
-                RemoteBookDetailView(book: target.book, source: target.source)
-                    .environmentObject(appSettings)
-            }
-            .sheet(isPresented: $showScopePicker) {
-                SearchScopePickerView(sources: store.sources, scope: $vm.scope)
+            .sheet(isPresented: $showSettings) {
+                SearchSettingsSheet(scope: editableScope, sources: store.sources)
                     .environmentObject(appSettings)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+            .sheet(item: $detail) { target in
+                RemoteBookDetailView(book: target.book, source: target.source)
+                    .environmentObject(appSettings)
+            }
             .task {
-                refreshScopeResolution()
                 applyPendingScopeIfNeeded()
+                // 保存的书源可能已被删除：启动时先回收，避免一进来就停在失效范围上。
+                let sanitized = SearchScopeResolver.sanitized(vm.scope, all: store.sources)
+                if sanitized != vm.scope {
+                    vm.scope = sanitized
+                    searchSettings.record(sanitized)
+                }
+                refreshScopeResolution()
             }
             .onChange(of: router.searchScopeRequest) { _, _ in applyPendingScopeIfNeeded() }
             .onChange(of: vm.scope) { _, _ in refreshScopeResolution() }
             .onChange(of: store.sources) { _, _ in
                 // 书源被删除：范围收回「全部书源」，不留一个指向已删除 ID 的选择。
                 let sanitized = SearchScopeResolver.sanitized(vm.scope, all: store.sources)
-                if sanitized != vm.scope { vm.scope = sanitized }
+                if sanitized != vm.scope {
+                    vm.scope = sanitized
+                    searchSettings.record(sanitized)
+                }
                 refreshScopeResolution()
             }
         }
         .tint(accent)
     }
 
-    // MARK: - 顶部：范围 + 精确搜索
+    // MARK: - 顶部：搜索框 + 设置按钮
 
-    private var scopeBar: some View {
+    /// 固定在最上方，不参与下方结果滚动。
+    private var searchHeader: some View {
         HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                // 放大镜同时是提交入口：键盘回车与它走同一个 submit()，
+                // 可搜时提亮成主题色，不可搜时是灰的。
+                Button {
+                    submit()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(vm.canSearch && resolution.isValid ? themeText : Color.secondary)
+                        .frame(width: 20, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!vm.canSearch || !resolution.isValid)
+                .accessibilityLabel("搜索")
+
+                TextField("书名或作者", text: $vm.keyword)
+                    .font(.system(size: 14))
+                    .focused($inputFocused)
+                    .submitLabel(.search)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onSubmit { submit() }
+
+                if !vm.keyword.isEmpty {
+                    Button {
+                        clearInput()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空输入")
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 38)
+            .background(Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
             Button {
                 inputFocused = false
-                showScopePicker = true
+                showSettings = true
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: vm.scope == .allEnabled ? "square.stack.3d.up" : "books.vertical")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Text(scopeTitle)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                }
-                .foregroundStyle(resolution.isValid ? themeText : Color.orange)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background((resolution.isValid ? themeText : Color.orange).opacity(0.12), in: Capsule())
+                Image(systemName: "plus")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(themeText)
+                    .frame(width: 38, height: 38)
+                    .background(themeText.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("搜索范围：\(scopeTitle)，轻点更改")
-
-            Spacer(minLength: 0)
-
-            Toggle(isOn: $vm.exactSearch) {
-                Text("精确搜索")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .fixedSize()
-            .accessibilityLabel("精确搜索，只显示书名或作者与关键词完全一致的结果")
+            .accessibilityLabel("搜索设置")
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - 搜索历史
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text("搜索历史")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button {
+                    historyExpanded = false
+                    history.clear()
+                } label: {
+                    Text("清空")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(themeText)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空搜索历史")
+            }
+
+            historyChips
+
+            if history.keywords.count > SearchHistoryStore.collapsedCount {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { historyExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(historyExpanded ? "收起" : "展开全部 \(history.keywords.count) 条")
+                        Image(systemName: historyExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+    }
+
+    /// 折叠时只排前 8 条；展开后限高滚动，历史再多也不挤压下方结果区域。
+    @ViewBuilder
+    private var historyChips: some View {
+        let keywords = historyExpanded
+            ? history.keywords
+            : Array(history.keywords.prefix(SearchHistoryStore.collapsedCount))
+        let chips = FlowLayout(spacing: 8, lineSpacing: 8) {
+            ForEach(keywords, id: \.self) { keyword in
+                historyChip(keyword)
+            }
+        }
+        if historyExpanded, history.keywords.count > SearchHistoryStore.collapsedCount {
+            ScrollView { chips }
+                .frame(maxHeight: 200)
+        } else {
+            chips
+        }
+    }
+
+    private func historyChip(_ keyword: String) -> some View {
+        Button {
+            rerun(keyword)
+        } label: {
+            Text(keyword)
+                .font(.system(size: 13))
+                .lineLimit(1)
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("重新搜索 \(keyword)")
     }
 
     // MARK: - 中间：结果
@@ -179,7 +301,7 @@ struct GlobalSearchView: View {
                 resultRows
                 failureRows
             }
-            .padding(.bottom, 12)
+            .padding(.bottom, 24)
         }
         .scrollDismissesKeyboard(.immediately)
     }
@@ -210,7 +332,7 @@ struct GlobalSearchView: View {
                             .lineSpacing(2)
                         HStack(spacing: 14) {
                             if vm.scope != .allEnabled {
-                                Button("改用全部书源") { vm.scope = .allEnabled }
+                                Button("改用全部书源") { setScope(.allEnabled) }
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(themeText)
                             }
@@ -237,6 +359,10 @@ struct GlobalSearchView: View {
                 }
             }
         }
+    }
+
+    private var scopeTitle: String {
+        SearchScopeResolver.title(for: vm.scope, all: store.sources)
     }
 
     private var searchingCard: some View {
@@ -392,71 +518,23 @@ struct GlobalSearchView: View {
             .padding(.top, 12)
     }
 
-    // MARK: - 底部：输入区
-
-    private var inputBar: some View {
-        VStack(spacing: 0) {
-            Divider().opacity(0.4)
-            HStack(spacing: 9) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-
-                    TextField("书名或作者", text: $vm.keyword)
-                        .font(.system(size: 14))
-                        .focused($inputFocused)
-                        .submitLabel(.search)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onSubmit { submit() }
-
-                    if !vm.keyword.isEmpty {
-                        Button {
-                            clearInput()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 14))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清空输入")
-                    }
-                }
-                .padding(.horizontal, 11)
-                .frame(height: 38)
-                .background(Color.primary.opacity(0.06),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                Button {
-                    submit()
-                } label: {
-                    Text("搜索")
-                        .font(.system(size: 14, weight: .medium))
-                        .frame(width: 56, height: 38)
-                        .background(vm.canSearch && resolution.isValid ? accent : Color.primary.opacity(0.08),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .foregroundStyle(vm.canSearch && resolution.isValid ? Color.white : Color.secondary)
-                }
-                .buttonStyle(.plain)
-                .disabled(!vm.canSearch || !resolution.isValid)
-                .accessibilityLabel("搜索")
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-        .background(.bar)
-    }
-
     // MARK: - 动作
 
-    /// 键盘 Search 与按钮共用同一个入口，避免两套执行逻辑。
+    /// 键盘 Search、放大镜按钮、点历史重搜共用同一个提交入口，避免多套执行逻辑。
+    /// 历史记录也只在真正走完这里时才写入。
     private func submit() {
         guard vm.canSearch else { return }
         let resolved = resolution
         guard resolved.isValid else { return }
         inputFocused = false
         vm.search(sources: resolved.sources)
+    }
+
+    /// 点历史关键词：填回输入框、收键盘、重新搜索（历史顺序同时被提到最前）。
+    private func rerun(_ keyword: String) {
+        vm.keyword = keyword
+        historyExpanded = false
+        submit()
     }
 
     private func clearInput() {
@@ -471,6 +549,9 @@ struct GlobalSearchView: View {
     }
 
     /// 从书源页跳过来时，把范围预置成那条书源（只做一次）。
+    ///
+    /// 这是导航上下文，不是用户设置：只改这次会话，不写回持久化设置，
+    /// 否则跳一次书源页就会把「默认搜索全部书源」永久改成单源。
     private func applyPendingScopeIfNeeded() {
         guard let request = router.searchScopeRequest else { return }
         vm.scope = .source(request.sourceID)
@@ -479,5 +560,15 @@ struct GlobalSearchView: View {
             try? await Task.sleep(for: .milliseconds(320))
             if router.selection == .search { inputFocused = true }
         }
+    }
+
+    /// 面板里改范围才算「用户设置」：立刻持久化，重启后照此恢复。
+    private var editableScope: Binding<SearchScope> {
+        Binding(get: { vm.scope }, set: { setScope($0) })
+    }
+
+    private func setScope(_ newValue: SearchScope) {
+        vm.scope = newValue
+        searchSettings.record(newValue)
     }
 }

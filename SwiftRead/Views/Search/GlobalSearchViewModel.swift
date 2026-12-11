@@ -3,9 +3,12 @@ import Combine
 
 /// 全局搜索页的展示状态。
 ///
-/// 只负责「这一次搜索」的生命周期：请求代次、增量结果、取消、精确过滤投影。
+/// 只负责「这一次搜索」的生命周期：请求代次、增量结果、取消、精确过滤与置顶排序投影。
 /// 真正的搜索执行（候选筛选、限流、单源失败分类）全部交给 M15-B 的
 /// `MultiSourceSearchEngine`，这里不复制任何书源规则逻辑。
+///
+/// 三项用户设置（搜索范围 / 置顶站点类型 / 精确搜索）都不在这里各自存一份：
+/// 统一读写 `SearchSettingsStore`，搜索页与半屏面板看到的是同一个值。
 @MainActor
 final class GlobalSearchViewModel: ObservableObject {
     enum Phase: Equatable {
@@ -18,14 +21,15 @@ final class GlobalSearchViewModel: ObservableObject {
     // MARK: - 输入与范围
 
     @Published var keyword = ""
-    @Published var exactSearch = false
-    @Published var scope: SearchScope = .allEnabled
+    /// 本次搜索范围。会话内由搜索页维护（面板切换、书源页跳转都会改它），
+    /// 变更后由搜索页写回 `settings`，重启后从这里恢复。
+    @Published var scope: SearchScope
 
     // MARK: - 结果
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var results: [RemoteSearchSourceResult] = []
-    /// 未过滤的原始结果。精确搜索只在这份数据上做投影，不重新发请求。
+    /// 未过滤的原始结果。精确搜索与置顶排序都在这份数据上做投影，不重新发请求。
     @Published private(set) var rawHits: [RemoteSearchHit] = []
     @Published private(set) var summary: MultiSourceSearchSummary?
     @Published private(set) var totalCount = 0
@@ -39,30 +43,55 @@ final class GlobalSearchViewModel: ObservableObject {
     /// 本轮请求实际使用的范围，用于「同词同范围重复提交」去重。
     private var runningScope: SearchScope = .allEnabled
 
+    let settings: SearchSettingsStore
+    /// 本轮结果的书源类型查表，用于展示层的置顶排序。
+    private var kindMap = SourceKindMap()
+
     private let searcher: MultiSourceSearchEngine.Searcher
     private let maxConcurrent: @Sendable () -> Int
 
-    init(searcher: @escaping MultiSourceSearchEngine.Searcher = { source, keyword in
+    init(settings: SearchSettingsStore = .shared,
+         searcher: @escaping MultiSourceSearchEngine.Searcher = { source, keyword in
             try await BookSourceService.shared.search(keyword: keyword, source: source)
         },
          maxConcurrent: @escaping @Sendable () -> Int = { BookSourceRuntime.shared.concurrentThreads }) {
+        self.settings = settings
+        self.scope = settings.savedScope
         self.searcher = searcher
         self.maxConcurrent = maxConcurrent
     }
 
+    // MARK: - 设置投影
+
+    /// 精确搜索直接读写持久化设置：开关在面板里、过滤在这里，指向同一个值。
+    ///
+    /// 过滤是本地重投影，切换开关即时生效，不需要也不应该重新请求网络。
+    var exactSearch: Bool {
+        get { settings.isExactSearchEnabled }
+        set {
+            guard settings.isExactSearchEnabled != newValue else { return }
+            settings.isExactSearchEnabled = newValue
+            objectWillChange.send()
+        }
+    }
+
+    var pinnedTypes: [SearchSourceKind] { settings.pinnedSourceTypes }
+
     // MARK: - 展示投影
 
-    /// 列表真正要显示的条目。
+    /// 列表真正要显示的条目：先按精确搜索过滤，再按置顶站点类型重排。
     ///
-    /// 精确搜索只做本地重投影：结果里本来就带着原始书名与作者，
-    /// 所以开关切换是即时的，不需要也不应该重新请求网络。
+    /// 置顶只调整顺序，任何结果都不会被丢掉。精确搜索关闭时不做过滤。
     var hits: [RemoteSearchHit] {
-        guard exactSearch else { return rawHits }
-        return ExactMatchPolicy.filter(rawHits, keyword: appliedKeyword)
+        let projected = exactSearch ? ExactMatchPolicy.filter(rawHits, keyword: appliedKeyword) : rawHits
+        return SearchPriority.ordered(projected, using: kindMap, pinned: settings.pinnedSourceTypes)
     }
 
     /// 被精确搜索过滤掉的条数，用于告诉用户「不是没搜到，是过滤掉了」。
-    var hiddenByExactCount: Int { max(0, rawHits.count - hits.count) }
+    var hiddenByExactCount: Int {
+        guard exactSearch else { return 0 }
+        return max(0, rawHits.count - ExactMatchPolicy.filter(rawHits, keyword: appliedKeyword).count)
+    }
 
     var failedResults: [RemoteSearchSourceResult] {
         results.filter { !$0.isSuccess }
@@ -87,6 +116,10 @@ final class GlobalSearchViewModel: ObservableObject {
         // 换了关键词或范围则视为新请求，旧请求会被取消并作废。
         if phase == .searching, trimmed == appliedKeyword, scope == runningScope { return }
 
+        // 只有真正提交的搜索才写历史：按钮、回车、点历史重搜都经过这里，
+        // 仅输入未提交、空串与纯空格在上面两道 guard 就被挡掉了。
+        settings.history.record(trimmed)
+
         task?.cancel()
         generation += 1
         let generation = self.generation
@@ -99,11 +132,16 @@ final class GlobalSearchViewModel: ObservableObject {
         completedCount = 0
         totalCount = candidates.count
         phase = .searching
+        kindMap = SourceKindMap(sources: candidates)
+
+        // 置顶类型优先下发：引擎按数组顺序分配并发位，置顶类型的书源先发请求、先返回。
+        // 未置顶的书源仍在同一个候选列表里，随后补齐 —— 不做任何过滤。
+        let dispatch = SearchPriority.ordered(candidates, pinned: settings.pinnedSourceTypes)
 
         task = Task { [weak self] in
             let summary = await MultiSourceSearchEngine.run(
                 keyword: trimmed,
-                sources: sources,
+                sources: dispatch,
                 limitPerSource: 30,
                 maxConcurrent: maxConcurrent(),
                 searcher: searcher,
@@ -138,6 +176,7 @@ final class GlobalSearchViewModel: ObservableObject {
         completedCount = 0
         totalCount = 0
         appliedKeyword = ""
+        kindMap = SourceKindMap()
         phase = .idle
     }
 
