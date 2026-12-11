@@ -10,6 +10,9 @@ struct ComicReaderView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var appSettings: AppSettings
+    /// 与小说阅读器共用同一套主题与玻璃外观：工具栏底色、描边、前景色
+    /// 必须和正文工具栏完全一致，否则同一本书两种阅读器的观感会割裂。
+    @EnvironmentObject private var themeManager: ThemeManager
 
     @StateObject private var vm: ComicReaderViewModel
     @State private var showChrome = true
@@ -33,14 +36,18 @@ struct ComicReaderView: View {
 
     var body: some View {
         GeometryReader { proxy in
+            // 整页 ignoresSafeArea 后 proxy.safeAreaInsets 会被清零，
+            // 必须像小说阅读器一样从 window 直接取真实安全区，否则工具栏
+            // 要么压到状态栏、要么浮在屏幕中间。
+            let insets = stableInsets(fallback: proxy.safeAreaInsets)
             ZStack {
                 // 漫画以图为主，背景固定深色：浅色底会在长图边缘露白，破坏沉浸感。
                 Color.black.ignoresSafeArea()
 
-                content(size: proxy.size, insets: proxy.safeAreaInsets)
+                content(size: proxy.size, insets: insets)
 
                 if showChrome {
-                    chrome(insets: proxy.safeAreaInsets)
+                    chrome(insets: insets)
                         .transition(.opacity)
                 }
 
@@ -48,7 +55,10 @@ struct ComicReaderView: View {
                     toastView(toast)
                 }
             }
-            .onTapGesture { toggleChrome() }
+            // 用 simultaneousGesture 而不是 onTapGesture：
+            // 独占式点击手势会和内部 ScrollView / 分页滚动的拖动序列竞争，
+            // 表现为「滚动与翻页时好时坏」。simultaneous 让点击与滚动共存。
+            .simultaneousGesture(TapGesture().onEnded { toggleChrome() })
             .onAppear {
                 vm.attach(context: context)
                 UIApplication.shared.isIdleTimerDisabled = true
@@ -75,9 +85,10 @@ struct ComicReaderView: View {
                 scheduleAutoHide(visible: visible)
             }
         }
-        // 不在这里 ignoresSafeArea：那会把 proxy.safeAreaInsets 清零，
-        // 顶栏拿不到刘海/状态栏高度，直接贴到屏幕最上沿并与状态栏重叠。
-        // 图片内容自身在各自的阅读视图里 ignoresSafeArea，仍能铺满全屏。
+        // 与小说阅读器一致：整页忽略安全区（图片要铺满），
+        // 但把 insets 显式传给工具栏自己加内边距 —— 这样顶栏不会压到状态栏，
+        // 底栏也不会浮在屏幕中间。
+        .ignoresSafeArea()
         .statusBarHidden(!showChrome)
         .sheet(isPresented: $showCatalog) {
             ComicCatalogSheet(chapters: vm.chapters,
@@ -95,6 +106,36 @@ struct ComicReaderView: View {
             .environmentObject(appSettings)
         }
         .tint(Color(hex: appSettings.appAccentHex))
+    }
+
+    /// 当前阅读主题：与小说阅读器同一套解析规则
+    /// （夜间计划 → 跟随系统 → 手动选择），保证两边工具栏配色一致。
+    private var theme: ReadingTheme {
+        let id = appSettings.resolvedThemeID(for: appSettings.defaults,
+                                             systemIsDark: colorScheme == .dark)
+        return themeManager.theme(withID: id)
+    }
+
+    /// 工具栏玻璃外观（底色 / 描边 / 前景色），与小说正文工具栏同源。
+    private var glass: ReaderGlassAppearance { theme.glassAppearance }
+
+    /// 真实安全区。
+    ///
+    /// 外层 `.ignoresSafeArea()` 会把 `proxy.safeAreaInsets` 清零，
+    /// 所以这里优先读 key window 的实际安全区，取不到才退回 proxy 值。
+    /// 与 `ReaderContainerView.resolvedInsets` 同一策略。
+    private func stableInsets(fallback: EdgeInsets) -> EdgeInsets {
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap({ $0.windows })
+            .first(where: { $0.isKeyWindow }) else {
+            return fallback
+        }
+        let insets = window.safeAreaInsets
+        return EdgeInsets(top: max(insets.top, fallback.top),
+                          leading: max(insets.left, fallback.leading),
+                          bottom: max(insets.bottom, fallback.bottom),
+                          trailing: max(insets.right, fallback.trailing))
     }
 
     // MARK: - 内容分流
@@ -184,6 +225,9 @@ struct ComicReaderView: View {
 
     // MARK: - 工具栏
 
+    /// 工具栏布局对齐小说阅读器：
+    /// - 顶栏与底栏各自贴安全区边缘，只在玻璃外留 12pt 边距；
+    /// - 玻璃圆角、底色、描边全部走 `readerGlass`，与正文工具栏同源。
     private func chrome(insets: EdgeInsets) -> some View {
         VStack(spacing: 0) {
             topBar(insets: insets)
@@ -198,39 +242,25 @@ struct ComicReaderView: View {
     }
 
     /// 顶栏：返回、目录、居中书名/章节、右侧封面按钮（点开设置面板）。
-    ///
-    /// 视觉要点（对照参考图）：
-    /// - 按钮用实心深灰底，浮在漫画上也清晰可辨，不用极淡的半透明白；
-    /// - 书名/章节装在深色胶囊里，避免浅色画面上文字糊掉；
-    /// - 上边距比安全区再多留一段，不贴刘海。
     private func topBar(insets: EdgeInsets) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            circleButton("chevron.left") { dismiss() }
+        HStack(alignment: .center, spacing: 12) {
+            barButton("chevron.left") { dismiss() }
                 .accessibilityLabel("返回")
 
-            circleButton("list.bullet") { showCatalog = true }
+            barButton("list.bullet") { showCatalog = true }
                 .accessibilityLabel("目录")
 
             Spacer(minLength: 6)
 
             VStack(spacing: 1) {
                 Text(vm.book.title)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1)
                 Text(vm.chapterTitle)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.white.opacity(0.72))
+                    .font(.system(size: 11))
+                    .foregroundStyle(glass.secondaryForeground)
                     .lineLimit(1)
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 5)
-            .frame(maxWidth: 190)
-            .frame(height: 36)
-            .background(
-                Capsule().fill(Color.black.opacity(0.55))
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 0.6))
-            )
 
             Spacer(minLength: 6)
 
@@ -243,9 +273,24 @@ struct ComicReaderView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("阅读设置")
         }
+        .foregroundStyle(glass.foreground)
         .padding(.horizontal, 16)
-        .padding(.top, insets.top + 8)
-        .padding(.bottom, 8)
+        .frame(height: 54)
+        .readerGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), appearance: glass)
+        .padding(.horizontal, 12)
+        .padding(.top, insets.top + 6)
+        .animation(.easeInOut(duration: 0.24), value: glass)
+    }
+
+    /// 顶栏按钮：与小说工具栏同尺寸、同交互。
+    private func barButton(_ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     /// 右上角封面缩略图：圆形小图，点击展开设置面板。
@@ -260,32 +305,16 @@ struct ComicReaderView: View {
                     .overlay {
                         Image(systemName: "photo")
                             .font(.system(size: 13, weight: .light))
-                            .foregroundStyle(.white.opacity(0.7))
+                            .foregroundStyle(glass.secondaryForeground)
                     }
             }
         }
         .frame(width: 34, height: 34)
         .clipShape(Circle())
         .overlay {
-            Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1)
+            Circle().strokeBorder(glass.border, lineWidth: 1)
         }
         .contentShape(Circle())
-    }
-
-    /// 圆形按钮：实心深灰底 + 白图标，保证在任何画面上都醒目。
-    private func circleButton(_ icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 36, height: 36)
-                .background(
-                    Circle().fill(Color.black.opacity(0.55))
-                        .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 0.6))
-                )
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - 设置面板
@@ -299,24 +328,16 @@ struct ComicReaderView: View {
             actionRow
             modeSection
         }
+        .foregroundStyle(glass.foreground)
         .padding(16)
         // 面板必须按内容自适应高度：外层是 VStack + Spacer 布局，
         // 不加 fixedSize 会被拉伸到占满剩余空间，中间出现大片空白。
         .fixedSize(horizontal: false, vertical: true)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .fill(Color.black.opacity(0.55))
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .strokeBorder(.white.opacity(0.18), lineWidth: 0.8)
-                }
-        )
-        .padding(.horizontal, 16)
-        .environment(\.colorScheme, .dark)
+        // 与顶栏/底栏同一套玻璃：白天的浅色主题下自动变成浅色玻璃，
+        // 不再固定写死深色底，避免和正文工具栏两种观感。
+        .readerGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), appearance: glass)
+        .padding(.horizontal, 12)
+        .animation(.easeInOut(duration: 0.24), value: glass)
     }
 
     /// 书籍信息卡：封面 + 书名 / 作者 / 配置 / 模式 / 进度。
@@ -326,11 +347,11 @@ struct ComicReaderView: View {
                 if let image = CoverImageCache.image(for: vm.book) {
                     Image(uiImage: image).resizable().scaledToFill()
                 } else {
-                    Color.white.opacity(0.12)
+                    glass.border
                         .overlay {
                             Image(systemName: "photo")
                                 .font(.system(size: 18, weight: .light))
-                                .foregroundStyle(.white.opacity(0.55))
+                                .foregroundStyle(glass.secondaryForeground)
                         }
                 }
             }
@@ -340,11 +361,11 @@ struct ComicReaderView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(vm.book.title)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(glass.foreground)
                     .lineLimit(1)
                 Text(vm.book.displayAuthor)
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.65))
+                    .foregroundStyle(glass.secondaryForeground)
                     .lineLimit(1)
 
                 infoTag(icon: "person.text.rectangle", text: "配置 \(vm.source.name)")
@@ -360,10 +381,10 @@ struct ComicReaderView: View {
             Image(systemName: icon).font(.system(size: 9.5, weight: .medium))
             Text(text).font(.system(size: 11)).lineLimit(1)
         }
-        .foregroundStyle(.white.opacity(0.82))
+        .foregroundStyle(glass.secondaryForeground)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(.white.opacity(0.12), in: Capsule())
+        .background(glass.border, in: Capsule())
     }
 
     /// 四个动作：刷新本章 / 刷新目录 / 换源 / 目录。
@@ -398,14 +419,12 @@ struct ComicReaderView: View {
             VStack(spacing: 7) {
                 Image(systemName: icon)
                     .font(.system(size: 17, weight: .semibold))
-                    // 面板底色是深色，主题色直接铺上去常发闷（尤其默认蓝偏暗）。
-                    // 统一提亮到可读区间：亮度不足时向白色混合 55%。
-                    .foregroundStyle(Self.readableAccent(appSettings.appAccentHex))
+                    .foregroundStyle(glass.foreground)
                     .frame(width: 38, height: 38)
-                    .background(.white.opacity(0.12), in: Circle())
+                    .background(glass.border, in: Circle())
                 Text(title)
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(glass.foreground)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
@@ -414,30 +433,12 @@ struct ComicReaderView: View {
         .buttonStyle(.plain)
     }
 
-    /// 深色面板上的图标色。
-    ///
-    /// 深绿（默认 #2F634F）这类低亮度主题色在深底上几乎看不出颜色，只显得发灰。
-    /// 这里把主题色往高亮方向推：亮度不足时混入较多白色，同时保色相，
-    /// 既保证可辨识，又不会变成纯灰。
-    private static func readableAccent(_ hex: String) -> Color {
-        let base = UIColor(Color(hex: hex))
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        guard base.getRed(&r, green: &g, blue: &b, alpha: &a) else { return Color(hex: hex) }
-        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        // 目标亮度约 0.62：深底上清晰但不刺眼。
-        guard luminance < 0.62 else { return Color(hex: hex) }
-        let ratio = min(0.82, (0.62 - luminance) / max(1 - luminance, 0.01))
-        return Color(red: r + (1 - r) * ratio,
-                     green: g + (1 - g) * ratio,
-                     blue: b + (1 - b) * ratio)
-    }
-
     /// 翻页模式：三种模式横向排列，当前项高亮。
     private var modeSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("翻页模式")
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.6))
+                .foregroundStyle(glass.secondaryForeground)
 
             HStack(spacing: 8) {
                 ForEach(ComicReadingMode.allCases) { mode in
@@ -450,13 +451,13 @@ struct ComicReaderView: View {
                             Text(mode.displayTitle)
                                 .font(.system(size: 12, weight: mode == vm.mode ? .semibold : .medium))
                         }
-                        .foregroundStyle(mode == vm.mode ? Color.black.opacity(0.88) : Color.white.opacity(0.88))
+                        .foregroundStyle(mode == vm.mode ? glass.tint : glass.secondaryForeground)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 9)
                         .background(
                             mode == vm.mode
-                                ? AnyShapeStyle(Color.white.opacity(0.95))
-                                : AnyShapeStyle(Color.white.opacity(0.14)),
+                                ? AnyShapeStyle(glass.foreground.opacity(0.16))
+                                : AnyShapeStyle(glass.border),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                         .contentShape(Rectangle())
@@ -469,33 +470,34 @@ struct ComicReaderView: View {
 
     /// 底栏：章节名 + 页码、进度条、左右翻页。
     ///
-    /// 用悬浮圆角卡片而不是贴边渐变：参考图里底栏是一块独立浮起的深色面板，
-    /// 与画面有明确边界；贴边渐变在浅色漫画上几乎看不见。
+    /// 布局与配色对齐小说阅读器：贴安全区底部、玻璃圆角与底色同源，
+    /// 不再固定写死深色卡片。
     private func bottomBar(insets: EdgeInsets) -> some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             HStack {
                 Text(vm.chapterTitle)
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 Text(vm.pageIndicator)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
+                    .foregroundStyle(glass.secondaryForeground)
                     .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.75))
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(glass.foreground)
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button {
                     Task { await vm.turnPage(-1) }
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 34, height: 34)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(glass.secondaryForeground)
+                        .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .opacity(canTurnBack ? 1 : 0.28)
+                .opacity(canTurnBack ? 1 : 0.35)
                 .disabled(!canTurnBack)
                 .accessibilityLabel("上一张")
 
@@ -507,35 +509,31 @@ struct ComicReaderView: View {
                            isSliding = editing
                            if !editing { applySlider() }
                        })
-                    .tint(.white)
+                    .tint(theme.accent)
 
                 Button {
                     Task { await vm.turnPage(1) }
                 } label: {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 34, height: 34)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(glass.secondaryForeground)
+                        .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .opacity(canTurnForward ? 1 : 0.28)
+                .opacity(canTurnForward ? 1 : 0.35)
                 .disabled(!canTurnForward)
                 .accessibilityLabel("下一张")
             }
-            .foregroundStyle(.white)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.black.opacity(0.62))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(.white.opacity(0.12), lineWidth: 0.6)
-                }
-        )
-        .padding(.horizontal, 14)
-        .padding(.bottom, insets.bottom + 14)
+        .foregroundStyle(glass.foreground)
+        .padding(.horizontal, 18)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+        .readerGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), appearance: glass)
+        .padding(.horizontal, 12)
+        .padding(.bottom, insets.bottom + 6)
+        .animation(.easeInOut(duration: 0.24), value: glass)
         .onChange(of: vm.currentImage) { _, _ in syncSlider() }
         .onChange(of: vm.imageURLs.count) { _, _ in syncSlider() }
         .onAppear { syncSlider() }

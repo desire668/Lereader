@@ -109,6 +109,24 @@ actor ComicImageLoader {
         memory.image(forKey: Self.memoryKey(chapterKey: chapterKey, url: url))
     }
 
+    /// 同步读磁盘缓存，并回填内存。
+    ///
+    /// 用途：新进程启动时内存缓存必然为空，但磁盘里往往已经有整章图片。
+    /// 如果只走异步 `image(for:)`，UI 会先渲染占位图再替换，用户看到的就是
+    /// 「每次打开都要重新加载」。这里同步读一次（单张几十~几百 KB），
+    /// 让首帧直接拿到图。
+    ///
+    /// 不做预解码：漫画长图全尺寸解码后可达数十 MB，在主线程同步解码会直接
+    /// 卡住首帧，而且内存上限只有 120MB。解码交给系统在首次上屏时完成。
+    nonisolated func diskCachedImage(for url: String, chapterKey: String) -> UIImage? {
+        let key = Self.memoryKey(chapterKey: chapterKey, url: url)
+        if let cached = memory.image(forKey: key) { return cached }
+        guard let data = try? Data(contentsOf: diskURL(chapterKey: chapterKey, url: url)),
+              let image = UIImage(data: data) else { return nil }
+        memory.store(image, forKey: key)
+        return image
+    }
+
     /// 加载一张漫画图。
     ///
     /// - Parameters:
@@ -122,13 +140,16 @@ actor ComicImageLoader {
         let key = Self.memoryKey(chapterKey: chapterKey, url: url)
 
         if let cached = memory.image(forKey: key) {
+            Self.debugCount(.memoryHit)
             return .image(cached)
         }
         // 磁盘命中：直接回内存缓存，不发网络。
         if let disk = readDisk(chapterKey: chapterKey, url: url) {
+            Self.debugCount(.diskHit)
             memory.store(disk, forKey: key)
             return .image(disk)
         }
+        Self.debugCount(.network)
         if let running = inflight[key] {
             return await running.value
         }
@@ -306,6 +327,33 @@ actor ComicImageLoader {
 
     private nonisolated static func digest(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - 缓存命中统计（仅调试）
+
+    enum DebugHit { case memoryHit, diskHit, network }
+
+    #if DEBUG
+    private nonisolated(unsafe) static var debugHits: [String: Int] = [:]
+    private static let debugLock = NSLock()
+    #endif
+
+    /// 统计缓存命中来源，用于验证「重新打开是否真的复用缓存」。
+    /// 每次读取打印一次累计值，便于在设备日志里直接看比例。
+    static func debugCount(_ kind: DebugHit) {
+        #if DEBUG
+        debugLock.lock()
+        let name: String
+        switch kind {
+        case .memoryHit: name = "memory"
+        case .diskHit: name = "disk"
+        case .network: name = "network"
+        }
+        debugHits[name, default: 0] += 1
+        let snapshot = debugHits
+        debugLock.unlock()
+        print("[ComicCache] \(name) → memory=\(snapshot["memory"] ?? 0) disk=\(snapshot["disk"] ?? 0) network=\(snapshot["network"] ?? 0)")
+        #endif
     }
 }
 

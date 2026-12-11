@@ -1,6 +1,27 @@
 import SwiftUI
 import UIKit
 
+// MARK: - 条件手势
+
+/// 只在需要时挂载拖动手势。
+///
+/// SwiftUI 没有「条件挂手势」的直接写法：`.simultaneousGesture` 一旦挂上，
+/// 即使回调里什么都不做，手势识别器也已经参与竞争并吞掉外层容器的拖动。
+/// 用 ViewModifier 在 `enabled` 变化时真正增删手势，才能保证未放大时
+/// 纵向滚动 / 左右翻页正常工作。
+private struct ComicPanModifier<G: Gesture>: ViewModifier {
+    let enabled: Bool
+    let gesture: G
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.simultaneousGesture(gesture)
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - 单张漫画页
 
 /// 一张漫画图片：异步加载、占位、失败重试、双击/双指缩放。
@@ -50,9 +71,14 @@ struct ComicPageView: View {
                     // 缩放与平移都作用在图片上，不参与布局。
                     .scaleEffect(scale)
                     .offset(offset)
-                    .gesture(zoomGesture)
-                    .simultaneousGesture(panGesture)
                     .onTapGesture(count: 2) { toggleZoom() }
+                    // 双指缩放用 simultaneousGesture：不能独占手势，否则外层
+                    // ScrollView / TabView 的滚动手势会被一起吞掉。
+                    .simultaneousGesture(zoomGesture)
+                    // 平移只在放大后才注册。未放大时**不挂**这个手势，
+                    // 拖动才会落到外层容器；如果只是挂上再在回调里 return，
+                    // 手势识别器已经抢走拖动序列，纵向滚动与左右翻页会全部失效。
+                    .modifier(ComicPanModifier(enabled: scale > 1.01, gesture: panGesture))
                     .frame(maxWidth: .infinity)
             } else if failed {
                 failureView
@@ -103,16 +129,19 @@ struct ComicPageView: View {
             }
     }
 
+    /// 放大后的平移手势。
+    ///
+    /// 只在 `scale > 1.01` 时才挂到视图上：未放大时**完全不注册**这个手势，
+    /// 拖动事件才会落到外层 ScrollView / 分页容器上。
+    /// 之前无条件挂载、只在 onChanged 里 `return`，手势识别器已经抢走了拖动序列，
+    /// 结果纵向滚动与左右翻页全部失效。
     private var panGesture: some Gesture {
-        DragGesture()
+        DragGesture(minimumDistance: 4)
             .onChanged { value in
-                // 只有放大后才接管拖动，否则让外层滚动/翻页处理。
-                guard scale > 1.01 else { return }
                 offset = CGSize(width: lastOffset.width + value.translation.width,
                                 height: lastOffset.height + value.translation.height)
             }
             .onEnded { _ in
-                guard scale > 1.01 else { return }
                 lastOffset = offset
                 clampOffset()
             }
@@ -194,9 +223,17 @@ struct ComicPageView: View {
             return
         }
         if !force {
-            // 同步读内存缓存：命中时首帧直接出图，不闪占位。
+            // 1) 内存缓存：命中时首帧直接出图。
             if let cached = ComicImageLoader.shared.cachedImage(for: url, chapterKey: chapterKey) {
                 image = cached
+                return
+            }
+            // 2) 磁盘缓存：新进程启动时内存是空的，但磁盘里通常已经有这张图。
+            //    同步读一次并回填内存，避免「每次打开都要重新转圈加载」。
+            //    单张图几十到几百 KB，在主线程同步读的耗时可忽略，
+            //    换来的是重开漫画时首屏直接出图、不闪占位。
+            if let disk = ComicImageLoader.shared.diskCachedImage(for: url, chapterKey: chapterKey) {
+                image = disk
                 return
             }
         }
@@ -257,6 +294,7 @@ struct ComicVerticalReader: View {
                     }
                     chapterFooter
                 }
+                .frame(maxWidth: .infinity)
             }
             .onAppear {
                 guard !didRestore else { return }
@@ -316,41 +354,62 @@ struct ComicVerticalReader: View {
 /// - `horizontal = false`：竖向翻页（一次一张，上下滑）；
 /// - `horizontal = true`：横向翻页（左右滑）。
 ///
-/// 两者都保留页码与单击翻页；缩放冲突由 `ComicPageView` 内部处理
-/// （未放大时不拦截拖动，放大后接管）。
+/// 实现用 iOS 17 的 `scrollTargetBehavior(.paging)` + `scrollPosition(id:)`，
+/// 而不是「旋转 90° 的 TabView」：后者在旋转后坐标系与安全区都错位，
+/// 是之前「左右翻页无效」的另一半原因。原生分页滚动的手势由 UIScrollView
+/// 处理，不会被图片上的手势吞掉，也不会反过来吞掉点击。
 struct ComicPagedReader: View {
     @ObservedObject var vm: ComicReaderViewModel
     let horizontal: Bool
     let size: CGSize
     let insets: EdgeInsets
 
+    /// 分页滚动当前停靠的页（与 vm.currentImage 双向同步）。
+    @State private var scrolledID: Int?
+
     var body: some View {
-        TabView(selection: Binding(
-            get: { vm.currentImage },
-            set: { newValue in
-                guard newValue != vm.currentImage else { return }
-                Task { await vm.setImage(newValue) }
-            }
-        )) {
-            ForEach(Array(vm.imageURLs.enumerated()), id: \.offset) { index, url in
-                ComicPageView(url: url,
-                              chapterKey: vm.chapterCacheKey,
-                              sourceID: vm.link.sourceID,
-                              referer: vm.link.bookURL.isEmpty ? vm.source.sourceURL : vm.link.bookURL,
-                              displayWidth: size.width,
-                              fitHeight: size.height - insets.top - insets.bottom,
-                              isActive: abs(index - vm.currentImage) <= 1)
-                    .tag(index)
+        ScrollView(horizontal ? .horizontal : .vertical, showsIndicators: false) {
+            if horizontal {
+                LazyHStack(spacing: 0) {
+                    pages
+                }
+                .scrollTargetLayout()
+            } else {
+                LazyVStack(spacing: 0) {
+                    pages
+                }
+                .scrollTargetLayout()
             }
         }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        // 竖向翻页：旋转 TabView 是 SwiftUI 里最稳的竖向分页做法，
-        // 比自绘 UIScrollView 更少手势冲突。
-        .rotationEffect(horizontal ? .zero : .degrees(90))
-        .frame(width: horizontal ? size.width : size.height,
-               height: horizontal ? size.height : size.width)
-        .rotationEffect(horizontal ? .zero : .degrees(-90))
-        .frame(width: size.width, height: size.height)
+        .scrollTargetBehavior(.paging)
+        .scrollPosition(id: $scrolledID)
+        .scrollIndicators(.hidden)
+        .onChange(of: scrolledID) { _, newValue in
+            guard let newValue, newValue != vm.currentImage else { return }
+            Task { await vm.setImage(newValue) }
+        }
+        .onChange(of: vm.currentImage) { _, newValue in
+            // 外部跳转（进度条 / 目录 / 切章）时把滚动位置同步过去。
+            guard newValue != scrolledID else { return }
+            scrolledID = newValue
+        }
+        .onAppear { scrolledID = vm.currentImage }
         .ignoresSafeArea()
+    }
+
+    @ViewBuilder
+    private var pages: some View {
+        ForEach(Array(vm.imageURLs.enumerated()), id: \.offset) { index, url in
+            ComicPageView(url: url,
+                          chapterKey: vm.chapterCacheKey,
+                          sourceID: vm.link.sourceID,
+                          referer: vm.link.bookURL.isEmpty ? vm.link.sourceURL : vm.link.bookURL,
+                          displayWidth: size.width,
+                          fitHeight: size.height - insets.top - insets.bottom,
+                          isActive: abs(index - vm.currentImage) <= 1)
+                // 每页必须占满一个视口，paging 才会一次停一页。
+                .frame(width: size.width, height: size.height)
+                .id(index)
+        }
     }
 }
