@@ -23,11 +23,12 @@ struct SearchScopePickerView: View {
     }
 
     private var enabledButNotSearchable: [BookSource] {
-        sources.filter { $0.enabled && $0.type == 0 && !BookSourceMaintenance.canSearch($0) }
+        // 漫画源（2）同样可搜索，这里与 `canSearch` 的判定保持一致。
+        sources.filter { $0.enabled && ($0.type == 0 || $0.type == 2) && !BookSourceMaintenance.canSearch($0) }
     }
 
     private var disabledSources: [BookSource] {
-        sources.filter { !$0.enabled && $0.type == 0 }
+        sources.filter { !$0.enabled && ($0.type == 0 || $0.type == 2) }
     }
 
     private var visibleSearchable: [BookSource] { matched(searchableSources) }

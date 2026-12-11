@@ -206,8 +206,22 @@ enum BookSourceMaintenance {
     }
 
     /// 是否具备参与多书源搜索的资格：已启用、文本类型、有搜索入口。
+    /// 是否具备参与**小说**搜索 / 换源的资格：已启用、文本书源、有搜索入口。
+    ///
+    /// 漫画源（type=2）不参与小说换源与小说搜索：把漫画换到小说书上会拿到
+    /// 一堆图片地址当正文，是明确的错误结果。漫画自己的搜索走 `canSearchComic`。
     static func canSearch(_ source: BookSource) -> Bool {
         source.enabled && source.type == 0 && capabilities(of: source).canSearch
+    }
+
+    /// 漫画源是否可搜索（漫画发现页 / 漫画搜索用）。
+    static func canSearchComic(_ source: BookSource) -> Bool {
+        source.enabled && source.type == 2 && capabilities(of: source).canSearch
+    }
+
+    /// 文本或漫画都可搜索（搜索范围选择、跨源搜索候选）。
+    static func canSearchAny(_ source: BookSource) -> Bool {
+        source.enabled && (source.type == 0 || source.type == 2) && capabilities(of: source).canSearch
     }
 
     // MARK: - 删除范围

@@ -4361,6 +4361,109 @@ struct UnitTests {
         let builtNovel = RemoteBookLink(book: remoteComic, source: novelSource)
         check("小说源不写漫画标记", "\(builtNovel.isComic ?? true)", "false")
 
+        // 23n. 书源可见性：漫画源必须能出现在发现页，但不能混进小说换源
+        var comicEnabled = comicSource
+        comicEnabled.enabled = true
+        comicEnabled.exploreURL = "[]"
+        let discoverSources = DiscoverSourceCatalog.visibleSources(all: [comicEnabled, novelSource],
+                                                                   query: "",
+                                                                   pinnedKeys: [])
+        check("漫画源出现在发现页", "\(discoverSources.contains { $0.type == 2 })", "true")
+        check("小说源仍在发现页", "\(discoverSources.contains { $0.type == 0 })", "true")
+        // 音频源仍然排除
+        var audioSource = comicSource
+        audioSource.type = 1
+        let audioVisible = DiscoverSourceCatalog.visibleSources(all: [audioSource], query: "", pinnedKeys: [])
+        check("音频源不进发现页", "\(audioVisible.isEmpty)", "true")
+
+        // 23o. 搜索资格：漫画可搜，但不能作为小说换源目标
+        // 先构造一个带搜索规则的漫画源（comicSource 的 rawJSON 是空对象，没有搜索规则）
+        var comicSearchable = comicSource
+        comicSearchable.rawJSON = Data(#"{"ruleSearch":{"bookList":"a"}}"#.utf8)
+        comicSearchable.searchURL = "https://www.manhuav.com/e/search/"
+        check("漫画源可搜索（通用）", "\(BookSourceMaintenance.canSearchAny(comicSearchable))", "true")
+        check("漫画源不可作为小说换源目标", "\(BookSourceMaintenance.canSearch(comicSearchable))", "false")
+        check("漫画源可搜索（漫画专用）", "\(BookSourceMaintenance.canSearchComic(comicSearchable))", "true")
+        check("无搜索规则的漫画源不可搜",
+              "\(BookSourceMaintenance.canSearchAny(comicSource))", "false")
+        // novelSource 的 rawJSON 是空对象，没有搜索规则，所以 canSearch 为 false；
+        // 这里改用带搜索规则的文本源验证文本语义。
+        var textWithSearch = novelSource
+        textWithSearch.rawJSON = Data(#"{"ruleSearch":{"bookList":"a"}}"#.utf8)
+        textWithSearch.searchURL = "https://novel.example/search?q={{key}}"
+        check("带搜索规则的文本源可搜索", "\(BookSourceMaintenance.canSearch(textWithSearch))", "true")
+        check("带搜索规则的文本源可作换源目标",
+              "\(BookSourceMaintenance.canSearchAny(textWithSearch))", "true")
+        var comicWithSearch = comicSource
+        comicWithSearch.rawJSON = Data(#"{"ruleSearch":{"bookList":"a"}}"#.utf8)
+        comicWithSearch.searchURL = "https://www.manhuav.com/e/search/"
+        let comicSwitchCandidates = RemoteSourceSwitchService.candidateSources(
+            all: [comicWithSearch, textWithSearch],
+            excludingSourceURL: "https://x")
+        check("漫画源不被小说换源候选收录",
+              "\(comicSwitchCandidates.contains { $0.type == 2 })",
+              "false")
+
+        // 23p. JS 数组序列化：Jsoup 元素必须还原成 HTML，不能变成对象描述
+        //      （韩国漫画 8357 的搜索规则 `var _out=[]; _out.push(_sel.get(i)); _out;`）
+        print("\n—— 23p. JS 规则返回 Jsoup 元素数组 ——")
+        let jsArraySource = BookSource(id: UUID(), name: "JS数组源", group: "",
+                                       sourceURL: "https://jsarray.example", type: 0,
+                                       enabled: true, enabledExplore: true,
+                                       exploreURL: "", searchURL: "",
+                                       header: "", comment: "", weight: 0, lastUpdateTime: 0,
+                                       importedAt: Date(), collectionName: nil, rawJSON: Data("{}".utf8))
+        let jsArrayCtx = LegadoRuleContext(source: jsArraySource,
+                                           baseURL: URL(string: "https://jsarray.example"))
+        let jsArrayCode = """
+        var buf = '<div id="list"><div class="it"><a class="n" href="/book/1">第一本</a></div>' +
+                  '<div class="it"><a class="n" href="/book/2">第二本</a></div></div>';
+        var sel = org.jsoup.Jsoup.parse(buf).select("#list > div");
+        var out = [];
+        for (var i = 0; i < sel.size(); i++) { out.push(sel.get(i)); }
+        out;
+        """
+        let jsArrayOut = LegadoJavaScriptEngine.shared
+            .evaluate(jsArrayCode, result: "", context: jsArrayCtx)
+        check("Jsoup 元素数组条目数", "\(jsArrayOut.count)", "2")
+        // 关键断言：输出必须是 HTML，而不是 {"hasClass":{},...} 这类桥接字典
+        check("Jsoup 元素还原为 HTML", "\(jsArrayOut.first?.hasPrefix("<div") ?? false)", "true")
+        check("HTML 含真实链接",
+              "\(jsArrayOut.first?.contains("/book/1") ?? false)", "true")
+        check("不是桥接对象描述",
+              "\(jsArrayOut.first?.contains("hasClass") ?? true)", "false")
+        // 普通数据对象数组仍要转成 JSON（不能因为上面改成 toString 而退化）
+        let jsonArrayCode = """
+        var out = [];
+        out.push({url: "https://a.example/1", method: "GET"});
+        out.push({url: "https://a.example/2", method: "POST"});
+        out;
+        """
+        let jsonArrayOut = LegadoJavaScriptEngine.shared
+            .evaluate(jsonArrayCode, result: "", context: jsArrayCtx)
+        check("对象数组条目数", "\(jsonArrayOut.count)", "2")
+        // 用 unicode 转义避免在字符串插值里嵌套双引号
+        let urlKey = "url"
+        check("对象数组仍是 JSON",
+              "\(jsonArrayOut.first?.contains("\u{22}" + urlKey + "\u{22}") ?? false)", "true")
+
+        // 23q. 分类地址为 <js> 脚本时必须求值成真实地址
+        //      （8357 的 exploreUrl 每一项都是 `<js>"...page=" + (parseInt(page||1)-1) + "..."</js>`）
+        print("\n—— 23q. 分类地址是 JS 脚本 ——")
+        let jsURL = #"<js>"https://www.manhuav.com/e/extend/api/index.php?page=" + (parseInt(page || 1) - 1) + "&line=16"</js>"#
+        check("分类地址确实是脚本形式", "\(jsURL.hasPrefix("<js>"))", "true")
+        // 求值后应得到 page=0（第一页），而不是把 <js> 当 URL
+        let jsURLCtx = LegadoRuleContext(source: comicSource,
+                                          baseURL: URL(string: "https://www.manhuav.com"),
+                                          page: 1)
+        let evaluated = LegadoJavaScriptEngine.shared
+            .evaluate(LegadoRuleEngine.jsBody(jsURL) ?? "", result: "", context: jsURLCtx)
+        check("脚本地址求值成功", "\(evaluated.count)", "1")
+        check("第一页页码为 0",
+              "\(evaluated.first?.contains("page=0") ?? false)", "true")
+        check("求值结果不再含 js 标签",
+              "\(evaluated.first?.contains("<js>") ?? true)", "false")
+
         print("\n结果：\(passed) 通过，\(failed) 失败")
         exit(failed == 0 ? 0 : 1)
     }

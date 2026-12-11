@@ -113,6 +113,12 @@ struct RootTabView: View {
             if UserDefaults.standard.bool(forKey: "debugOpenSearchTab") {
                 router.selection = .search
             }
+            if UserDefaults.standard.bool(forKey: "debugOpenDiscoverTab") {
+                router.selection = .discover
+            }
+            if UserDefaults.standard.bool(forKey: "debugOpenSettingsTab") {
+                router.selection = .settings
+            }
             // 免点击复现 Tab 往返：每 1.2 秒轮换一次 Tab，用于卡顿对比采样。
             if UserDefaults.standard.bool(forKey: "debugAutoSwitchTabs") {
                 Task { await autoSwitchTabs(router: router) }

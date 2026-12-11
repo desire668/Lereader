@@ -1614,6 +1614,34 @@ final class BookSourceService {
         headerLock.unlock()
     }
 
+    /// 地址规则本身是脚本时（`<js>...</js>` / `@js:`）求值成真实地址。
+    ///
+    /// 阅读 3.0 允许把「地址」写成一段 JS，动态拼 `page` 等参数：
+    /// 韩国漫画（8357）的 exploreUrl 每一项都是
+    /// `<js>"https://...&page=" + (parseInt(page || 1) - 1) + "&line=16"</js>`。
+    ///
+    /// 之前这里只走 `expandTemplates`（仅识别 `{{...}}`），整串 `<js>...` 会被
+    /// 当成 URL 原样送进网络层，于是「分类地址为空 / 请求失败」。
+    /// 现在先判断是否脚本并求值，非脚本规则原样返回。
+    private func evaluateScriptURL(_ raw: String,
+                                   context: LegadoRuleContext,
+                                   page: Int) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return raw }
+
+        // 整条规则就是脚本：求值结果直接作为地址。
+        if let js = LegadoRuleEngine.jsBody(trimmed) {
+            // jsBody 覆盖 `@js:` 与 `<js>...</js>` 两种写法。
+            // 地址脚本里可能出现尾随的 `,{...}` 请求选项，交给后续解析处理。
+            let output = LegadoJavaScriptEngine.shared
+                .evaluate(js, result: "", context: context)
+                .first ?? ""
+            let result = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return result.isEmpty ? trimmed : result
+        }
+        return raw
+    }
+
     /// 把书源里的地址变成一次真实请求：展开模板 → 展开分页 → 解析 `,{...}` 选项 → 补全相对地址。
     /// 分类、详情、目录、正文都走这里，保证 POST 接口类书源不会被当成 GET 页面。
     private func prepareRequest(_ raw: String,
@@ -1625,7 +1653,8 @@ final class BookSourceService {
         // 这类模板由 expandTemplates 按 JS 求值，上下文里写死 page=1
         // 会让所有翻页请求塌缩成第一页（expandPage 再替换时占位符已经没了）。
         let context = LegadoRuleContext(source: source, baseURL: URL(string: source.sourceURL), page: page)
-        var expanded = LegadoRuleEngine.expandTemplates(raw, item: nil, document: nil, context: context) ?? raw
+        var expanded = evaluateScriptURL(raw, context: context, page: page)
+        expanded = LegadoRuleEngine.expandTemplates(expanded, item: nil, document: nil, context: context) ?? expanded
         // 先处理 `<首页后缀,后续页后缀>` 这种分页写法，再交给 URL 选项解析。
         expanded = expandPage(expanded, page: page, source: source)
         var spec = base ?? LegadoRequestSpec.parse(expanded)

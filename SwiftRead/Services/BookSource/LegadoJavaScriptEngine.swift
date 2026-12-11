@@ -101,18 +101,44 @@ final class LegadoJavaScriptEngine {
             let value = js.evaluateScript(trimmed)
             if let value, !value.isUndefined, !value.isNull {
                 if value.isArray {
-                    if let array = value.toArray() {
-                        // 数组元素可能是对象（`[{url, method}]`）：必须转成 JSON 文本，
-                        // 直接字符串插值会得到 `[AnyHashable("url"): ...]` 这种不可解析的描述。
-                        output = array.map { element -> String in
-                            if let text = element as? String { return Self.normalizeJSON(text) }
-                            if JSONSerialization.isValidJSONObject(element),
-                               let data = try? JSONSerialization.data(withJSONObject: element),
-                               let json = String(data: data, encoding: .utf8) {
-                                return Self.normalizeJSON(json)
+                    // 数组元素必须优先按「JS 侧 toString」取值，不能用 toArray()：
+                    //
+                    // 书源常返回 Jsoup 元素数组（`var out=[]; out.push(sel.get(i)); out;`），
+                    // 韩国漫画 8357 的搜索规则就是这样。Jsoup 外壳的 toString 定义成
+                    // `outerHtml`，能还原 HTML；而 toArray() 会把外壳对象桥接成
+                    // `{"hasClass":{},"__handle":1,...}` 这种字典，HTML 全丢，
+                    // 后续选择器自然取不到任何内容。
+                    let length = Int(value.objectForKeyedSubscript("length")?.toInt32() ?? 0)
+                    if length > 0 {
+                        var items: [String] = []
+                        for index in 0..<length {
+                            guard let element = value.objectAtIndexedSubscript(index),
+                                  !element.isUndefined, !element.isNull else { continue }
+                            // 字符串元素：JSON 还原（`\/` → `/`）。
+                            if element.isString {
+                                let text = element.toString() ?? ""
+                                if !text.isEmpty { items.append(Self.normalizeJSON(text)) }
+                                continue
                             }
-                            return "\(element)"
-                        }.filter { !$0.isEmpty && $0 != "undefined" }
+                            // 对象/数组元素：先看 JS 侧 toString 是否有意义
+                            // （Jsoup 外壳返回 outerHtml；普通对象返回 [object Object]）。
+                            let stringified = element.toString() ?? ""
+                            if !stringified.isEmpty,
+                               stringified != "undefined",
+                               stringified != "[object Object]" {
+                                items.append(Self.normalizeJSON(stringified))
+                                continue
+                            }
+                            // 纯数据对象（`[{url, method}]`）：转成 JSON 文本。
+                            if let array = value.toArray(),
+                               index < array.count,
+                               JSONSerialization.isValidJSONObject(array[index]),
+                               let data = try? JSONSerialization.data(withJSONObject: array[index]),
+                               let json = String(data: data, encoding: .utf8) {
+                                items.append(Self.normalizeJSON(json))
+                            }
+                        }
+                        output = items.filter { !$0.isEmpty }
                     }
                 } else {
                     let string = value.toString() ?? ""

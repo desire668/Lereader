@@ -16,12 +16,15 @@ enum DiscoverSourceCatalog {
         return haystack.contains(keyword)
     }
 
-    /// 先剔除禁用 / 非文本书源，再按关键词过滤，最后按「置顶顺序 + 原有相对顺序」排序。
+    /// 先剔除禁用 / 不支持的书源，再按关键词过滤，最后按「置顶顺序 + 原有相对顺序」排序。
+    ///
+    /// 漫画源（type=2）与文本源一样要出现在发现页：它的分类浏览、搜索、
+    /// 目录与图片阅读都是独立链路，但入口同属发现页。
     static func visibleSources(all sources: [BookSource],
                                query: String,
                                pinnedKeys: [String]) -> [BookSource] {
         let filtered = sources
-            .filter { $0.enabled && $0.type == 0 }
+            .filter { $0.enabled && ($0.type == 0 || $0.type == 2) }
             .filter { matches($0, query: query) }
         return order(filtered, pinnedKeys: pinnedKeys)
     }

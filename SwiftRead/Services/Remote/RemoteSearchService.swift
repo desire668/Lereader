@@ -140,7 +140,10 @@ enum MultiSourceSearchEngine {
 
     /// 参与搜索的候选：已启用、文本类型、有搜索入口。
     static func candidates(from sources: [BookSource]) -> [BookSource] {
-        sources.filter { BookSourceMaintenance.canSearch($0) }
+        // 文本源与漫画源都可参与搜索：搜索结果各自进入自己的详情/阅读链路。
+        // 注意：小说「换源」不能用这份候选（见 `RemoteSourceSwitchService`），
+        // 那里必须限定文本书源。
+        sources.filter { BookSourceMaintenance.canSearchAny($0) }
     }
 
     /// 执行搜索。

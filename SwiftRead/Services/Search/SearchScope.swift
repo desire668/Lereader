@@ -67,7 +67,7 @@ enum SearchScopeResolver {
             guard source.enabled else {
                 return SearchScopeResolution(sources: [], issue: .sourceDisabled)
             }
-            guard BookSourceMaintenance.canSearch(source) else {
+            guard BookSourceMaintenance.canSearchAny(source) else {
                 return SearchScopeResolution(sources: [], issue: .sourceNotSearchable)
             }
             return SearchScopeResolution(sources: [source], issue: nil)
