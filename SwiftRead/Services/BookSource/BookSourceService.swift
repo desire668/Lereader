@@ -748,8 +748,17 @@ final class BookSourceService {
                                source: BookSource,
                                book: RemoteBook) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
         let rule = source.ruleDictionary("ruleToc")
-        let listRule = (rule["chapterList"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var listRule = (rule["chapterList"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !listRule.isEmpty else { return ([], .noRule) }
+        // 阅读 3.0 约定：章节目录规则前加 `-` 表示倒序（从最新章到最旧章）。
+        var reversedOrder = false
+        if listRule.hasPrefix("-") {
+            reversedOrder = true
+            listRule = String(listRule.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func ordered(_ chapters: [RemoteChapter]) -> [RemoteChapter] {
+            reversedOrder ? chapters.reversed() : chapters
+        }
         let nameRule = rule["chapterName"] ?? "text"
         let urlRule = rule["chapterUrl"] ?? "href"
         // 分卷目录的卷标题标记（如墨阁的 `$.isVolume`）：命中即跳过，避免卷名被当成章节。
@@ -797,7 +806,7 @@ final class BookSourceService {
                     chapters.append(chapter)
                 }
             }
-            return chapters.isEmpty ? ([], .fieldMapping) : (chapters, nil)
+            return ordered(chapters).isEmpty ? ([], .fieldMapping) : (ordered(chapters), nil)
         }
 
         var nodes = document.selectMerged(listRule)
@@ -838,7 +847,7 @@ final class BookSourceService {
                     }
                 }
             }
-            if !objectChapters.isEmpty { return (objectChapters, nil) }
+            if !objectChapters.isEmpty { return (ordered(objectChapters), nil) }
             nodes = fragmentNodes
             if nodes.isEmpty { return ([], .fieldMapping) }
         }
@@ -853,7 +862,7 @@ final class BookSourceService {
             chapters.append(RemoteChapter(name: name, url: resolve(href, base: base)))
         }
         if chapters.isEmpty { return ([], .fieldMapping) }
-        return (chapters, nil)
+        return (ordered(chapters), nil)
     }
 
     /// JSON 目录项 → 章节模型；地址是请求模板时一并保存请求描述。
@@ -1190,7 +1199,8 @@ final class BookSourceService {
     /// - 普通选择器 / `@js:` 返回单个地址
     /// - JS 返回数组（`["u1","u2"]`）或对象数组（`[{url, method, body}]`）
     /// - 空值表示没有下一页
-    private func pageRequests(rule: String,
+    /// 生成后续页请求（正文/漫画分页共用）。
+    func pageRequests(rule: String,
                               document: HTMLDocument,
                               context: LegadoRuleContext,
                               base: URL,
@@ -1263,7 +1273,13 @@ final class BookSourceService {
     /// 归一化为标准 JSONPath：`result` → `$.result`、`result.a.b` → `$.result.a.b`；
     /// 其余规则原样返回。
     static func normalizedJSONPath(_ rule: String) -> String {
-        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        // `@json:` 前缀就是「按 JSONPath 取值」，列表 / 目录 / 字段规则里都有这种写法。
+        // 不剥离的话整串会被当成 HTML 选择器，命中 0 个节点，表现为「没有获取到内容」。
+        if trimmed.hasPrefix("@json:") {
+            trimmed = String(trimmed.dropFirst("@json:".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if trimmed == "result" { return "$.result" }
         if trimmed.hasPrefix("result.") { return "$." + trimmed }
         return trimmed
@@ -1440,7 +1456,8 @@ final class BookSourceService {
 
         if let js = LegadoRuleEngine.jsBody(body) {
             let input = LegadoJSONPath.stringify(item) ?? ""
-            result = LegadoJavaScriptEngine.shared.evaluate(js, result: input, context: context).first ?? ""
+            result = LegadoJavaScriptEngine.shared
+                .evaluate(js, result: input, resultObject: item, context: context).first ?? ""
         } else if body.hasPrefix("$") {
             result = LegadoJSONPath.stringValues(body, in: item).first ?? ""
         } else if let dict = item as? [String: Any], let raw = dict[body] {
@@ -1644,7 +1661,8 @@ final class BookSourceService {
 
     /// 把书源里的地址变成一次真实请求：展开模板 → 展开分页 → 解析 `,{...}` 选项 → 补全相对地址。
     /// 分类、详情、目录、正文都走这里，保证 POST 接口类书源不会被当成 GET 页面。
-    private func prepareRequest(_ raw: String,
+    /// 把书源里的地址变成一次真实请求（漫画正文等外部链路复用）。
+    func prepareRequest(_ raw: String,
                                 source: BookSource,
                                 page: Int = 1,
                                 keyword: String? = nil,

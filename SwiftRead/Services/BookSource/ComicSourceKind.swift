@@ -12,6 +12,35 @@ enum ComicSourceKind {
     /// 书源是否漫画源。
     static func isComic(_ source: BookSource) -> Bool { source.type == 2 }
 
+    // MARK: - 站点无关的稳定键
+
+    /// 漫画的稳定键：只由书籍地址决定，**不要求地址符合某种形态**。
+    ///
+    /// 以前这里用 `/comic/(\d+)` 提取「漫画 ID」，地址结构不同的漫画源会被直接判为
+    /// 「无法识别漫画 ID」而整章失败；现在只取一个稳定哈希，既保证同一本书得到同一个键，
+    /// 也不对站点地址做任何假设。
+    static func stableComicKey(bookURL: String) -> String {
+        let trimmed = bookURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "" : "b" + fnv1a(trimmed)
+    }
+
+    /// 章节的稳定键：用 `RemoteChapter.id`（章节地址 + 名称 + 请求体），
+    /// 保证同一本书里不同章节的缓存键不会相同。
+    static func stableChapterKey(_ chapter: RemoteChapter) -> String {
+        let key = chapter.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return key.isEmpty ? "" : "c" + fnv1a(key)
+    }
+
+    /// FNV-1a 64 位：不引第三方依赖，结果稳定、够短，适合做缓存键。
+    private static func fnv1a(_ text: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x1000_0000_01b3
+        }
+        return String(hash, radix: 16)
+    }
+
     /// 从书籍详情地址里取漫画 ID（`/comic/3359` → `3359`）。
     static func comicID(fromBookURL url: String) -> String? {
         firstNumber(in: url, pattern: #"/comic/(\d+)"#)
@@ -37,28 +66,22 @@ enum ComicSourceKind {
 
     /// 把接口返回的图片地址变成可直接请求的绝对地址。
     ///
-    /// 站点返回三种形态，必须都处理：
-    /// - `//host/path.jpg`：协议相对地址 → 补 `https:`
+    /// 实际站点返回的形态比「三种」多，全部交给通用归一化处理：
+    /// - `//host/path.jpg`：协议相对 → 补 `https:`
     /// - `/upload/x.jpg`：站内绝对路径 → 补站点域名
-    /// - `https://...`：已经是完整地址，原样保留
+    /// - `../x.jpg`、`./x.jpg`、`x.jpg`：相对当前页解析
+    /// - HTML 实体（`&amp;`）、JSON 转义（`\/`）、带空格等非法字符
+    /// - `data:` / `javascript:`：不是可请求的图片，直接丢弃
     static func absoluteImageURL(_ raw: String, siteURL: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") { return trimmed }
-        if trimmed.hasPrefix("//") { return "https:" + trimmed }
-        if trimmed.hasPrefix("/") {
-            let base = siteURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !base.isEmpty else { return nil }
-            return base.hasSuffix("/") ? base + String(trimmed.dropFirst()) : base + trimmed
-        }
-        // 相对文件名（少见）：按站点根拼接。
-        guard !siteURL.isEmpty else { return nil }
-        return siteURL.hasSuffix("/") ? siteURL + trimmed : siteURL + "/" + trimmed
+        ComicImageListExtractor.resolve(raw, baseURL: siteURL)
     }
 
-    /// 是否占位图（试看提示）。必须在归一化前后都能识别，所以按路径片段判断。
+    /// 是否占位图（试看提示 / loading / 1px 占位）。
+    ///
+    /// 判定放在 `ComicImageListExtractor`：那里收的是多家站点的写法，
+    /// 而不是某一个站点的固定路径。
     static func isPlaceholderImage(_ url: String) -> Bool {
-        url.contains(placeholderImagePath)
+        ComicImageListExtractor.isPlaceholder(url)
     }
 
     // MARK: - 图片列表整理
@@ -68,14 +91,6 @@ enum ComicSourceKind {
     /// 顺序必须严格保持接口返回顺序——漫画分镜顺序错了整章就读不通。
     /// 因此这里只做「跳过」不做「排序」，并用 seen 集合去掉重复地址。
     static func normalizedImageURLs(_ raw: [String], siteURL: String) -> [String] {
-        var seen = Set<String>()
-        var output: [String] = []
-        for item in raw {
-            guard let absolute = absoluteImageURL(item, siteURL: siteURL) else { continue }
-            guard !isPlaceholderImage(absolute) else { continue }
-            guard seen.insert(absolute).inserted else { continue }
-            output.append(absolute)
-        }
-        return output
+        ComicImageListExtractor.normalized(raw, baseURL: siteURL)
     }
 }

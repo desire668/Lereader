@@ -41,7 +41,10 @@ final class LegadoJavaScriptEngine {
                       document: HTMLDocument?,
                       text: String?,
                       context: LegadoRuleContext) -> [String] {
-        guard let html = document?.root.outerHTML ?? text else { return [] }
+        // 显式传入的 text 优先：JSON 接口类书源（漫画正文、目录接口）的 `src` / `result`
+        // 必须是原始响应体，而 `HTMLDocument.parse(json)` 的 outerHTML 带了包装节点。
+        let html = text ?? document?.root.outerHTML ?? ""
+        guard !html.isEmpty else { return [] }
         return evaluate(code, result: html, context: context)
     }
 
@@ -53,7 +56,16 @@ final class LegadoJavaScriptEngine {
         return evaluate(code, result: html.isEmpty ? (text ?? "") : html, context: context)
     }
 
+    /// 逐项 JSON 规则：`result` 绑成对象（`result.id` / `result.name` 这类写法要求它是对象）。
+    func evaluateRule(_ code: String, item: Any, context: LegadoRuleContext) -> [String] {
+        evaluate(code, result: LegadoJSONPath.stringify(item) ?? "", resultObject: item, context: context)
+    }
+
     func evaluate(_ code: String, result input: String, context: LegadoRuleContext) -> [String] {
+        evaluate(code, result: input, resultObject: nil, context: context)
+    }
+
+    func evaluate(_ code: String, result input: String, resultObject: Any?, context: LegadoRuleContext) -> [String] {
         var output: [String] = []
         let semaphore = DispatchSemaphore(value: 0)
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,6 +92,11 @@ final class LegadoJavaScriptEngine {
             }
 
             js.setObject(input, forKeyedSubscript: "result" as NSString)
+            // 逐项 JSON 规则（目录项 / 列表项）里 `result` 是对象而不是字符串：
+            // 书源普遍写 `result.id`、`result.name`，绑成字符串只会得到 undefined。
+            if let resultObject {
+                js.setObject(resultObject, forKeyedSubscript: "result" as NSString)
+            }
             // 阅读 3.0 的 JS 规则里 `src` 表示「当前页面的源码」，正文规则常用
             // `src.match(/token=.../)` 这类写法，不注入会直接抛 ReferenceError。
             js.setObject(input, forKeyedSubscript: "src" as NSString)

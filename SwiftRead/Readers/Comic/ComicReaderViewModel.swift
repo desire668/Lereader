@@ -109,12 +109,16 @@ final class ComicReaderViewModel: ObservableObject {
     private let store = ComicReaderPreferences.shared
 
     /// 当前章的图片缓存键（书源 + 漫画 + 章节）。
+    ///
+    /// 三段都来自站点无关的稳定键：以前用 `/comic/(\d+)`、`/view/(\d+)` 提取，
+    /// 地址形态不匹配时会退化成 `书源||`，同一本书的不同章节共用一个缓存键，
+    /// 图片就会串章。现在章节键由 `RemoteChapter.id` 决定，形态无关且章章不同。
     var chapterCacheKey: String {
-        let comicID = ComicSourceKind.comicID(fromBookURL: link.bookURL) ?? ""
-        let chapterID = chapters.indices.contains(currentChapter)
-            ? (ComicSourceKind.chapterID(fromChapterURL: chapters[currentChapter].url) ?? "")
+        let comicKey = ComicSourceKind.stableComicKey(bookURL: link.bookURL)
+        let chapterKey = chapters.indices.contains(currentChapter)
+            ? ComicSourceKind.stableChapterKey(chapters[currentChapter])
             : ""
-        return "\(link.sourceURL)|\(comicID)|\(chapterID)"
+        return "\(link.sourceURL)|\(comicKey)|\(chapterKey)"
     }
 
     var chapterTitle: String {

@@ -72,10 +72,18 @@ enum LegadoRuleEngine {
                 .filter { !$0.isEmpty }
         }
         if let js = jsBody(trimmed) {
+            // 逐项 JSON 求值（目录项 / 列表项）时 `result` 必须是对象。
+            if let item, !(item is String) {
+                return LegadoJavaScriptEngine.shared.evaluateRule(js, item: item, context: context)
+            }
             return LegadoJavaScriptEngine.shared.evaluateRule(js,
                                                               document: document,
                                                               text: text,
                                                               context: context)
+        }
+        // `@json:`：直接对响应 JSON 求值（列表 / 目录 / 正文规则里都有这种写法）。
+        if let path = jsonRulePath(trimmed) {
+            return jsonPathValues(path, text: text ?? document.root.textContent)
         }
         // 规则本身是 HTML 片段（`<p>{{$.data.Content}}</p>`）：模板展开后直接按 HTML 取文本，
         // 不能再送进选择器解析——`<p>...` 不是合法选择器，结果必然是空。
@@ -116,6 +124,14 @@ enum LegadoRuleEngine {
         var result: [String]
         if selector.hasPrefix("$") {
             result = jsonPathValues(selector, text: text ?? document.root.textContent)
+        } else if let (nodeSelector, attribute) = splitAttributeStep(selector),
+                  attributeSteps.contains(attribute.lowercased()) {
+            // 选择器末尾是属性名（`img@src`、`class.content@tag.img@data-original`）：
+            // 图片规则普遍这么写，只取 textContent 会得到一堆空串。
+            let nodes = document.select(nodeSelector)
+            let attributeValues = nodes.compactMap { $0.attribute(attribute) }
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            result = attributeValues.isEmpty ? nodes.map { $0.textContent } : attributeValues
         } else {
             let nodes = document.select(selector)
             result = nodes.map { $0.textContent }
@@ -179,6 +195,9 @@ enum LegadoRuleEngine {
                                                               nodes: nodes,
                                                               text: nil,
                                                               context: context)
+        }
+        if let path = jsonRulePath(trimmed) {
+            return jsonPathValues(path, text: nodes.map(\.outerHTML).joined())
         }
         if let jsRange = trimmed.range(of: "@js:") {
             let prefix = String(trimmed[..<jsRange.lowerBound])
@@ -324,6 +343,12 @@ enum LegadoRuleEngine {
             }
             return collected.filter { !$0.isEmpty }.joined(separator: "\n")
         }
+        // `{{@json:$.data.id}}`：详情 / 目录地址模板里常见，按 JSONPath 在当前对象上取值。
+        if expression.hasPrefix("@json:") {
+            guard let item, let path = jsonRulePath(expression) else { return "" }
+            let values = LegadoJSONPath.stringValues(path, in: item)
+            return values.joined(separator: "\n")
+        }
         if expression.hasPrefix("source.") {
             let name = String(expression.dropFirst(7))
             switch name {
@@ -401,6 +426,36 @@ enum LegadoRuleEngine {
     }
 
     // MARK: - 解析辅助
+
+    /// 选择器末尾可能是一个属性名（`img@src`），这里把它拆出来。
+    ///
+    /// 只在尾部命中白名单属性时生效：`text` / `html` / `all` 这类是取值终止符，不是属性。
+    static let attributeSteps: Set<String> = ["src", "href", "content", "title", "alt", "value",
+                                             "poster", "srcset", "action", "contenturl",
+                                             "data-src", "data-original", "data-url", "data-lazy-src",
+                                             "data-actualsrc", "data-echo", "data-real-src"]
+
+    static func splitAttributeStep(_ selector: String) -> (String, String)? {
+        // 多规则（`&&` / `||`）不拆：属性步骤只出现在单条选择器链上。
+        guard !selector.contains("&&"), !selector.contains("||") else { return nil }
+        guard let at = selector.lastIndex(of: "@") else { return nil }
+        let attribute = String(selector[selector.index(after: at)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !attribute.isEmpty, !attribute.contains(" ") else { return nil }
+        let head = String(selector[..<at]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !head.isEmpty else { return nil }
+        return (head, attribute)
+    }
+
+    /// 识别 `@json:` 前缀：返回可用的 JSONPath（书源省略 `$` 时补上）。
+    static func jsonRulePath(_ rule: String) -> String? {
+        guard rule.hasPrefix("@json:") else { return nil }
+        var path = String(rule.dropFirst("@json:".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+        if !path.hasPrefix("$") { path = "$." + path }
+        return path
+    }
 
     static func jsBody(_ rule: String) -> String? {
         if rule.hasPrefix("@js:") { return String(rule.dropFirst(4)) }

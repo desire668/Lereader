@@ -96,6 +96,23 @@ actor ComicImageLoader {
     private var activeCount = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
+    /// 图片专用会话：**不读系统 Cookie 库**。
+    ///
+    /// 共享会话会把上一个书源（或网页登录）写进 `HTTPCookieStorage` 的 Cookie
+    /// 自动带到任意同域图片请求上，不同书源之间就会互相污染；
+    /// 这里用 ephemeral 会话 + 关闭 Cookie 存储，图片只带当前书源规则里的请求头。
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        return URLSession(configuration: config)
+    }()
+
     init(directory: URL? = nil) {
         let caches = FileManager.default.cachesDirectory
         self.directory = directory ?? caches.appendingPathComponent("ComicPages", isDirectory: true)
@@ -245,53 +262,80 @@ actor ComicImageLoader {
             return .failure("图片地址非法")
         }
 
-        var headers: [String: String] = [:]
+        var sourceHeaders: [String: String] = [:]
+        var sourceURLString = ""
         var sourceReferer = referer
         if let sourceID {
             // 书源请求头（含动态 header 求值结果：UA / Accept-Language / Cookie）。
             let source = await MainActor.run { BookSourceStore.shared.source(id: sourceID) }
             if let source {
-                headers = await MainActor.run { BookSourceService.shared.resolvedHeadersCached(for: source) }
+                sourceHeaders = await MainActor.run { BookSourceService.shared.resolvedHeadersCached(for: source) }
+                sourceURLString = source.sourceURL
                 sourceReferer = referer ?? source.sourceURL
             }
         }
-        if headers.keys.first(where: { $0.lowercased() == "user-agent" }) == nil {
-            headers["User-Agent"] = BookSourceImageLoader.defaultUserAgent
-        }
-        if let sourceReferer, headers.keys.first(where: { $0.lowercased() == "referer" }) == nil {
-            headers["Referer"] = sourceReferer
-        }
+        // 请求头与重试方案统一交给策略层：补齐 Accept / 语言 / UA，跨域不带 Cookie。
+        let plan = ComicImageRequestPolicy.plan(imageURL: url,
+                                                sourceHeaders: sourceHeaders,
+                                                sourceURL: sourceURLString,
+                                                referer: sourceReferer)
 
-        var request = URLRequest(url: parsed)
-        request.timeoutInterval = TimeInterval(max(BookSourceRuntime.shared.contentTimeout, 15))
-        for (name, value) in headers {
-            request.setValue(value, forHTTPHeaderField: name)
-        }
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if Task.isCancelled { return .cancelled }
-            guard let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode) else {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                return .failure("HTTP \(code)")
+        var lastFailure = "网络请求失败"
+        for attempt in 0..<ComicImageRequestPolicy.maxAttempts {
+            var request = URLRequest(url: parsed)
+            request.timeoutInterval = TimeInterval(max(BookSourceRuntime.shared.contentTimeout, 15))
+            // Cookie 已在策略层决定（同域才带），这里不允许系统再补一次。
+            request.httpShouldHandleCookies = false
+            for (name, value) in attempt == 0 ? plan.headers : plan.retryHeaders {
+                request.setValue(value, forHTTPHeaderField: name)
             }
-            guard !data.isEmpty else { return .failure("图片内容为空") }
-            // 反盗链的典型形态：200 + HTML。
-            let mime = (response as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
-            if mime.contains("html") { return .failure("返回内容不是图片") }
-            guard let image = UIImage(data: data) else { return .failure("图片解码失败") }
 
-            memory.store(image, forKey: key)
-            writeDisk(data, chapterKey: chapterKey, url: url)
-            return .image(image)
-        } catch is CancellationError {
-            return .cancelled
-        } catch let error as URLError {
-            if error.code == .cancelled { return .cancelled }
-            return .failure(error.code == .timedOut ? "请求超时" : "网络请求失败")
-        } catch {
-            return .failure("网络请求失败")
+            do {
+                let (data, response) = try await session.data(for: request)
+                if Task.isCancelled { return .cancelled }
+                let http = response as? HTTPURLResponse
+                let status = http?.statusCode ?? 0
+                let mime = http?.mimeType?.lowercased() ?? ""
+                if !(200..<400).contains(status) {
+                    lastFailure = "HTTP \(status)"
+                    if ComicImageRequestPolicy.shouldRetry(statusCode: status, error: nil),
+                       attempt < ComicImageRequestPolicy.maxAttempts - 1 {
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        continue
+                    }
+                    return .failure(lastFailure)
+                }
+                guard !data.isEmpty else { return .failure("图片内容为空") }
+                // 反盗链的典型形态：200 + HTML。
+                if ComicImageRequestPolicy.isHTMLResponse(mimeType: mime, bodyPrefix: data) {
+                    lastFailure = "返回内容不是图片"
+                    if attempt < ComicImageRequestPolicy.maxAttempts - 1 {
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        continue
+                    }
+                    return .failure(lastFailure)
+                }
+                guard let image = UIImage(data: data) else { return .failure("图片解码失败") }
+
+                memory.store(image, forKey: key)
+                writeDisk(data, chapterKey: chapterKey, url: url)
+                return .image(image)
+            } catch is CancellationError {
+                return .cancelled
+            } catch let error as URLError {
+                if error.code == .cancelled { return .cancelled }
+                lastFailure = error.code == .timedOut ? "请求超时" : "网络请求失败"
+                if ComicImageRequestPolicy.shouldRetry(statusCode: nil, error: error),
+                   attempt < ComicImageRequestPolicy.maxAttempts - 1 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                return .failure(lastFailure)
+            } catch {
+                return .failure("网络请求失败")
+            }
         }
+        return .failure(lastFailure)
     }
 
     // MARK: - 磁盘

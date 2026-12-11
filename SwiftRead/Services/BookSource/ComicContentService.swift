@@ -6,16 +6,16 @@ import Foundation
 /// - 小说：`BookSourceService.content(...)` → `RemoteChapterContent.text`
 /// - 漫画：本类型 `content(...)` → `ComicChapterContent.imageURLs`
 ///
-/// 漫画源的 `ruleContent.content` 是一段 JS，返回拼好的 `<img>` HTML。这里**不把 HTML
-/// 当正文**，而是：
-/// 1. 用与小说完全相同的规则求值链路执行那段 JS（复用 JS 引擎、java.ajax、书源变量）；
-/// 2. 从输出里只抽取 `<img src>`，转成有序图片地址数组；
-/// 3. 识别 VIP 标记（书源脚本会追加一段固定提示文字），标记为受限而不是解析失败。
-///
-/// 这样既保留了书源原始规则（不重写、不硬编码站点接口），又让漫画走图片链路。
+/// 漫画源的 `ruleContent.content` 输出形态并不统一（阅读 3.0 没有规定）：
+/// JS 拼好的 `<img>` HTML、JS 返回的 URL 数组、`@json:` 返回的 JSON、纯文本地址行。
+/// 这里**不把输出当正文**，而是：
+/// 1. 用与小说完全相同的规则求值链路执行规则（复用 JS 引擎、java.ajax、书源变量、请求模板）；
+/// 2. 支持 `ruleContent.nextContentUrl` 的分页正文（多页图片按页序拼接）；
+/// 3. 交给 `ComicImageListExtractor` 按结构抽图片地址（不看站点、不看书源 ID）；
+/// 4. 识别 VIP 标记（书源脚本会追加提示文字），标记为受限而不是解析失败。
 struct ComicContentService {
 
-    /// 书源脚本在 VIP 章节追加的提示文案特征（与 8357 的规则一致，同时兼容同类站点写法）。
+    /// 书源脚本在 VIP 章节追加的提示文案特征（书源脚本层面的通用写法，不是站点域名判断）。
     static let lockedMarkers = [
         "【需登录/付费】",
         "阅币/VIP",
@@ -28,6 +28,9 @@ struct ComicContentService {
         "【解析失败】",
         "本章未取到图片"
     ]
+
+    /// 单章最多拼接的正文页数（`nextContentUrl`）。与小说正文的上限保持一致。
+    static let maxContentPages = 8
 
     private let service: BookSourceService
 
@@ -45,15 +48,9 @@ struct ComicContentService {
     func content(for chapter: RemoteChapter,
                  book: RemoteBook,
                  source: BookSource) async -> ComicContentResult {
-        let comicID = ComicSourceKind.comicID(fromBookURL: book.bookURL)
-        let chapterID = ComicSourceKind.chapterID(fromChapterURL: chapter.url)
-
-        guard let comicID else {
-            return ComicContentResult(error: .missingComicId)
-        }
-        guard let chapterID else {
-            return ComicContentResult(error: .missingChapterId)
-        }
+        // 稳定键只要求「同一本书 / 同一章得到同一个键」，不对地址形态做任何假设。
+        let comicKey = ComicSourceKind.stableComicKey(bookURL: book.bookURL)
+        let chapterKey = ComicSourceKind.stableChapterKey(chapter)
 
         let rule = source.ruleDictionary("ruleContent")
         let contentRule = (rule["content"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -61,59 +58,120 @@ struct ComicContentService {
             return ComicContentResult(error: .emptyImageList)
         }
 
-        // 直接复用小说正文的规则求值链路：JS 规则、java.ajax、书源变量、
-        // `{{...}}` 模板全部照旧执行，保证「不重写书源规则」。
-        let raw: String
-        do {
-            let text = try await evaluateContentRule(contentRule,
-                                                     chapter: chapter,
-                                                     book: book,
-                                                     source: source)
-            raw = text
-        } catch {
-            return ComicContentResult(error: .requestFailed(error.localizedDescription))
+        // 章节地址可能是 POST 模板（`地址,{method,body,headers}`），
+        // 目录给出的 `requestSpec` 也必须一并复用，否则接口型漫画源只能拿到首页。
+        guard !chapter.url.isEmpty,
+              let spec = service.prepareRequest(chapter.url, source: source, base: chapter.requestSpec) else {
+            return ComicContentResult(error: .requestFailed("章节地址为空或无法解析"))
         }
 
-        return Self.parse(raw: raw,
-                          chapter: chapter,
-                          comicID: comicID,
-                          chapterID: chapterID,
-                          siteURL: source.sourceURL)
+        let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
+        guard let first = await fetch(spec: spec, source: source, referer: referer, book: book, chapter: chapter) else {
+            return ComicContentResult(error: .requestFailed("章节页请求失败"))
+        }
+
+        // 规则求值与小说正文完全一致（`<js>` / `@js:` / `@json:` / 选择器 / 模板），
+        // 拿到输出后再按结构抽图片——不能直接把章节页 HTML 当图片列表。
+        var text = evaluate(contentRule, page: first)
+        var images = ComicImageListExtractor.imageURLs(fromRaw: text, baseURL: first.finalURL)
+        var visited = Set([spec.url])
+        var pages = 1
+
+        // 正文分页：`nextContentUrl` 可能是选择器、地址、地址数组或对象数组。
+        if let nextRule = rule["nextContentUrl"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !nextRule.isEmpty {
+            var queue = service.pageRequests(rule: nextRule,
+                                             document: first.document,
+                                             context: first.context,
+                                             base: URL(string: first.finalURL) ?? URL(fileURLWithPath: "/"),
+                                             source: source,
+                                             limit: Self.maxContentPages)
+            while pages < Self.maxContentPages, !queue.isEmpty {
+                let next = queue.removeFirst()
+                guard visited.insert(next.url).inserted else { continue }
+                guard let page = await fetch(spec: next, source: source, referer: spec.url,
+                                             book: book, chapter: chapter) else { continue }
+                pages += 1
+                let pageText = evaluate(contentRule, page: page)
+                images = ComicImageListExtractor.merged([
+                    images,
+                    ComicImageListExtractor.imageURLs(fromRaw: pageText, baseURL: page.finalURL)
+                ])
+                text += "\n" + pageText
+                // 下一页规则可能要在新页面上重新求值（相对地址 / 页码递增）。
+                queue.append(contentsOf: service.pageRequests(rule: nextRule,
+                                                              document: page.document,
+                                                              context: page.context,
+                                                              base: URL(string: page.finalURL) ?? URL(fileURLWithPath: "/"),
+                                                              source: source,
+                                                              limit: Self.maxContentPages - pages))
+            }
+        }
+
+        // 受限判定：脚本命中 VIP 文案，或占位图之后的图片被站点截断。
+        let locked = Self.isLockedOutput(text)
+        let notice = locked ? Self.lockedNotice(from: text) : nil
+
+        if images.isEmpty {
+            // 受限且一张真实图都没有：这是「需要登录」，不是「解析失败」。
+            if locked {
+                return ComicContentResult(content: ComicChapterContent(sourceId: source.sourceURL,
+                                                                      comicId: comicKey,
+                                                                      chapterId: chapterKey,
+                                                                      chapterName: chapter.name,
+                                                                      imageURLs: [],
+                                                                      isLocked: true,
+                                                                      lockedNotice: notice),
+                                          error: .locked(notice: notice ?? Self.defaultLockedNotice))
+            }
+            return ComicContentResult(error: .emptyImageList)
+        }
+
+        return ComicContentResult(content: ComicChapterContent(sourceId: source.sourceURL,
+                                                              comicId: comicKey,
+                                                              chapterId: chapterKey,
+                                                              chapterName: chapter.name,
+                                                              imageURLs: images,
+                                                              isLocked: locked,
+                                                              lockedNotice: notice))
     }
 
     // MARK: - 规则求值
 
-    /// 执行 `ruleContent.content`，拿到脚本输出的 HTML / 纯文本。
-    private func evaluateContentRule(_ contentRule: String,
-                                     chapter: RemoteChapter,
-                                     book: RemoteBook,
-                                     source: BookSource) async throws -> String {
-        // 章节页地址可能带请求模板（POST 等），与小说正文一样先展开成一次请求。
-        guard !chapter.url.isEmpty else {
-            throw ComicContentError.missingChapterId
-        }
-        let spec = LegadoRequestSpec.parse(chapter.url)
-        let requestURL = spec.url.isEmpty ? chapter.url : spec.url
+    /// 一次章节页请求的结果（文档、规则上下文、最终地址）。
+    struct Page {
+        var text: String
+        var document: HTMLDocument
+        var context: LegadoRuleContext
+        var finalURL: String
+    }
 
+    /// 请求一页并构建规则上下文（与小说正文完全同源）。
+    private func fetch(spec: LegadoRequestSpec,
+                       source: BookSource,
+                       referer: String?,
+                       book: RemoteBook,
+                       chapter: RemoteChapter) async -> Page? {
         let response: BookSourceResponse
         do {
-            response = try await service.fetchRawPage(url: requestURL,
+            response = try await service.fetchRawPage(url: spec.url,
                                                       method: spec.method,
                                                       body: spec.body,
                                                       charset: spec.charset,
                                                       extraHeaders: spec.headers,
                                                       source: source,
-                                                      referer: book.bookURL.isEmpty ? source.sourceURL : book.bookURL,
+                                                      referer: referer,
                                                       timeout: BookSourceRuntime.shared.contentTimeout)
         } catch BookSourceNetworkError.emptyResponse {
-            // 章节页取不到时，JS 规则仍可能只靠接口拿图（本源的图片接口独立于章节页）。
+            // 章节页取不到时，JS 规则仍可能只靠独立接口拿图（图片接口与章节页分离的站点）。
             // 给脚本一个空 result 继续执行，而不是直接失败。
             response = BookSourceResponse(data: Data(),
                                           text: "",
-                                          finalURL: URL(string: requestURL) ?? URL(fileURLWithPath: "/"),
+                                          finalURL: URL(string: spec.url) ?? URL(fileURLWithPath: "/"),
                                           statusCode: 200)
+        } catch {
+            return nil
         }
-
         let document = HTMLDocument.parse(response.text)
         let context = LegadoRuleContext(source: source,
                                         baseURL: response.finalURL,
@@ -122,35 +180,53 @@ struct ComicContentService {
                                                "bookUrl": book.bookURL,
                                                "origin": book.bookURL],
                                         chapter: ["title": chapter.name, "url": chapter.url])
-        // 规则求值与小说正文完全一致：`LegadoRuleEngine.values` 会识别 `<js>` / `@js:`，
-        // 并注入 book / baseUrl / java.ajax，书源脚本无需任何改写。
-        let values = LegadoRuleEngine.values(contentRule, in: document, context: context)
+        return Page(text: response.text,
+                    document: document,
+                    context: context,
+                    finalURL: response.finalURL.absoluteString)
+    }
+
+    /// 执行 `ruleContent.content`，拿到规则输出（HTML / 文本 / JSON 字符串）。
+    ///
+    /// 响应体本身是 JSON 时把原文交给脚本（接口型漫画源的 `src` / `result` 就是它）；
+    /// HTML 响应不传 text，避免选择器落空时把整页 HTML 当图片列表。
+    private func evaluate(_ rule: String, page: Page) -> String {
+        let trimmed = page.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isJSONBody = trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+        let values = LegadoRuleEngine.values(rule,
+                                             in: page.document,
+                                             context: page.context,
+                                             text: isJSONBody ? page.text : nil)
         return values.joined(separator: "\n")
     }
 
     // MARK: - 输出解析
 
-    /// 把脚本输出解析成图片列表 / 受限 / 失败。
+    /// 把规则输出解析成图片列表 / 受限 / 失败。
+    ///
+    /// - Parameter pageURL: 相对图片地址的基准（章节页地址）；缺省按书源地址解析。
     static func parse(raw: String,
                       chapter: RemoteChapter,
                       comicID: String,
                       chapterID: String,
-                      siteURL: String) -> ComicContentResult {
+                      siteURL: String,
+                      pageURL: String? = nil) -> ComicContentResult {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             return ComicContentResult(error: .emptyImageList)
         }
 
-        // 1) 抽出 <img src="...">（顺序即分镜顺序）。
-        let rawImages = extractImageSources(from: text)
-        let images = ComicSourceKind.normalizedImageURLs(rawImages, siteURL: siteURL)
+        let base = pageURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedBase = base.isEmpty ? siteURL : base
 
-        // 2) 受限判定：脚本命中 VIP 文案，或占位图之后的图片被站点截断。
+        // 1) 按结构抽图片地址（HTML / JSON / 地址行都认），顺序即分镜顺序。
+        let images = ComicImageListExtractor.imageURLs(fromRaw: text, baseURL: resolvedBase)
+
+        // 2) 受限判定：脚本命中 VIP 文案。
         let locked = isLockedOutput(text)
         let notice = locked ? lockedNotice(from: text) : nil
 
         if images.isEmpty {
-            // 受限且一张真实图都没有：这是「需要登录」，不是「解析失败」。
             if locked {
                 return ComicContentResult(content: ComicChapterContent(sourceId: siteURL,
                                                                       comicId: comicID,
@@ -177,33 +253,9 @@ struct ComicContentService {
         return ComicContentResult(content: content)
     }
 
-    /// 从 HTML / 纯文本里按出现顺序取 `<img src>`。
-    ///
-    /// 用 HTML 解析器而不是正则，避免属性顺序、单双引号、`data-src` 之类的写法差异；
-    /// 解析器拿不到（脚本返回的不是合法 HTML）时再退回正则兜底。
+    /// 从 HTML / 纯文本里按出现顺序取 `<img src>`（保留给旧调用方与测试）。
     static func extractImageSources(from text: String) -> [String] {
-        var output: [String] = []
-        let document = HTMLDocument.parse(text)
-        for node in document.select("img") {
-            // 懒加载站点会把真实地址放在 data-src / data-original，src 是占位图。
-            for key in ["src", "data-src", "data-original", "data-url"] {
-                if let value = node.attribute(key), !value.isEmpty {
-                    output.append(value)
-                    break
-                }
-            }
-        }
-        if !output.isEmpty { return output }
-
-        // 兜底：解析器没识别出节点（片段不完整 / 转义过的 HTML）。
-        guard let regex = try? NSRegularExpression(pattern: #"<img[^>]+src\s*=\s*["']([^"']+)["']"#,
-                                                   options: [.caseInsensitive]) else { return [] }
-        let range = NSRange(location: 0, length: (text as NSString).length)
-        for match in regex.matches(in: text, range: range) {
-            guard match.numberOfRanges > 1, let captured = Range(match.range(at: 1), in: text) else { continue }
-            output.append(String(text[captured]))
-        }
-        return output
+        ComicImageListExtractor.htmlImageSources(from: text)
     }
 
     /// 输出是否表示「需要登录 / 付费」。

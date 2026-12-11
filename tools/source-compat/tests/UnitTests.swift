@@ -4748,6 +4748,282 @@ struct UnitTests {
         check("求值结果不再含 js 标签",
               "\(evaluated.first?.contains("<js>") ?? true)", "false")
 
+        print("\n—— 24. 通用漫画兼容层（M18）——")
+
+        // 真实书源样本：yckceo 8357（单源）与 1174（9 个源的集合，其中 8 个漫画源）。
+        let fixturesDir = ProcessInfo.processInfo.environment["SRC_FIXTURES"]
+            ?? (FileManager.default.currentDirectoryPath + "/tools/source-compat/fixtures")
+        func fixture(_ name: String) -> Data? {
+            let url = URL(fileURLWithPath: fixturesDir).appendingPathComponent(name)
+            return try? Data(contentsOf: url)
+        }
+        func fixtureSources(_ name: String) -> [[String: Any]] {
+            guard let data = fixture(name) else { return [] }
+            let json = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]))
+            if let array = json as? [[String: Any]] { return array }
+            if let dict = json as? [String: Any] { return [dict] }
+            return []
+        }
+        func fixtureSource(_ dict: [String: Any]) -> BookSource? {
+            guard let raw = try? JSONSerialization.data(withJSONObject: dict),
+                  let name = dict["bookSourceName"] as? String,
+                  let url = dict["bookSourceUrl"] as? String else { return nil }
+            return BookSource(id: UUID(), name: name, group: "漫画", sourceURL: url,
+                              type: dict["bookSourceType"] as? Int ?? 0,
+                              enabled: true, enabledExplore: true,
+                              exploreURL: dict["exploreUrl"] as? String ?? "",
+                              searchURL: dict["searchUrl"] as? String ?? "",
+                              header: dict["header"] as? String ?? "",
+                              comment: "", weight: 0, lastUpdateTime: 0,
+                              importedAt: Date(), collectionName: nil, rawJSON: raw)
+        }
+
+        let sample8357 = fixtureSources("source-8357.json")
+        let sample1174 = fixtureSources("source-1174.json")
+        check("样本 8357 已载入", "\(sample8357.count)", "1")
+        check("样本 1174 已载入（9 源）", "\(sample1174.count)", "9")
+
+        let comic8357 = sample8357.compactMap(fixtureSource)
+        let comic1174 = sample1174.compactMap(fixtureSource)
+        check("8357 识别为漫画源", "\(comic8357.first.map { ComicSourceKind.isComic($0) } ?? false)", "true")
+        let comicCount1174 = comic1174.filter { ComicSourceKind.isComic($0) }.count
+        check("1174 集合内 8 个漫画源全部识别", "\(comicCount1174)", "8")
+        check("1174 里的文本书源未被误判",
+              "\(comic1174.filter { !ComicSourceKind.isComic($0) }.count)", "1")
+        check("类型分发只看 bookSourceType",
+              "\(comic1174.filter { $0.type == 2 && !$0.searchURL.isEmpty }.count > 0)", "true")
+
+        // 24a. 稳定键：不依赖 /comic/、/view/ 形态（这是旧实现的硬门禁）
+        let tukuBookURL = "https://www.tuku.cc/manga-70923/"
+        let tukuChapterA = RemoteChapter(name: "第1201话", url: "https://www.tuku.cc/chapter923408/")
+        let tukuChapterB = RemoteChapter(name: "第1200话", url: "https://www.tuku.cc/chapter923407/")
+        let stableBook = ComicSourceKind.stableComicKey(bookURL: tukuBookURL)
+        check("非 /comic/ 地址也有稳定漫画键", stableBook.isEmpty ? "空" : "非空", "非空")
+        check("同一本书键值稳定",
+              "\(stableBook == ComicSourceKind.stableComicKey(bookURL: tukuBookURL))", "true")
+        check("不同书键值不同",
+              "\(stableBook != ComicSourceKind.stableComicKey(bookURL: "https://www.tuku.cc/manga-8133/"))", "true")
+        let stableChapterA = ComicSourceKind.stableChapterKey(tukuChapterA)
+        let stableChapterB = ComicSourceKind.stableChapterKey(tukuChapterB)
+        check("章节键非空", stableChapterA.isEmpty ? "空" : "非空", "非空")
+        check("不同章节键值不同（图片不会串章）", "\(stableChapterA != stableChapterB)", "true")
+        check("旧版正则确实认不出这种地址（证明新链路不再依赖它）",
+              ComicSourceKind.comicID(fromBookURL: tukuBookURL) == nil ? "nil" : "取到", "nil")
+
+        // 24b. 真实规则 + 真实响应：图库漫画（1174-7）的 selectors + JS 组合
+        let tukuSource = comic1174.first { $0.name.contains("图库") }
+        let tukuContentRule = tukuSource?.ruleDictionary("ruleContent")["content"] ?? ""
+        check("图库源正文规则已取到", tukuContentRule.isEmpty ? "空" : "非空", "非空")
+        let tukuHTML = fixture("tuku-chapter-sample.html").flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check("真实章节样本已载入", "\(tukuHTML.contains("data-original"))", "true")
+        let tukuDoc = HTMLDocument.parse(tukuHTML)
+        let tukuCtx = LegadoRuleContext(source: tukuSource ?? comicSource,
+                                        baseURL: URL(string: "https://www.tuku.cc/chapter923408/"))
+        let tukuRuleOutput = LegadoRuleEngine.values(tukuContentRule, in: tukuDoc, context: tukuCtx)
+            .joined(separator: "\n")
+        let tukuImages = ComicImageListExtractor.imageURLs(fromRaw: tukuRuleOutput,
+                                                           baseURL: "https://www.tuku.cc/chapter923408/")
+        check("真实规则解出 3 张图片", "\(tukuImages.count)", "3")
+        check("取的是 data-original 而不是占位 src",
+              "\(tukuImages.first?.contains("image1041.tuku.cc") ?? false)", "true")
+        check("懒加载占位图没有被当成分镜",
+              "\(tukuImages.contains { $0.contains("manga-img-default") })", "false")
+        check("图片顺序与页面一致",
+              "\(tukuImages.first?.contains("/1_5278.jpg") ?? false)/\(tukuImages.last?.contains("/3_4119.jpg") ?? false)",
+              "true/true")
+
+        // 24c. 输出形态：HTML / JSON 数组 / JS 数组 / JS 返回 JSON / JSONPath
+        let cdnBase = "https://www.tuku.cc/chapter923408/"
+        let htmlImages = ComicImageListExtractor.imageURLs(
+            fromRaw: #"<img src="/a/1.jpg"><img data-original="//cdn.x/2.jpg"><img src="3.jpg">"#,
+            baseURL: cdnBase)
+        check("HTML 图片节点按顺序提取", "\(htmlImages.count)", "3")
+        check("站内绝对路径补全", htmlImages.first ?? "nil", "https://www.tuku.cc/a/1.jpg")
+        check("协议相对地址补全", htmlImages[1], "https://cdn.x/2.jpg")
+        check("相对地址按章节页补全", htmlImages[2], "https://www.tuku.cc/chapter923408/3.jpg")
+
+        let jsonArrayImages = ComicImageListExtractor.imageURLs(
+            fromRaw: #"["https://cdn.x/1.jpg","https://cdn.x/2.jpg"]"#, baseURL: cdnBase)
+        check("JSON 字符串数组被识别", "\(jsonArrayImages.count)", "2")
+
+        let jsonObjectImages = ComicImageListExtractor.imageURLs(
+            fromRaw: #"{"data":{"images":[{"url":"https://cdn.x/1.jpg"},{"img":"https://cdn.x/2.jpg"}]}}"#,
+            baseURL: cdnBase)
+        check("JSON 对象里的图片数组被识别", "\(jsonObjectImages.count)", "2")
+        check("不同字段名都能取到", jsonObjectImages.joined(separator: ","),
+              "https://cdn.x/1.jpg,https://cdn.x/2.jpg")
+
+        let jsArrayRule = #"@js:["https://cdn.x/js1.jpg","https://cdn.x/js2.jpg"]"#
+        let jsArrayValues = LegadoRuleEngine.values(jsArrayRule, in: HTMLDocument.parse(""),
+                                                    context: tukuCtx)
+        let jsArrayImages = ComicImageListExtractor.imageURLs(fromRaw: jsArrayValues.joined(separator: "\n"),
+                                                              baseURL: cdnBase)
+        check("JS 返回数组被识别", "\(jsArrayImages.count)", "2")
+
+        let jsObjectRule = #"@js:JSON.stringify({data:{images:[{url:"https://cdn.x/o1.jpg"},{url:"https://cdn.x/o2.jpg"}]}})"#
+        let jsObjectValues = LegadoRuleEngine.values(jsObjectRule, in: HTMLDocument.parse(""),
+                                                     context: tukuCtx)
+        let jsObjectImages = ComicImageListExtractor.imageURLs(fromRaw: jsObjectValues.joined(separator: "\n"),
+                                                               baseURL: cdnBase)
+        check("JS 返回 JSON 对象被识别", "\(jsObjectImages.count)", "2")
+
+        let jsonPathDoc = HTMLDocument.parse("")
+        let jsonPathValues = LegadoRuleEngine.values(#"@json:$.data.images[*].url"#,
+                                                     in: jsonPathDoc,
+                                                     context: tukuCtx,
+                                                     text: #"{"data":{"images":[{"url":"https://cdn.x/p1.jpg"},{"url":"https://cdn.x/p2.jpg"}]}}"#)
+        check("JSONPath 规则在响应体上求值", "\(jsonPathValues.count)", "2")
+        check("JSONPath 取到的是地址", jsonPathValues.first ?? "nil", "https://cdn.x/p1.jpg")
+
+        // 24d. 地址归一化细节：实体、转义、../、非法字符、data:
+        check("HTML 实体解码",
+              ComicImageListExtractor.resolve("/a.jpg?x=1&amp;y=2", baseURL: cdnBase) ?? "nil",
+              "https://www.tuku.cc/a.jpg?x=1&y=2")
+        check("JSON 转义解码",
+              ComicImageListExtractor.resolve(#"https:\/\/cdn.x\/a.jpg"#, baseURL: cdnBase) ?? "nil",
+              "https://cdn.x/a.jpg")
+        check("上一级目录解析",
+              ComicImageListExtractor.resolve("../up/a.jpg", baseURL: cdnBase) ?? "nil",
+              "https://www.tuku.cc/up/a.jpg")
+        check("data: 内联图被丢弃",
+              ComicImageListExtractor.resolve("data:image/png;base64,AAA", baseURL: cdnBase) ?? "nil", "nil")
+        check("带空格的地址被转义",
+              ComicImageListExtractor.resolve("/a b.jpg", baseURL: cdnBase) ?? "nil",
+              "https://www.tuku.cc/a%20b.jpg")
+
+        // 24e. 顺序 / 多页合并 / 占位图
+        check("多页合并保持页序并去重",
+              ComicImageListExtractor.merged([["a", "b"], ["b", "c"]]).joined(separator: ","),
+              "a,b,c")
+        check("试看占位图被过滤",
+              "\(ComicImageListExtractor.isPlaceholder("https://www.manhuav.com/skin/images/shikan.png"))", "true")
+        check("加载占位图被过滤",
+              "\(ComicImageListExtractor.isPlaceholder("https://www.tuku.cc/assets/images/manga-img-default.jpg"))", "true")
+        check("正常分镜不被误判",
+              "\(ComicImageListExtractor.isPlaceholder("https://image1041.tuku.cc/1/432/1864408/1_5278.jpg"))", "false")
+
+        // 24f. 图片请求头：书源值优先、通用值补齐、跨域不带凭据
+        let sameSitePlan = ComicImageRequestPolicy.plan(
+            imageURL: "https://www.src.com/img/1.jpg",
+            sourceHeaders: ["User-Agent": "UA-SRC", "Cookie": "sid=1", "Referer": "https://www.src.com/ch/1"],
+            sourceURL: "https://www.src.com",
+            referer: "https://www.src.com/ch/1")
+        check("书源 UA 优先", sameSitePlan.headers["User-Agent"] ?? "nil", "UA-SRC")
+        check("同域图片保留 Cookie", sameSitePlan.headers["Cookie"] ?? "nil", "sid=1")
+        check("补齐 Accept", "\(sameSitePlan.headers["Accept"]?.contains("image/") ?? false)", "true")
+        check("补齐 Accept-Language", sameSitePlan.headers["Accept-Language"] != nil ? "有" : "无", "有")
+        check("重试方案去掉 Referer", "\(sameSitePlan.retryHeaders["Referer"] == nil)", "true")
+
+        let crossSitePlan = ComicImageRequestPolicy.plan(
+            imageURL: "https://cdn.other.com/1.jpg",
+            sourceHeaders: ["Cookie": "sid=1", "X-Token": "t", "Referer": "https://www.src.com/ch/1"],
+            sourceURL: "https://www.src.com",
+            referer: "https://www.src.com/ch/1")
+        check("跨域图片不带 Cookie", "\(crossSitePlan.headers["Cookie"] == nil)", "true")
+        check("跨域图片不带站点私有头", "\(crossSitePlan.headers["X-Token"] == nil)", "true")
+        check("跨域仍保留 Referer（防盗链需要）",
+              "\(crossSitePlan.headers["Referer"] != nil)", "true")
+
+        // 24g. Cookie 隔离：两个书源的同域图片互不串用
+        let aPlan = ComicImageRequestPolicy.plan(imageURL: "https://www.a.com/1.jpg",
+                                                 sourceHeaders: ["Cookie": "a=1"],
+                                                 sourceURL: "https://www.a.com",
+                                                 referer: nil)
+        let bPlan = ComicImageRequestPolicy.plan(imageURL: "https://www.b.com/1.jpg",
+                                                 sourceHeaders: ["Cookie": "b=1"],
+                                                 sourceURL: "https://www.b.com",
+                                                 referer: nil)
+        check("A 源只带自己的 Cookie", aPlan.headers["Cookie"] ?? "nil", "a=1")
+        check("B 源图片不含 A 源 Cookie",
+              "\((bPlan.headers["Cookie"] ?? "").contains("a=1"))", "false")
+        check("同站判定含子域",
+              "\(ComicImageRequestPolicy.isSameSite(sourceHost: "src.com", requestHost: "img.src.com"))", "true")
+        check("不同主域判定跨站",
+              "\(ComicImageRequestPolicy.isSameSite(sourceHost: "src.com", requestHost: "src-cdn.com"))", "false")
+
+        // 24h. 重试与错误响应
+        check("5xx 可重试", "\(ComicImageRequestPolicy.shouldRetry(statusCode: 503, error: nil))", "true")
+        check("超时可重试",
+              "\(ComicImageRequestPolicy.shouldRetry(statusCode: nil, error: URLError(.timedOut)))", "true")
+        check("403 不重试", "\(ComicImageRequestPolicy.shouldRetry(statusCode: 403, error: nil))", "false")
+        check("404 不重试", "\(ComicImageRequestPolicy.shouldRetry(statusCode: 404, error: nil))", "false")
+        check("HTML 响应可识别",
+              "\(ComicImageRequestPolicy.isHTMLResponse(mimeType: "text/html", bodyPrefix: Data()))", "true")
+        check("HTML 内容前缀可识别",
+              "\(ComicImageRequestPolicy.isHTMLResponse(mimeType: nil, bodyPrefix: Data("<!DOCTYPE html><html>".utf8)))", "true")
+        check("图片字节不被误判",
+              "\(ComicImageRequestPolicy.isHTMLResponse(mimeType: "image/jpeg", bodyPrefix: Data([0xFF, 0xD8, 0xFF])))", "false")
+
+        let antiLeech = ComicContentService.parse(raw: "<html><body>403 Forbidden</body></html>",
+                                                  chapter: tukuChapterA,
+                                                  comicID: "b1",
+                                                  chapterID: "c1",
+                                                  siteURL: "https://www.tuku.cc",
+                                                  pageURL: "https://www.tuku.cc/chapter923408/")
+        check("反盗链 HTML 不当成图片", "\(antiLeech.content == nil)", "true")
+        check("空图片列表错误可识别",
+              "\(antiLeech.error == ComicContentError.emptyImageList)", "true")
+        let emptyRaw = ComicContentService.parse(raw: "   ",
+                                                 chapter: tukuChapterA,
+                                                 comicID: "b1",
+                                                 chapterID: "c1",
+                                                 siteURL: "https://www.tuku.cc")
+        check("空响应不崩溃", "\(emptyRaw.content == nil && emptyRaw.error != nil)", "true")
+
+        // 24i. 目录分页：真实 8357 nextTocUrl 规则（JS 解析 totalPage 生成后续页）
+        let tocSource = comic8357.first ?? comicSource
+        let nextTocRule = tocSource.ruleDictionary("ruleToc")["nextTocUrl"] ?? ""
+        let comicTocCtx = LegadoRuleContext(source: tocSource,
+                                            baseURL: URL(string: "https://www.manhuav.com"),
+                                            book: ["bookUrl": "https://www.manhuav.com/comic/3359"])
+        let tocPageJSON = #"{"totalPage":3,"data":[{"Name":"第1话","Url":"/view/1.html"}]}"#
+        let nextTocValues = LegadoJavaScriptEngine.shared.evaluate(
+            LegadoRuleEngine.jsBody(nextTocRule) ?? "",
+            result: tocPageJSON,
+            context: comicTocCtx)
+        check("真实目录分页规则生成后续页", "\(nextTocValues.count)", "2")
+        check("后续页带页码参数",
+              "\(nextTocValues.first?.contains("page=1") ?? false)", "true")
+
+        // 通用目录分页请求生成：选择器规则 → 绝对地址
+        let pagingSource = comic1174.first { $0.name.contains("搬运") } ?? comicSource
+        let pagingDoc = HTMLDocument.parse(#"<div class="uk-alert-warning"></div><a href="/chapter/2/" >下一页</a>"#)
+        let pagingCtx = LegadoRuleContext(source: pagingSource,
+                                          baseURL: URL(string: "https://www.antbyw.com"),
+                                          book: ["bookUrl": "https://www.antbyw.com/x"])
+        let pagingSpecs = BookSourceService.shared.pageRequests(
+            rule: "a:contains(下一页)@href",
+            document: pagingDoc,
+            context: pagingCtx,
+            base: URL(string: "https://www.antbyw.com/plugin.php?id=1")!,
+            source: pagingSource,
+            limit: 5)
+        check("选择器分页规则生成请求", "\(pagingSpecs.count)", "1")
+        check("分页地址补全为绝对地址",
+              pagingSpecs.first?.url ?? "nil", "https://www.antbyw.com/chapter/2/")
+
+        // 24j. 正文分页：真实 漫蛙 nextContentUrl（JS 解析分页数生成地址数组）
+        let manwaSource = comic1174.first { $0.name == "漫蛙" }
+        let manwaNextRule = manwaSource?.ruleDictionary("ruleContent")["nextContentUrl"] ?? ""
+        check("漫蛙正文分页规则存在", manwaNextRule.isEmpty ? "空" : "非空", "非空")
+        let manwaCtx = LegadoRuleContext(source: manwaSource ?? comicSource,
+                                         baseURL: URL(string: "https://mwuu.cc/api/comic/1?page=1"))
+        let manwaValues = LegadoJavaScriptEngine.shared.evaluate(
+            LegadoRuleEngine.jsBody(manwaNextRule) ?? "",
+            result: #"{"data":{"pagination":{"total":72,"page_size":36}}}"#,
+            context: manwaCtx)
+        check("正文分页解析出后续页", "\(manwaValues.count)", "1")
+        check("正文分页地址递增",
+              "\(manwaValues.first?.contains("page=2") ?? false)", "true")
+
+        // 24k. 漫画正文不产生文本正文（数据边界）
+        let comicParseResult = ComicContentService.parse(
+            raw: #"<img src="https://cdn.x/a.jpg"><img src="https://cdn.x/b.jpg">"#,
+            chapter: tukuChapterA, comicID: "b1", chapterID: "c1",
+            siteURL: "https://www.tuku.cc", pageURL: "https://www.tuku.cc/chapter923408/")
+        check("漫画正文只有图片没有文本", "\(comicParseResult.content?.imageURLs.count ?? -1)", "2")
+        check("漫画章节键落到模型", comicParseResult.content?.chapterId ?? "nil", "c1")
+
         print("\n结果：\(passed) 通过，\(failed) 失败")
         exit(failed == 0 ? 0 : 1)
     }
