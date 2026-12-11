@@ -45,6 +45,11 @@ struct ComicReaderView: View {
                 Color.black.ignoresSafeArea()
 
                 content(size: proxy.size, insets: insets)
+                    // 点击手势只挂在内容层（图片区域），不挂整个 ZStack。
+                    // 挂在外层时，点右上角封面按钮会同时触发 toggleChrome()，
+                    // 工具栏连同刚展开的设置面板被一起收起 —— 表现为「按钮点了没反应」。
+                    // 内容层位于工具栏之下，按钮点击会先被按钮吃掉，不会走到这里。
+                    .simultaneousGesture(TapGesture().onEnded { toggleChrome() })
 
                 if showChrome {
                     chrome(insets: insets)
@@ -55,10 +60,6 @@ struct ComicReaderView: View {
                     toastView(toast)
                 }
             }
-            // 用 simultaneousGesture 而不是 onTapGesture：
-            // 独占式点击手势会和内部 ScrollView / 分页滚动的拖动序列竞争，
-            // 表现为「滚动与翻页时好时坏」。simultaneous 让点击与滚动共存。
-            .simultaneousGesture(TapGesture().onEnded { toggleChrome() })
             .onAppear {
                 vm.attach(context: context)
                 UIApplication.shared.isIdleTimerDisabled = true
@@ -82,6 +83,9 @@ struct ComicReaderView: View {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
             .onChange(of: showChrome) { _, visible in
+                // 工具栏收起时面板一并关掉：否则面板会留在「展开」状态，
+                // 下次唤出工具栏时突然又弹出来，看起来像 bug。
+                if !visible { showSettings = false }
                 scheduleAutoHide(visible: visible)
             }
         }

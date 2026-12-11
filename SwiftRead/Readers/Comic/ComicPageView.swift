@@ -313,6 +313,18 @@ struct ComicVerticalReader: View {
                 visibleIndex = 0
                 DispatchQueue.main.async { proxy.scrollTo(0, anchor: .top) }
             }
+            .onChange(of: vm.currentImage) { _, newValue in
+                // 外部跳转（拖底栏进度条 / 目录跳转）时把滚动位置带过去。
+                //
+                // 不能无条件 scrollTo：用户自己滚动时 `updateVerticalProgress`
+                // 会回写 currentImage，此时 visibleIndex 已同步更新，两者相等，
+                // 这里直接 return，避免「滚动 → 回写 → 再滚回去」的抖动。
+                guard newValue != visibleIndex else { return }
+                visibleIndex = newValue
+                DispatchQueue.main.async {
+                    proxy.scrollTo(newValue, anchor: .top)
+                }
+            }
         }
         .ignoresSafeArea()
     }
