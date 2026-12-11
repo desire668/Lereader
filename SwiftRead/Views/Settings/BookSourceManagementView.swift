@@ -425,7 +425,7 @@ struct BookSourceManagementView: View {
                     .lineLimit(1)
 
                 HStack(spacing: 6) {
-                    tag(source.type == 0 ? "文本" : "其他类型", color: .secondary)
+                    tag(Self.typeLabel(for: source.type), color: .secondary)
                     if let collection = source.collectionName {
                         tag("集合：\(collection)", color: accent)
                     } else {
@@ -542,6 +542,16 @@ struct BookSourceManagementView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color.opacity(0.10), in: Capsule())
+    }
+
+    /// 书源类型标签。`bookSourceType`：0 文本、1 音频、2 图片（漫画）。
+    private static func typeLabel(for type: Int) -> String {
+        switch type {
+        case 0: return "文本"
+        case 1: return "音频"
+        case 2: return "漫画"
+        default: return "类型 \(type)"
+        }
     }
 
     private var emptyState: some View {

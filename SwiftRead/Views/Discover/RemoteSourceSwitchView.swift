@@ -57,7 +57,7 @@ struct RemoteSourceSwitchView: View {
                 }
             }
             .fullScreenCover(item: $readingBook) { target in
-                ReaderContainerView(book: target)
+                ReaderLauncher(book: target)
                     .environmentObject(appSettings)
             }
             .alert("使用模糊匹配结果？", isPresented: $confirmFuzzy) {

@@ -1,0 +1,285 @@
+import Foundation
+import UIKit
+import CryptoKit
+
+/// 漫画图片的内存缓存。
+///
+/// 单独抽成 `final class`（而非放在 actor 内部）是因为 UI 首帧要在主线程同步查缓存：
+/// actor 的 `await` 会让首帧先渲染出占位图再替换，长章节滚动时表现为明显闪烁。
+/// `NSCache` 本身线程安全，可以安全地在任意线程同步读取。
+final class ComicImageMemoryCache: @unchecked Sendable {
+    static let shared = ComicImageMemoryCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        // 按「张数」控制：长图单张解码后可达数十 MB，40 张已接近 200MB，
+        // 对阅读场景足够（前后各预载几张），再多只会触发系统内存警告。
+        cache.countLimit = 40
+        cache.totalCostLimit = 120 * 1024 * 1024
+    }
+
+    func image(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: UIImage, forKey key: String) {
+        let cost: Int
+        if let cg = image.cgImage {
+            cost = cg.bytesPerRow * cg.height
+        } else {
+            cost = 1
+        }
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
+    func removeAll() { cache.removeAllObjects() }
+}
+
+/// 漫画图片缓存与加载器。
+///
+/// 与封面加载器（`BookSourceImageLoader`）的分工：
+/// - 封面：数量少、尺寸小、可长期驻留内存；
+/// - 漫画页：单章几十到几百张、单张可达数 MB，**必须**控制内存占用。
+///
+/// 关键设计：
+/// 1. 内存只保留「当前 + 相邻几张」的解码后图片，用 LRU 上限强约束；
+/// 2. 磁盘缓存按「书源 + 漫画 + 章节 + 图片序号」分目录，删书能整目录清理；
+/// 3. 同一张图并发请求合并成一次；翻页过快时旧请求可取消；
+/// 4. 图片请求继承书源 UA / Referer / Cookie（反盗链必需）。
+actor ComicImageLoader {
+    static let shared = ComicImageLoader()
+
+    /// 单张图片的加载结果。
+    enum Outcome: Sendable {
+        case image(UIImage)
+        case failure(String)
+        case cancelled
+    }
+
+    private let memory = ComicImageMemoryCache.shared
+    private let directory: URL
+    /// 同时进行的网络请求上限：太多会拖慢首图，太少则长章节加载不流畅。
+    private let maxConcurrent = 4
+    private var inflight: [String: Task<Outcome, Never>] = [:]
+    private var activeCount = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(directory: URL? = nil) {
+        let caches = FileManager.default.cachesDirectory
+        self.directory = directory ?? caches.appendingPathComponent("ComicPages", isDirectory: true)
+        try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+    }
+
+    // MARK: - 对外
+
+    /// 同步读内存缓存（UI 首帧用，避免闪占位图）。
+    nonisolated func cachedImage(for url: String, chapterKey: String) -> UIImage? {
+        memory.image(forKey: Self.memoryKey(chapterKey: chapterKey, url: url))
+    }
+
+    /// 加载一张漫画图。
+    ///
+    /// - Parameters:
+    ///   - chapterKey: 章节级缓存键（书源 + 漫画 + 章节），用于磁盘分目录。
+    ///   - referer: 章节页地址，作为图片请求的 Referer。
+    func image(for url: String,
+               chapterKey: String,
+               sourceID: UUID?,
+               referer: String?) async -> Outcome {
+        guard !url.isEmpty else { return .failure("图片地址为空") }
+        let key = Self.memoryKey(chapterKey: chapterKey, url: url)
+
+        if let cached = memory.image(forKey: key) {
+            return .image(cached)
+        }
+        // 磁盘命中：直接回内存缓存，不发网络。
+        if let disk = readDisk(chapterKey: chapterKey, url: url) {
+            memory.store(disk, forKey: key)
+            return .image(disk)
+        }
+        if let running = inflight[key] {
+            return await running.value
+        }
+
+        let task = Task<Outcome, Never> { [weak self] in
+            guard let self else { return .cancelled }
+            await self.acquireSlot()
+            defer { Task { await self.releaseSlot() } }
+            if Task.isCancelled { return .cancelled }
+            return await self.download(url: url,
+                                       chapterKey: chapterKey,
+                                       key: key,
+                                       sourceID: sourceID,
+                                       referer: referer)
+        }
+        inflight[key] = task
+        let outcome = await task.value
+        inflight[key] = nil
+        return outcome
+    }
+
+    /// 取消某章所有在途请求（切章 / 退出阅读器时调用）。
+    func cancelAll(chapterKey: String? = nil) {
+        if let chapterKey {
+            let prefix = chapterKey + "|"
+            for (key, task) in inflight where key.hasPrefix(prefix) {
+                task.cancel()
+                inflight[key] = nil
+            }
+        } else {
+            inflight.values.forEach { $0.cancel() }
+            inflight.removeAll()
+        }
+    }
+
+    /// 清空某本书的磁盘缓存（删书 / 清缓存用）。
+    nonisolated func removeDiskCache(sourceURL: String, comicID: String) {
+        let folder = directory
+            .appendingPathComponent(Self.digest("\(sourceURL)|\(comicID)"), isDirectory: true)
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    func clearMemory() { memory.removeAll() }
+
+    nonisolated func clearAll() {
+        memory.removeAll()
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    nonisolated func diskSize() -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(at: directory,
+                                                              includingPropertiesForKeys: [.fileSizeKey]) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            total += Int64(size)
+        }
+        return total
+    }
+
+    // MARK: - 并发闸门
+
+    private func acquireSlot() async {
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    private func releaseSlot() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+            return
+        }
+        activeCount = max(0, activeCount - 1)
+    }
+
+    // MARK: - 网络
+
+    private func download(url: String,
+                          chapterKey: String,
+                          key: String,
+                          sourceID: UUID?,
+                          referer: String?) async -> Outcome {
+        guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return .failure("图片地址非法")
+        }
+
+        var headers: [String: String] = [:]
+        var sourceReferer = referer
+        if let sourceID {
+            // 书源请求头（含动态 header 求值结果：UA / Accept-Language / Cookie）。
+            let source = await MainActor.run { BookSourceStore.shared.source(id: sourceID) }
+            if let source {
+                headers = await MainActor.run { BookSourceService.shared.resolvedHeadersCached(for: source) }
+                sourceReferer = referer ?? source.sourceURL
+            }
+        }
+        if headers.keys.first(where: { $0.lowercased() == "user-agent" }) == nil {
+            headers["User-Agent"] = BookSourceImageLoader.defaultUserAgent
+        }
+        if let sourceReferer, headers.keys.first(where: { $0.lowercased() == "referer" }) == nil {
+            headers["Referer"] = sourceReferer
+        }
+
+        var request = URLRequest(url: parsed)
+        request.timeoutInterval = TimeInterval(max(BookSourceRuntime.shared.contentTimeout, 15))
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if Task.isCancelled { return .cancelled }
+            guard let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                return .failure("HTTP \(code)")
+            }
+            guard !data.isEmpty else { return .failure("图片内容为空") }
+            // 反盗链的典型形态：200 + HTML。
+            let mime = (response as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
+            if mime.contains("html") { return .failure("返回内容不是图片") }
+            guard let image = UIImage(data: data) else { return .failure("图片解码失败") }
+
+            memory.store(image, forKey: key)
+            writeDisk(data, chapterKey: chapterKey, url: url)
+            return .image(image)
+        } catch is CancellationError {
+            return .cancelled
+        } catch let error as URLError {
+            if error.code == .cancelled { return .cancelled }
+            return .failure(error.code == .timedOut ? "请求超时" : "网络请求失败")
+        } catch {
+            return .failure("网络请求失败")
+        }
+    }
+
+    // MARK: - 磁盘
+
+    private nonisolated static func memoryKey(chapterKey: String, url: String) -> String {
+        "\(chapterKey)|\(url)"
+    }
+
+    private nonisolated func bookFolder(chapterKey: String) -> URL {
+        // chapterKey 形如 `sourceURL|comicID|chapterID`，按前两段分书目录，便于整本清理。
+        let parts = chapterKey.components(separatedBy: "|")
+        let bookKey = parts.prefix(2).joined(separator: "|")
+        return directory.appendingPathComponent(Self.digest(bookKey), isDirectory: true)
+    }
+
+    private nonisolated func diskURL(chapterKey: String, url: String) -> URL {
+        bookFolder(chapterKey: chapterKey)
+            .appendingPathComponent(Self.digest(Self.memoryKey(chapterKey: chapterKey, url: url)))
+    }
+
+    private nonisolated func readDisk(chapterKey: String, url: String) -> UIImage? {
+        let file = diskURL(chapterKey: chapterKey, url: url)
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return UIImage(data: data)
+    }
+
+    private nonisolated func writeDisk(_ data: Data, chapterKey: String, url: String) {
+        let file = diskURL(chapterKey: chapterKey, url: url)
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        try? data.write(to: file, options: .atomic)
+    }
+
+    private nonisolated static func digest(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private extension FileManager {
+    var cachesDirectory: URL {
+        urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    }
+}

@@ -303,7 +303,10 @@ final class LegadoJavaScriptEngine {
 
     private func installJavaBridge(in js: JSContext, source: BookSource?) {
         let java = JSValue(newObjectIn: js)
-        let baseHeaders = source.map { BookSourceService.shared.parseHeaders($0.header) } ?? [:]
+        // 请求头必须走「执行 header 脚本后的结果」，不能用原始 JSON 文本：
+        // 韩国漫画 8357 的 header 是 JS（读 Cookie + 拼 Accept-Language），站点缺这个头
+        // 一律 404。若这里只 parseHeaders(原始串)，java.ajax 的每个请求都会裸奔失败。
+        let baseHeaders = source.map { BookSourceService.shared.resolvedHeadersCached(for: $0) } ?? [:]
         let referer = source?.sourceURL
         // 阅读 3.0 的 `java.ajax` 只有一个字符串参数，但地址后面可以跟一段 JSON 选项：
         // `java.ajax(url + "," + JSON.stringify({method:"POST", body:"...", headers:{...}}))`。

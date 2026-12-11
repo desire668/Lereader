@@ -15,6 +15,12 @@ struct RemoteBookLink: Codable, Hashable {
     var intro: String
     /// `bookUrl` 规则返回 `{url, method, body}` 时保存，详情/目录/正文沿用同一份请求。
     var requestSpec: LegadoRequestSpec?
+    /// 是否漫画源书籍（`bookSourceType == 2`）。
+    ///
+    /// 用可选类型而不是带默认值的 Bool：旧数据（升级前入架的书）没有这个键，
+    /// 可选类型能让 `JSONDecoder` 正常解出 nil，不需要写自定义解码器，
+    /// 也就不需要动 SwiftData 模型（避免迁移风险）。
+    var isComic: Bool?
 
     init(sourceID: UUID,
          sourceURL: String,
@@ -24,7 +30,8 @@ struct RemoteBookLink: Codable, Hashable {
          author: String = "",
          coverURL: String = "",
          intro: String = "",
-         requestSpec: LegadoRequestSpec? = nil) {
+         requestSpec: LegadoRequestSpec? = nil,
+         isComic: Bool? = nil) {
         self.sourceID = sourceID
         self.sourceURL = sourceURL
         self.sourceName = sourceName
@@ -34,6 +41,7 @@ struct RemoteBookLink: Codable, Hashable {
         self.coverURL = coverURL
         self.intro = intro
         self.requestSpec = requestSpec
+        self.isComic = isComic
     }
 
     init(book: RemoteBook, source: BookSource) {
@@ -45,7 +53,8 @@ struct RemoteBookLink: Codable, Hashable {
                   author: book.author,
                   coverURL: book.coverURL,
                   intro: book.intro,
-                  requestSpec: book.requestSpec)
+                  requestSpec: book.requestSpec,
+                  isComic: source.type == 2)
     }
 
     /// 回到 `BookSourceService` 需要的远程书籍模型。
@@ -82,6 +91,18 @@ struct RemoteBookLink: Codable, Hashable {
             return byID
         }
         return sources.first { $0.sourceURL == sourceURL }
+    }
+
+    /// 是否漫画书籍（决定进入漫画阅读器还是小说阅读器）。
+    ///
+    /// 判定顺序（任一命中即漫画）：
+    /// 1. 入架时记录的 `isComic`（`bookSourceType == 2`）——最可靠；
+    /// 2. 当前书源仍是漫画源（旧数据入架时没记这个字段，靠书源补判）。
+    ///
+    /// 只做「是否为漫画」这一件事，不改变小说书的任何行为。
+    func resolvedIsComic(sources: [BookSource]) -> Bool {
+        if let isComic { return isComic }
+        return source(in: sources).map { $0.type == 2 } ?? false
     }
 }
 

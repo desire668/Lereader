@@ -1478,6 +1478,28 @@ final class BookSourceService {
                                                         timeout: timeout)
     }
 
+    /// 取一次原始页面（漫画正文等外部链路复用）。
+    ///
+    /// 与内部 `fetchPage` 同源同语义：请求头走 `header` 规则求值结果，
+    /// 保证动态 header 书源不会因为调用方不同而丢失请求头。
+    func fetchRawPage(url: String,
+                      method: String = "GET",
+                      body: String? = nil,
+                      charset: String? = nil,
+                      extraHeaders: [String: String] = [:],
+                      source: BookSource,
+                      referer: String?,
+                      timeout: Int? = nil) async throws -> BookSourceResponse {
+        try await fetchPage(url: url,
+                            method: method,
+                            body: body,
+                            charset: charset,
+                            extraHeaders: extraHeaders,
+                            source: source,
+                            referer: referer,
+                            timeout: timeout)
+    }
+
     // MARK: - 辅助
 
     func expandPage(_ url: String, page: Int, source: BookSource) -> String {
@@ -1543,6 +1565,53 @@ final class BookSourceService {
             return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(text), source: source)
         }
         return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(raw), source: source)
+    }
+
+    // MARK: - 请求头缓存（供 JS 桥复用）
+
+    private var headerCache: [UUID: (date: Date, headers: [String: String])] = [:]
+    private let headerCacheLifetime: TimeInterval = 60
+    private let headerLock = NSLock()
+    private var headerResolving: Set<UUID> = []
+
+    /// 带短时缓存的请求头解析。
+    ///
+    /// `java.ajax` / `java.get` 这类 JS 桥在每次脚本执行时都要一份请求头，
+    /// 而 header 规则本身是 JS（可能读 Cookie）。若每次都现场求值，一层脚本里
+    /// 的每个 ajax 都要新建一次 JSContext；更重要的是桥安装阶段求值会递归。
+    ///
+    /// 这里做两件事：
+    /// 1. 60 秒内复用同一份结果（Cookie 变化由 TTL 兜住）；
+    /// 2. 检测到重入时退回原始 JSON 解析，绝不递归求值。
+    func resolvedHeadersCached(for source: BookSource) -> [String: String] {
+        headerLock.lock()
+        if let cached = headerCache[source.id],
+           Date().timeIntervalSince(cached.date) < headerCacheLifetime {
+            headerLock.unlock()
+            return cached.headers
+        }
+        if headerResolving.contains(source.id) {
+            headerLock.unlock()
+            // 重入：正在解析同一个书源的 header，直接退回原始解析避免无限递归。
+            return parseHeaders(source.header)
+        }
+        headerResolving.insert(source.id)
+        headerLock.unlock()
+
+        let headers = resolvedHeaders(for: source)
+
+        headerLock.lock()
+        headerResolving.remove(source.id)
+        headerCache[source.id] = (Date(), headers)
+        headerLock.unlock()
+        return headers
+    }
+
+    /// 书源规则变更后让请求头缓存失效。
+    func invalidateHeaderCache(for sourceID: UUID) {
+        headerLock.lock()
+        headerCache[sourceID] = nil
+        headerLock.unlock()
     }
 
     /// 把书源里的地址变成一次真实请求：展开模板 → 展开分页 → 解析 `,{...}` 选项 → 补全相对地址。

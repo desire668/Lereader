@@ -62,7 +62,7 @@ struct RemoteBookDetailView: View {
                 .environmentObject(appSettings)
             }
             .fullScreenCover(item: $readerTarget) { target in
-                ReaderContainerView(book: target.book, startChapter: target.chapter)
+                ReaderLauncher(book: target.book, startChapter: target.chapter)
             }
         }
         .tint(accent)

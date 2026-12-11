@@ -4031,6 +4031,336 @@ struct UnitTests {
         check("末页不再返回下一页",
               "\(LegadoRuleEngine.values(nextRule, in: lastDoc, context: shgCtx).count)", "0")
 
+        // ===== 22. 墨阁阅读（1354）设备访客身份 + 非正文提示识别 =====
+        print("\n—— 22. 墨阁阅读正文修复 ——")
+
+        let mogeSource = BookSource(id: UUID(), name: "墨阁阅读", group: "墨阁",
+                                    sourceURL: "https://web.plent.top/reader-source/main/public",
+                                    type: 0, enabled: true, enabledExplore: true,
+                                    exploreURL: "", searchURL: "",
+                                    header: #"{"Accept":"application/json","X-Moge-Visitor":"a0c6b19457879f30e679a985e515120d"}"#,
+                                    comment: "", weight: 0, lastUpdateTime: 0,
+                                    importedAt: Date(), collectionName: nil, rawJSON: Data("{}".utf8))
+
+        // 22a. 写死的访客 ID 被换成本机 ID
+        let mogeHeaders = BookSourceService.shared.resolvedHeaders(for: mogeSource)
+        let visitor = mogeHeaders["X-Moge-Visitor"] ?? ""
+        check("访客头存在", "\(!visitor.isEmpty)", "true")
+        check("访客 ID 不再用书源写死的共享值",
+              "\(visitor != "a0c6b19457879f30e679a985e515120d")", "true")
+        check("访客 ID 长度合理", "\(visitor.count >= 8)", "true")
+        check("其它请求头原样保留", mogeHeaders["Accept"] ?? "", "application/json")
+        check("设备 ID 同源稳定",
+              "\(DeviceVisitorIdentity.deviceVisitorID(for: mogeSource) == DeviceVisitorIdentity.deviceVisitorID(for: mogeSource))",
+              "true")
+        // 备用线路同主机：共用一份 ID（额度互通），不重复生成
+        let mogeBackup = BookSource(id: UUID(), name: "墨阁备用线路", group: "墨阁",
+                                    sourceURL: "https://web.plent.top/reader-source/backup/public",
+                                    type: 0, enabled: true, enabledExplore: true,
+                                    exploreURL: "", searchURL: "",
+                                    header: #"{"X-Moge-Visitor":"a0c6b19457879f30e679a985e515120d"}"#,
+                                    comment: "", weight: 0, lastUpdateTime: 0,
+                                    importedAt: Date(), collectionName: nil, rawJSON: Data("{}".utf8))
+        check("同站点不同线路共用设备 ID",
+              "\(DeviceVisitorIdentity.deviceVisitorID(for: mogeSource) == DeviceVisitorIdentity.deviceVisitorID(for: mogeBackup))",
+              "true")
+
+        // 22b. 不误伤：模板 / 脚本 / 非访客头一律不动
+        let templated = BookSource(id: UUID(), name: "模板源", group: "",
+                                   sourceURL: "https://tpl.example", type: 0,
+                                   enabled: true, enabledExplore: true, exploreURL: "", searchURL: "",
+                                   header: #"{"X-Visitor":"{{$.visitorId}}","Accept":"application/json"}"#,
+                                   comment: "", weight: 0, lastUpdateTime: 0,
+                                   importedAt: Date(), collectionName: nil, rawJSON: Data("{}".utf8))
+        check("模板值不被替换",
+              BookSourceService.shared.resolvedHeaders(for: templated)["X-Visitor"] ?? "", "{{$.visitorId}}")
+        let scripted = BookSource(id: UUID(), name: "脚本源", group: "",
+                                  sourceURL: "https://js.example", type: 0,
+                                  enabled: true, enabledExplore: true, exploreURL: "", searchURL: "",
+                                  header: #"{"X-Visitor":"@js:java.randomUUID()"}"#,
+                                  comment: "", weight: 0, lastUpdateTime: 0,
+                                  importedAt: Date(), collectionName: nil, rawJSON: Data("{}".utf8))
+        check("脚本值不被替换",
+              BookSourceService.shared.resolvedHeaders(for: scripted)["X-Visitor"] ?? "",
+              "@js:java.randomUUID()")
+        let normalHeader = BookSource(id: UUID(), name: "普通源", group: "",
+                                      sourceURL: "https://normal.example", type: 0,
+                                      enabled: true, enabledExplore: true, exploreURL: "", searchURL: "",
+                                      header: #"{"User-Agent":"Mozilla/5.0","Referer":"https://normal.example/"}"#,
+                                      comment: "", weight: 0, lastUpdateTime: 0,
+                                      importedAt: Date(), collectionName: nil, rawJSON: Data("{}".utf8))
+        let normalHeaders = BookSourceService.shared.resolvedHeaders(for: normalHeader)
+        check("普通头完全不变", normalHeaders["User-Agent"] ?? "", "Mozilla/5.0")
+        check("普通源不新增访客头", "\(normalHeaders.keys.contains("X-Moge-Visitor"))", "false")
+
+        // 22c. 非正文提示识别（结构化字段优先）
+        func expectError(_ name: String, _ text: String, _ json: Any?, _ expect: String) {
+            do {
+                try BookSourceService.throwIfNotChapterBody(text, json: json)
+                check(name, "未抛出", expect)
+            } catch let e as BookSourceServiceError {
+                let desc = e.errorDescription ?? ""
+                check(name, desc.contains(expect) ? "匹配" : desc, "匹配")
+            } catch {
+                check(name, "\(error)", expect)
+            }
+        }
+        // 限流：paceLimited 标记 + retryAfter
+        expectError("限流（结构化标记）",
+                    "【阅读速度过快】\n\n你在短时间内连续读取了较多章节。",
+                    ["paceLimited": true, "code": "pace_visitor_hour", "retryAfter": 300] as [String: Any],
+                    "站点限流")
+        // 限流：只有 code 前缀
+        expectError("限流（code 前缀）", "阅读速度过快", ["code": "pace_visitor_hour"] as [String: Any], "站点限流")
+        // 需登录
+        expectError("需登录（结构化标记）", "【本章暂时锁定】", ["code": "need_login"] as [String: Any], "需要登录")
+        // 需登录：仅文案
+        expectError("需登录（文案兜底）",
+                    "【本章暂时锁定】\n\n继续读：https://web.plent.top/read?key=x&no=100\n\n登录后即可继续读第 100 章",
+                    nil, "需要登录")
+        // 待补章：归到可重试
+        expectError("章节待补（可重试）", "这一章正在补，还没拿到可读正文。",
+                    ["code": "content_unavailable"] as [String: Any], "站点限流")
+        // 正常正文：绝不误判
+        do {
+            try BookSourceService.throwIfNotChapterBody("乌坦城，萧家。\n望着测验魔石碑上面闪亮的四个大字，萧炎的脸上，满是平淡之色。",
+                                                        json: ["no": 1, "title": "第一章", "text": "乌坦城，萧家。"] as [String: Any])
+            check("正常正文不误判", "未抛出", "未抛出")
+        } catch {
+            check("正常正文不误判", "\(error)", "未抛出")
+        }
+        // 长正文即使含提示词也放过（真实章节偶尔会引用到这些词）
+        let longBody = String(repeating: "萧炎望着远处的山峦，风从谷底吹上来。", count: 60)
+        do {
+            try BookSourceService.throwIfNotChapterBody(longBody, json: nil)
+            check("长正文不被文案特征误伤", "未抛出", "未抛出")
+        } catch {
+            check("长正文不被文案特征误伤", "\(error)", "未抛出")
+        }
+
+        // 22d. 旧缓存兜底：历史缓存里存着提示文案时视为未命中
+        check("缓存识别限流文案",
+              "\(RemoteChapterCache.isNonChapterBody("【阅读速度过快】\n\n你在短时间内连续读取了较多章节。请等待约 5 分钟后重试。"))",
+              "true")
+        check("缓存识别需登录文案",
+              "\(RemoteChapterCache.isNonChapterBody("【本章暂时锁定】\n\n登录后即可继续读第 100 章，并保存阅读位置。"))",
+              "true")
+        check("缓存识别待补章文案",
+              "\(RemoteChapterCache.isNonChapterBody("这一章正在补，还没拿到可读正文。墨阁正在从多个来源取这一章。"))",
+              "true")
+        check("缓存放行正常正文",
+              "\(RemoteChapterCache.isNonChapterBody("乌坦城，萧家。\n望着测验魔石碑上面闪亮的四个大字，萧炎的脸上，满是平淡之色。"))",
+              "false")
+        check("缓存放行长正文",
+              "\(RemoteChapterCache.isNonChapterBody(String(repeating: "萧炎望着远处的山峦，风从谷底吹上来。", count: 50)))",
+              "false")
+
+        // 22e. 卷标题不能当成章节（分卷目录的「第一卷：xxx」）
+        let tocCtx = LegadoRuleContext(source: mogeSource, baseURL: URL(string: "https://web.plent.top/reader/toc?key=40b56c"))
+        let volumeItem: [String: Any] = ["no": 0, "index": 0, "title": "第一卷：回归",
+                                         "isVolume": true, "kind": "volume", "url": "", "vip": false]
+        let chapterItem: [String: Any] = ["no": 1, "title": "第1章 冬日的滨海小城",
+                                          "isVolume": false, "kind": "chapter",
+                                          "url": "https://web.plent.top/reader/chapter?key=40b56c&no=1"]
+        let makeWithVolume = BookSourceService.shared.makeChapter(
+            fromJSON: volumeItem, nameRule: "$.title", urlRule: "$.url",
+            context: tocCtx, base: URL(string: "https://web.plent.top/reader/toc?key=40b56c")!,
+            fallbackURL: "https://web.plent.top/reader/book?key=40b56c", volumeRule: "$.isVolume")
+        check("isVolume 卷标题被跳过", "\(makeWithVolume == nil)", "true")
+        let makeChapterOK = BookSourceService.shared.makeChapter(
+            fromJSON: chapterItem, nameRule: "$.title", urlRule: "$.url",
+            context: tocCtx, base: URL(string: "https://web.plent.top/reader/toc?key=40b56c")!,
+            fallbackURL: "https://web.plent.top/reader/book?key=40b56c", volumeRule: "$.isVolume")
+        check("正常章节保留", makeChapterOK?.name ?? "nil", "第1章 冬日的滨海小城")
+        check("正常章节 URL 正确",
+              makeChapterOK?.url ?? "", "https://web.plent.top/reader/chapter?key=40b56c&no=1")
+        // 没有 isVolume 规则时，靠 kind/字段结构兜底
+        let makeNoRule = BookSourceService.shared.makeChapter(
+            fromJSON: volumeItem, nameRule: "$.title", urlRule: "$.url",
+            context: tocCtx, base: URL(string: "https://web.plent.top/reader/toc?key=40b56c")!,
+            fallbackURL: "https://web.plent.top/reader/book?key=40b56c", volumeRule: nil)
+        check("无 isVolume 规则时按 kind 兜底", "\(makeNoRule == nil)", "true")
+        // 单页型书源（列表项无地址但确实是正文条目）不能被误删
+        let singlePageItem: [String: Any] = ["title": "全集", "url": ""]
+        let makeSingle = BookSourceService.shared.makeChapter(
+            fromJSON: singlePageItem, nameRule: "$.title", urlRule: "$.url",
+            context: tocCtx, base: URL(string: "https://web.plent.top/reader/toc?key=40b56c")!,
+            fallbackURL: "https://web.plent.top/reader/book?key=40b56c", volumeRule: nil)
+        check("单页型书源回退仍然有效", makeSingle?.url ?? "nil",
+              "https://web.plent.top/reader/book?key=40b56c")
+
+        // ===== 23. 韩国漫画（8357）漫画源适配 =====
+        print("\n—— 23. 韩国漫画漫画源 ——")
+
+        // 23a. 书源类型识别：type=2 才是漫画
+        let comicSource = BookSource(id: UUID(), name: "韩国漫画", group: "漫画",
+                                     sourceURL: "https://www.manhuav.com",
+                                     type: 2, enabled: true, enabledExplore: true,
+                                     exploreURL: "[]", searchURL: "",
+                                     header: "", comment: "", weight: 0, lastUpdateTime: 0,
+                                     importedAt: Date(), collectionName: nil, rawJSON: Data("{}".utf8))
+        check("type=2 识别为漫画", "\(ComicSourceKind.isComic(comicSource))", "true")
+        var novelSource = comicSource
+        novelSource.type = 0
+        check("type=0 不识别为漫画", "\(ComicSourceKind.isComic(novelSource))", "false")
+
+        // 23b. ID 提取：详情 /comic/{id}，章节 /view/{id}.html
+        check("漫画 ID 提取", ComicSourceKind.comicID(fromBookURL: "https://www.manhuav.com/comic/3359") ?? "nil", "3359")
+        check("漫画 ID 提取（带尾斜杠）",
+              ComicSourceKind.comicID(fromBookURL: "https://www.manhuav.com/comic/3449/") ?? "nil", "3449")
+        check("非详情地址不误取", ComicSourceKind.comicID(fromBookURL: "https://www.manhuav.com/view/63590.html") ?? "nil", "nil")
+        check("章节 ID 提取",
+              ComicSourceKind.chapterID(fromChapterURL: "https://www.manhuav.com/view/63590.html") ?? "nil", "63590")
+        check("章节 ID 提取（无扩展名）",
+              ComicSourceKind.chapterID(fromChapterURL: "https://www.manhuav.com/view/64147") ?? "nil", "64147")
+        check("章节地址为空时不崩", ComicSourceKind.chapterID(fromChapterURL: "") ?? "nil", "nil")
+
+        // 23c. 图片地址归一化：// 协议相对、/ 站内绝对、完整地址
+        check("协议相对地址补 https",
+              ComicSourceKind.absoluteImageURL("//static.998876.xyz/a.jpg", siteURL: "https://www.manhuav.com") ?? "nil",
+              "https://static.998876.xyz/a.jpg")
+        check("站内绝对路径补域名",
+              ComicSourceKind.absoluteImageURL("/upload/a.jpg", siteURL: "https://www.manhuav.com") ?? "nil",
+              "https://www.manhuav.com/upload/a.jpg")
+        check("完整地址原样保留",
+              ComicSourceKind.absoluteImageURL("https://cdn.x/a.jpg", siteURL: "https://www.manhuav.com") ?? "nil",
+              "https://cdn.x/a.jpg")
+        check("空地址返回 nil", ComicSourceKind.absoluteImageURL("  ", siteURL: "https://www.manhuav.com") ?? "nil", "nil")
+
+        // 23d. 占位图过滤 + 保序 + 去重
+        let rawImages = [
+            "//static.998876.xyz/upload/1.jpg",
+            "/skin/images/shikan.png",
+            "//static.998876.xyz/upload/2.jpg",
+            "//static.998876.xyz/upload/1.jpg",
+            "",
+            "/skin/images/shikan.png",
+            "//static.998876.xyz/upload/3.jpg"
+        ]
+        let normalized = ComicSourceKind.normalizedImageURLs(rawImages, siteURL: "https://www.manhuav.com")
+        check("占位图被过滤", "\(normalized.contains { $0.contains("shikan.png") })", "false")
+        check("空地址被过滤", "\(normalized.contains(""))", "false")
+        check("重复地址被去掉", "\(normalized.count)", "3")
+        check("顺序严格保持",
+              normalized.joined(separator: ","),
+              "https://static.998876.xyz/upload/1.jpg,https://static.998876.xyz/upload/2.jpg,https://static.998876.xyz/upload/3.jpg")
+
+        // 23e. 正文解析：正常章节（图片必须是有序数组，不能变成文本）
+        let comicChapter = RemoteChapter(name: "第1话 测试", url: "https://www.manhuav.com/view/63590.html")
+        let normalHTML = """
+        <img src="https://static.998876.xyz/upload/chapters/3322/1/a.jpg">
+        <img src="https://static.998876.xyz/upload/chapters/3322/1/b.jpg">
+        <img src="https://static.998876.xyz/upload/chapters/3322/1/c.jpg">
+        """
+        let normalResult = ComicContentService.parse(raw: normalHTML,
+                                                     chapter: comicChapter,
+                                                     comicID: "3359",
+                                                     chapterID: "63590",
+                                                     siteURL: "https://www.manhuav.com")
+        check("正常章节解析成功", "\(normalResult.content != nil)", "true")
+        check("图片数量正确", "\(normalResult.content?.totalImages ?? -1)", "3")
+        check("图片顺序正确", normalResult.content?.imageURLs.first ?? "nil",
+              "https://static.998876.xyz/upload/chapters/3322/1/a.jpg")
+        check("图片不是文本", "\(normalResult.content?.imageURLs.isEmpty == false)", "true")
+        check("漫画 ID 落到模型", normalResult.content?.comicId ?? "nil", "3359")
+        check("章节 ID 落到模型", normalResult.content?.chapterId ?? "nil", "63590")
+        check("未受限章节不标记锁定", "\(normalResult.content?.isLocked ?? true)", "false")
+        check("正常章节无错误", "\(normalResult.error == nil)", "true")
+
+        // 23f. VIP 章节：code=0 时脚本追加提示，必须识别为受限而不是解析失败
+        let vipHTML = """
+        <img src="https://static.998876.xyz/upload/chapters/3322/11/1ed43zl53ftu.jpg">
+        <img src="https://static.998876.xyz/upload/chapters/3322/11/2ds3igjhklts.jpg">
+        <p>【需登录/付费】本章为阅币/VIP 章节，当前仅能试看，请先在书源登录页登录会员账号后重新打开本章。</p>
+        """
+        let vipResult = ComicContentService.parse(raw: vipHTML,
+                                                  chapter: comicChapter,
+                                                  comicID: "3359",
+                                                  chapterID: "64147",
+                                                  siteURL: "https://www.manhuav.com")
+        check("VIP 章节仍返回试看图", "\(vipResult.content?.totalImages ?? -1)", "2")
+        check("VIP 章节被标记受限", "\(vipResult.content?.isLocked ?? false)", "true")
+        check("VIP 提示不是图片地址",
+              "\(vipResult.content?.imageURLs.contains { $0.contains("需登录") } ?? true)", "false")
+        checkContains("VIP 提示文字保留", vipResult.content?.lockedNotice ?? "", "VIP")
+        check("VIP 不被当成解析失败", "\(vipResult.error == nil)", "true")
+
+        // 23g. 完全受限（一张真实图都没有）
+        let fullLocked = "<p>【需登录/付费】本章为阅币/VIP 章节，当前仅能试看。</p>"
+        let fullLockedResult = ComicContentService.parse(raw: fullLocked,
+                                                         chapter: comicChapter,
+                                                         comicID: "3359",
+                                                         chapterID: "65625",
+                                                         siteURL: "https://www.manhuav.com")
+        var fullLockedIsLockedError = false
+        if case .locked = fullLockedResult.error { fullLockedIsLockedError = true }
+        check("全受限章节返回 locked 错误", "\(fullLockedIsLockedError)", "true")
+        check("全受限不是空列表错误",
+              "\(fullLockedResult.error == ComicContentError.emptyImageList)", "false")
+
+        // 23h. 脚本自带「解析失败」提示不能当成图片
+        let comicFailText = "【解析失败】本章未取到图片，可能章节已失效，可在详情页换源重试。"
+        let failResult = ComicContentService.parse(raw: comicFailText,
+                                                   chapter: comicChapter,
+                                                   comicID: "3359",
+                                                   chapterID: "99999",
+                                                   siteURL: "https://www.manhuav.com")
+        check("解析失败文案不当图片", "\(failResult.content == nil)", "true")
+        check("解析失败返回空列表错误", "\(failResult.error == ComicContentError.emptyImageList)", "true")
+
+        // 23i. 空输出 / 只有占位图
+        let onlyPlaceholder = #"<img src="/skin/images/shikan.png">"#
+        let placeholderResult = ComicContentService.parse(raw: onlyPlaceholder,
+                                                          chapter: comicChapter,
+                                                          comicID: "3359",
+                                                          chapterID: "1",
+                                                          siteURL: "https://www.manhuav.com")
+        check("只有占位图时无图片", "\(placeholderResult.content == nil)", "true")
+
+        // 23j. 图片提取兼容 data-src（懒加载写法）
+        let lazyHTML = #"<img data-src="https://cdn.x/lazy1.jpg"><img src="https://cdn.x/real2.jpg">"#
+        let lazyImages = ComicContentService.extractImageSources(from: lazyHTML)
+        check("data-src 懒加载被识别", lazyImages.first ?? "nil", "https://cdn.x/lazy1.jpg")
+        check("懒加载章节图片数", "\(lazyImages.count)", "2")
+
+        // 23k. 错误可重试性：只有网络失败可重试
+        check("网络失败可重试", "\(ComicContentError.requestFailed("x").isRetryable)", "true")
+        check("空列表不可重试", "\(ComicContentError.emptyImageList.isRetryable)", "false")
+        check("ID 缺失不可重试", "\(ComicContentError.missingChapterId.isRetryable)", "false")
+
+        // 23l. 书籍分流：漫画进漫画阅读器，小说不受影响
+        let comicLink = RemoteBookLink(sourceID: comicSource.id,
+                                       sourceURL: comicSource.sourceURL,
+                                       sourceName: comicSource.name,
+                                       bookURL: "https://www.manhuav.com/comic/3359",
+                                       bookName: "慾海交锋",
+                                       isComic: true)
+        check("漫画书籍分流为漫画", "\(comicLink.resolvedIsComic(sources: [comicSource]))", "true")
+        let novelLink = RemoteBookLink(sourceID: novelSource.id,
+                                       sourceURL: novelSource.sourceURL,
+                                       sourceName: novelSource.name,
+                                       bookURL: "https://novel.example/book/1",
+                                       bookName: "小说",
+                                       isComic: false)
+        check("小说书籍分流为小说", "\(novelLink.resolvedIsComic(sources: [novelSource]))", "false")
+        // 旧数据没有 isComic 字段：靠当前书源类型补判
+        let legacyLink = RemoteBookLink(sourceID: comicSource.id,
+                                        sourceURL: comicSource.sourceURL,
+                                        sourceName: comicSource.name,
+                                        bookURL: "https://www.manhuav.com/comic/3359",
+                                        bookName: "旧数据")
+        check("旧数据按书源类型补判", "\(legacyLink.resolvedIsComic(sources: [comicSource]))", "true")
+        check("旧数据书源已删则不误判", "\(legacyLink.resolvedIsComic(sources: []))", "false")
+
+        // 23m. 从 RemoteBook + 书源构造时自动带漫画标记
+        let remoteComic = RemoteBook(sourceID: comicSource.id, name: "慾海交锋", author: "洋世",
+                                     kind: "日漫", intro: "", coverURL: "",
+                                     bookURL: "https://www.manhuav.com/comic/3359", lastChapter: "")
+        let builtLink = RemoteBookLink(book: remoteComic, source: comicSource)
+        check("入架时记录漫画标记", "\(builtLink.isComic ?? false)", "true")
+        let builtNovel = RemoteBookLink(book: remoteComic, source: novelSource)
+        check("小说源不写漫画标记", "\(builtNovel.isComic ?? true)", "false")
+
         print("\n结果：\(passed) 通过，\(failed) 失败")
         exit(failed == 0 ? 0 : 1)
     }

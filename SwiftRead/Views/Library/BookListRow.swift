@@ -24,6 +24,12 @@ struct BookListRow: View {
         return link.source(in: BookSourceStore.shared.sources) == nil
     }
 
+    /// 是否漫画书（用于标题旁的标识与「话」单位）。
+    private var isComic: Bool {
+        guard book.isRemote, let link = book.remoteLink else { return false }
+        return link.resolvedIsComic(sources: BookSourceStore.shared.sources)
+    }
+
     private var percentText: String {
         "\(Int((progress * 100).rounded()))%"
     }
@@ -95,6 +101,13 @@ struct BookListRow: View {
                         Image(systemName: "star.fill")
                             .font(.system(size: 9))
                             .foregroundStyle(Color(hex: "#C7A24B"))
+                    }
+                    // 漫画标识：与小说共用同一行，只加一个极小图标，不改变布局高度。
+                    if isComic {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("漫画")
                     }
                 }
 

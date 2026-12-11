@@ -122,9 +122,9 @@ struct BookmarksView: View {
                 Text(alertMessage ?? "")
             }
             .fullScreenCover(item: $readerTarget) { target in
-                ReaderContainerView(book: target.book,
-                                    startChapter: target.chapterIndex,
-                                    startOffset: target.location)
+                ReaderLauncher(book: target.book,
+                               startChapter: target.chapterIndex,
+                               startOffset: target.location)
                     .environmentObject(themeManager)
                     .environmentObject(appSettings)
             }

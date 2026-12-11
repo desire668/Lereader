@@ -46,8 +46,14 @@ enum BookFileStore {
         TXTIndexStore.remove(bookID: book.id)
         ChapterLayoutStore.remove(bookID: book.id)
         RemoteCatalogStore.remove(bookID: book.id)
+        ComicReaderPreferences.shared.clearPosition(bookID: book.id)
         if let link = book.remoteLink {
             RemoteChapterCacheDisk.remove(link: link)
+            // 漫画图片缓存按「书源 + 漫画 ID」分目录，删书时一并清掉，
+            // 否则长漫画的几十上百张图会长期占着磁盘。
+            if let comicID = ComicSourceKind.comicID(fromBookURL: link.bookURL) {
+                ComicImageLoader.shared.removeDiskCache(sourceURL: link.sourceURL, comicID: comicID)
+            }
         }
     }
 }

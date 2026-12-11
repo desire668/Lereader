@@ -70,7 +70,8 @@ struct LibraryView: View {
                                     onCancel: { showUIKitImporter = false })
             }
             .fullScreenCover(item: $selectedBook) { book in
-                ReaderContainerView(book: book)
+                // 统一入口：漫画进漫画阅读器，小说仍走原来的 ReaderContainerView。
+                ReaderLauncher(book: book)
                     .environmentObject(themeManager)
                     .environmentObject(appSettings)
             }
@@ -224,6 +225,12 @@ struct LibraryView: View {
         return link.source(in: BookSourceStore.shared.sources) == nil
     }
 
+    /// 是否漫画书（书架网格给一个角标，不改变布局）。
+    private func isComicBook(_ book: Book) -> Bool {
+        guard book.isRemote, let link = book.remoteLink else { return false }
+        return link.resolvedIsComic(sources: BookSourceStore.shared.sources)
+    }
+
     private func gridCell(_ book: Book) -> some View {        let selected = selection.isSelected(book)
         let pressed = pressedBookID == book.id
         return VStack(alignment: .leading, spacing: 7) {
@@ -233,6 +240,17 @@ struct LibraryView: View {
                     if selection.isManaging && selected {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
                             .strokeBorder(accent, lineWidth: 2.5)
+                    }
+                }
+                // 漫画角标：叠在封面右下角，不占用书名/作者/进度的布局空间。
+                .overlay(alignment: .bottomTrailing) {
+                    if isComicBook(book) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(4)
+                            .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .padding(5)
                     }
                 }
                 // 原地放大只作用于封面：scaleEffect 不改变布局，

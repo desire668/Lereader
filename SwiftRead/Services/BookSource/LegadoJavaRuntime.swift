@@ -109,7 +109,9 @@ enum LegadoJavaRuntime {
         // 不能经 UTF-8 字符串往返。返回 JSON 字符串 {code, body, headers}；
         // gzip 已由网络层解压，Content-Encoding 返回空。
         let http: @convention(block) (String, String, String, String) -> String = { url, method, bodyJSON, headersJSON in
-            var headers = BookSourceService.shared.parseHeaders(source?.header ?? "")
+            // 请求头同样走动态解析结果：header 是 JS 的书源（韩国漫画 8357）缺 Accept-Language
+            // 会直接 404，这里必须与 java.ajax 保持一致的取头方式。
+            var headers = source.map { BookSourceService.shared.resolvedHeadersCached(for: $0) } ?? [:]
             if let data = headersJSON.data(using: .utf8),
                let extra = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 for (key, value) in extra { headers["\(key)"] = "\(value)" }
@@ -139,6 +141,51 @@ enum LegadoJavaRuntime {
             return text
         }
         java.setObject(http, forKeyedSubscript: "__httpBytes" as NSString)
+
+        // java.getCookie / java.setCookie：阅读 3.0 的 Cookie 读写入口。
+        //
+        // 大量书源的 `header` 规则第一行就是 `java.getCookie(baseUrl)` 把登录态拼进
+        // 请求头（韩国漫画 8357 即是如此）。这个函数缺失时脚本会在第一行抛
+        // TypeError，**整个 header 对象都拿不到**，表现为所有请求裸奔：
+        // 需要 Accept-Language 等头的站点直接 404，看起来像「书源失效」。
+        let getCookie: @convention(block) (String) -> String = { urlString in
+            let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            // 书源常传站点根地址（可能没有结尾斜杠）或章节页地址，都按 host 匹配。
+            let url = URL(string: trimmed) ?? URL(string: trimmed + "/")
+            guard let url, let host = url.host else { return "" }
+            let storage = HTTPCookieStorage.shared
+            let cookies = storage.cookies ?? []
+            let matched = cookies.filter { cookie in
+                let domain = cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain
+                return host == domain || host.hasSuffix("." + domain)
+            }
+            guard !matched.isEmpty else { return "" }
+            return matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        }
+        java.setObject(getCookie, forKeyedSubscript: "__getCookie" as NSString)
+
+        // java.setCookie(url, value)：把 `name=value; name2=value2` 写入 Cookie 存储，
+        // 供登录后脚本或书源变量回写使用。
+        let setCookie: @convention(block) (String, String) -> Void = { urlString, value in
+            guard let url = URL(string: urlString), let host = url.host else { return }
+            for pair in value.components(separatedBy: ";") {
+                let head = pair.trimmingCharacters(in: .whitespaces)
+                guard let equals = head.firstIndex(of: "=") else { continue }
+                let name = String(head[..<equals]).trimmingCharacters(in: .whitespaces)
+                let cookieValue = String(head[head.index(after: equals)...])
+                    .trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty else { continue }
+                let properties: [HTTPCookiePropertyKey: Any] = [
+                    .name: name, .value: cookieValue, .domain: host, .path: "/",
+                    .expires: Date().addingTimeInterval(86_400 * 30)
+                ]
+                if let cookie = HTTPCookie(properties: properties) {
+                    HTTPCookieStorage.shared.setCookie(cookie)
+                }
+            }
+        }
+        java.setObject(setCookie, forKeyedSubscript: "__setCookie" as NSString)
 
         // cookie.* 原生钩子（API 已由垫片定义在全局 cookie 对象上）。
         if let cookie = js.objectForKeyedSubscript("cookie") {
@@ -587,6 +634,19 @@ enum LegadoJavaRuntime {
         cookie.removeCookie = function (url) { return cookie.__remove ? !!cookie.__remove(String(url)) : false; };
         cookie.getKey = function (url, key) { return cookie.__getKey ? cookie.__getKey(String(url), String(key)) : ''; };
         cookie.get = function (url) { return cookie.__getAll ? cookie.__getAll(String(url)) : ''; };
+
+        // java.getCookie / java.setCookie：header 规则里最常见的 Cookie 读取写法。
+        // 必须挂在 java 上（而不是只挂 cookie.*），否则 `var ck = java.getCookie(...)`
+        // 会直接抛 TypeError 并把整个 header 脚本带崩，最终所有请求都不带请求头。
+        java.getCookie = function (url) {
+            if (typeof java.__getCookie === 'function') { return String(java.__getCookie(String(url)) || ''); }
+            return cookie.get(String(url));
+        };
+        java.setCookie = function (url, value) {
+            if (typeof java.__setCookie === 'function') { java.__setCookie(String(url), String(value)); }
+        };
+        cookie.getCookie = java.getCookie;
+        cookie.setCookie = java.setCookie;
 
         // cache API（阅读 3.0 的 CacheManager：put 分钟数为过期时长）
         var cache = (globalThis.cache && typeof globalThis.cache === 'object') ? globalThis.cache : {};
