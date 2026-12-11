@@ -26,6 +26,8 @@ struct LiveComicChecks {
         let path = args.count > 1 ? args[1] : "tools/source-compat/fixtures/source-1174.json"
         let keyword = args.count > 2 ? args[2] : "海贼"
         let nameFilter = args.count > 3 ? args[3] : ""
+        // 规则引擎是小说 / 漫画共用的：`novel` 参数把文本书源也拉进来做回归。
+        let includeNovel = args.count > 4 && args[4] == "novel"
 
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let json = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) else {
@@ -46,7 +48,7 @@ struct LiveComicChecks {
                               comment: "", weight: 0, lastUpdateTime: 0,
                               importedAt: Date(), collectionName: nil, rawJSON: raw)
         }.filter { source in
-            ComicSourceKind.isComic(source)
+            (includeNovel || ComicSourceKind.isComic(source))
                 && (nameFilter.isEmpty || source.name.contains(nameFilter))
                 && !source.searchURL.isEmpty
         }
@@ -61,6 +63,21 @@ struct LiveComicChecks {
         for source in sources {
             print("▶ \(source.name)  \(source.sourceURL)")
             do {
+                // `searchUrl` 由模板/脚本生成时，先把算出来的地址打出来：
+                // 模板求值失败的第一现场就是这里（地址里残留 `{{` 或整段 JS）。
+                if source.searchURL.contains("{{") {
+                    let templateContext = LegadoRuleContext(source: source,
+                                                            baseURL: URL(string: source.sourceURL),
+                                                            variables: ["key": keyword, "page": "1"])
+                    let expanded = LegadoRuleEngine.expandTemplates(source.searchURL,
+                                                                    item: nil,
+                                                                    document: nil,
+                                                                    context: templateContext)
+                    print("    模板展开：\((expanded ?? "<nil>").prefix(220))")
+                    let spec = try BookSourceService.shared.searchRequest(keyword: keyword, source: source)
+                    let clean = spec.url.contains("{{") ? "模板未求值" : "已求值"
+                    print("    模板搜索地址（\(clean)）：\(spec.url.prefix(200))")
+                }
                 let books = try await BookSourceService.shared.search(keyword: keyword, source: source)
                 check("搜索返回结果", !books.isEmpty, "\(books.count) 本")
                 guard let book = books.first else { continue }
@@ -73,6 +90,17 @@ struct LiveComicChecks {
                       + (detail.tocFailure.map { "，错误=\($0.localizedDescription)" } ?? ""))
                 guard let chapter = detail.chapters.first else { continue }
                 print("    首章：\(chapter.name) / \(chapter.url)")
+
+                if !ComicSourceKind.isComic(source) {
+                    // 小说源：正文走文本链路，验证的是同一套规则引擎语义。
+                    let chapterText = try await BookSourceService.shared.content(for: chapter,
+                                                                                 book: book,
+                                                                                 source: source)
+                    let body = chapterText.text
+                    check("正文解析出文本", body.count > 50, "\(body.count) 字")
+                    print("    正文开头：\(body.prefix(50).replacingOccurrences(of: "\n", with: " "))")
+                    continue
+                }
 
                 let result = await ComicContentService().content(for: chapter, book: book, source: source)
                 let images = result.content?.imageURLs ?? []

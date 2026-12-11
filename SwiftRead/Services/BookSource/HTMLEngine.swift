@@ -346,8 +346,10 @@ final class HTMLDocument {
             return matched
         }
         // 默认规则同样允许 CSS 后代选择器（`.bookname a`、`.u-list li`）、
-        // 属性选择器（`li[class~=volume_chapter]`）与伪类，这类写法在阅读 3.0 书源里非常普遍。
-        if step.contains(" ") || step.contains("[") || step.contains(":eq(") || step.contains(":contains(") {
+        // 属性选择器（`li[class~=volume_chapter]`）、伪类与组合器，这类写法在阅读 3.0 书源里非常普遍。
+        // `:not(...)` / `>` / `+` / `~` 必须交给 CSS 引擎：按标签名匹配会整条失配。
+        if step.contains(" ") || step.contains("[") || step.contains(":eq(") || step.contains(":contains(")
+            || step.contains(":not(") || step.contains(">") || step.contains("+") || step.contains("~") {
             return CSSSelector.select(step, in: nodes)
         }
         // `text.下一章`：按文本内容定位元素（阅读 3.0 的文本选择器）
@@ -494,24 +496,52 @@ extension HTMLNode {
     }
 }
 
-/// 极简 CSS 选择器：支持后代组合（空格）、tag / .class / #id、`:eq(n)`、`:contains(text)`。
-/// 阅读 3.0 书源里 `@css:.itemtxt h3 a` 这类写法非常常见。
+/// CSS 选择器：组合器感知的解析器。
+///
+/// 支持后代组合（空格）、`>`、`+`、`~` 四种组合器，以及 tag / `.class` / `#id`、
+/// 属性选择器、`:eq(n)`、`:contains(text)`、`:not(...)`。
+///
+/// 阅读 3.0 书源里 `@css:.itemtxt h3 a`、`.list > .item ~ .item`、
+/// `.uk-alert-warning:not(div)` 这类写法都很常见；早期实现只做「逐级过滤后代」，
+/// `>` `+` `~` 会被当成标签名，`:not(...)` 会被当成类名，整条规则直接失配。
 enum CSSSelector {
-    struct Token {
-        var base: String
+
+    /// 复合选择器（不含组合器）：`div.a#b[attr=v]:not(.c)`。
+    struct Compound {
+        var tag: String = ""
+        var ids: [String] = []
+        var classes: [String] = []
+        var attributes: [(name: String, op: String, value: String)] = []
+        /// `:not(...)` 内部也是复合选择器：`:not(.hidden)`、`:not([disabled])`、`:not(div.a)`。
+        var negatives: [Compound] = []
         var eq: Int?
         var contains: String?
-        /// 属性选择器：(属性名, 运算符, 值)，运算符支持 `=` `*=` `^=` `$=`
-        var attributes: [(String, String, String)] = []
+    }
+
+    /// 组合器语义（`~` 是「后续所有兄弟」而不是「紧邻下一个」）。
+    enum Combinator {
+        case descendant
+        case child
+        case adjacent
+        case sibling
+    }
+
+    struct Step {
+        var combinator: Combinator
+        var compound: Compound
     }
 
     static func select(_ expression: String, in nodes: [HTMLNode]) -> [HTMLNode] {
-        let tokens = tokenize(expression).map(parse)
-        var pool: [HTMLNode] = nodes.flatMap { $0.descendants() }
-        var result: [HTMLNode] = []
-        for (index, token) in tokens.enumerated() {
-            var matched = pool.filter { matches($0, token: token) }
-            if let eq = token.eq {
+        let steps = parseSteps(expression)
+        guard !steps.isEmpty else { return [] }
+        var current: [HTMLNode] = []
+        for (index, step) in steps.enumerated() {
+            // 首个步骤沿用「在传入节点的后代里找」的语义（与旧实现一致）。
+            let candidates = index == 0
+                ? nodes.flatMap { $0.descendants() }
+                : expand(current, by: step.combinator)
+            var matched = candidates.filter { matches($0, compound: step.compound) }
+            if let eq = step.compound.eq {
                 if eq >= 0, eq < matched.count {
                     matched = [matched[eq]]
                 } else if eq < 0, matched.count + eq >= 0 {
@@ -520,86 +550,243 @@ enum CSSSelector {
                     matched = []
                 }
             }
-            if index == tokens.count - 1 {
-                result = matched
-            } else {
-                pool = matched.flatMap { $0.descendants() }
-            }
+            current = dedupe(matched)
         }
-        return result
+        return current
     }
 
-    private static func tokenize(_ expression: String) -> [String] {
-        var tokens: [String] = []
+    /// 按组合器把当前节点集合扩展成候选节点。
+    private static func expand(_ nodes: [HTMLNode], by combinator: Combinator) -> [HTMLNode] {
+        switch combinator {
+        case .descendant:
+            return nodes.flatMap { $0.descendants() }
+        case .child:
+            return nodes.flatMap { $0.children.filter { !$0.isText } }
+        case .adjacent:
+            return nodes.compactMap { nextElementSibling(of: $0) }
+        case .sibling:
+            return nodes.flatMap { followingSiblings(of: $0) }
+        }
+    }
+
+    private static func elementSiblings(of node: HTMLNode) -> ([HTMLNode], Int)? {
+        guard let parent = node.parent else { return nil }
+        let elements = parent.children.filter { !$0.isText }
+        guard let index = elements.firstIndex(where: { $0 === node }) else { return nil }
+        return (elements, index)
+    }
+
+    private static func nextElementSibling(of node: HTMLNode) -> HTMLNode? {
+        guard let (elements, index) = elementSiblings(of: node), index + 1 < elements.count else { return nil }
+        return elements[index + 1]
+    }
+
+    private static func followingSiblings(of node: HTMLNode) -> [HTMLNode] {
+        guard let (elements, index) = elementSiblings(of: node), index + 1 < elements.count else { return [] }
+        return Array(elements[(index + 1)...])
+    }
+
+    private static func dedupe(_ nodes: [HTMLNode]) -> [HTMLNode] {
+        var seen = Set<ObjectIdentifier>()
+        var output: [HTMLNode] = []
+        for node in nodes where seen.insert(ObjectIdentifier(node)).inserted { output.append(node) }
+        return output
+    }
+
+    // MARK: - 解析
+
+    /// 把表达式切成「组合器 + 复合选择器」序列。
+    ///
+    /// 括号 / 方括号 / 引号内的空格与 `>` `+` `~` 必须原样保留：
+    /// `[title="a > b"]`、`:not([href*="~"])` 都是合法写法。
+    static func parseSteps(_ expression: String) -> [Step] {
+        var steps: [Step] = []
         var buffer = ""
+        var pending: Combinator?
         var depth = 0
+        var quote: Character?
+
+        func flush() {
+            let text = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            buffer = ""
+            guard !text.isEmpty else { return }
+            steps.append(Step(combinator: steps.isEmpty ? .descendant : (pending ?? .descendant),
+                              compound: parseCompound(text)))
+            pending = nil
+        }
+
         for ch in expression {
-            if ch == "(" { depth += 1 }
-            if ch == ")" { depth -= 1 }
-            if ch == " " && depth == 0 {
-                if !buffer.isEmpty { tokens.append(buffer); buffer = "" }
-            } else {
+            if let activeQuote = quote {
+                buffer.append(ch)
+                if ch == activeQuote { quote = nil }
+                continue
+            }
+            switch ch {
+            case "\"", "'":
+                quote = ch
+                buffer.append(ch)
+            case "(", "[":
+                depth += 1
+                buffer.append(ch)
+            case ")", "]":
+                depth -= 1
+                buffer.append(ch)
+            case " ", "\t", "\n", "\r":
+                if depth == 0 { flush() } else { buffer.append(ch) }
+            case ">", "+", "~":
+                if depth == 0 {
+                    flush()
+                    pending = ch == ">" ? .child : (ch == "+" ? .adjacent : .sibling)
+                } else {
+                    buffer.append(ch)
+                }
+            default:
                 buffer.append(ch)
             }
         }
-        if !buffer.isEmpty { tokens.append(buffer) }
-        return tokens
+        flush()
+        return steps
     }
 
-    private static func parse(_ token: String) -> Token {
+    /// 解析单个复合选择器：剥离 `:not(...)` / `:eq(n)` / `:contains(...)` / 属性选择器，
+    /// 剩下 tag、`.class`、`#id`。
+    static func parseCompound(_ token: String) -> Compound {
+        var compound = Compound()
         var body = token
-        var eq: Int?
-        var contains: String?
-        var attributes: [(String, String, String)] = []
 
-        // 属性选择器：`ul[class="novel_list"]`、`a[href*=book]`
+        while let range = body.range(of: ":not(") {
+            guard let close = matchingCloseParen(in: body, after: range.upperBound) else { break }
+            let inner = String(body[range.upperBound..<close])
+            compound.negatives.append(parseCompound(inner))
+            body.removeSubrange(range.lowerBound..<body.index(after: close))
+        }
+
+        if let eqRange = body.range(of: ":eq("),
+           let close = matchingCloseParen(in: body, after: eqRange.upperBound) {
+            compound.eq = Int(body[eqRange.upperBound..<close])
+            body.removeSubrange(eqRange.lowerBound..<body.index(after: close))
+        }
+        if let containRange = body.range(of: ":contains("),
+           let close = matchingCloseParen(in: body, after: containRange.upperBound) {
+            compound.contains = String(body[containRange.upperBound..<close])
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            body.removeSubrange(containRange.lowerBound..<body.index(after: close))
+        }
+
+        // 属性选择器：`ul[class="novel_list"]`、`a[href*=book]`、`li[class~=chapter]`
         while let open = body.firstIndex(of: "["),
-              let close = body[open...].firstIndex(of: "]") {
+              let close = matchingCloseBracket(in: body, after: body.index(after: open)) {
             let inner = String(body[body.index(after: open)..<close])
             if let equals = inner.firstIndex(of: "=") {
                 var name = String(inner[..<equals]).trimmingCharacters(in: .whitespaces)
                 var op = "="
-                // `[class~=chapter_list]` 在目录规则里非常常见（按空格分词匹配），
-                // 早期只识别 * ^ $，导致这类选择器整体失配。
+                // `[class~=chapter_list]` 按空格分词匹配，目录规则里非常常见。
                 if let last = name.last, "*^$~".contains(last) {
                     op = String(last) + "="
                     name.removeLast()
                 }
-                let value = String(inner[inner.index(after: equals)...])
+                var value = String(inner[inner.index(after: equals)...])
                     .trimmingCharacters(in: .whitespaces)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                attributes.append((name, op, value))
-            } else if !inner.isEmpty {
-                attributes.append((inner.trimmingCharacters(in: .whitespaces), "exists", ""))
+                value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                compound.attributes.append((name, op, value))
+            } else if !inner.trimmingCharacters(in: .whitespaces).isEmpty {
+                compound.attributes.append((inner.trimmingCharacters(in: .whitespaces), "exists", ""))
             }
             body.removeSubrange(open...close)
         }
 
-        if let eqRange = body.range(of: ":eq("),
-           let close = body[eqRange.upperBound...].firstIndex(of: ")") {
-            eq = Int(body[body.index(eqRange.upperBound, offsetBy: 0)..<close])
-            body.removeSubrange(eqRange.lowerBound..<body.index(after: close))
+        // 剩余部分：`div.a#b` → tag + classes + ids。
+        var tag = ""
+        var cursor = body.startIndex
+        while cursor < body.endIndex {
+            let ch = body[cursor]
+            if ch == "." || ch == "#" {
+                var next = body.index(after: cursor)
+                var name = ""
+                while next < body.endIndex, body[next] != ".", body[next] != "#" {
+                    name.append(body[next])
+                    next = body.index(after: next)
+                }
+                if ch == "." { compound.classes.append(name) } else { compound.ids.append(name) }
+                cursor = next
+            } else {
+                tag.append(ch)
+                cursor = body.index(after: cursor)
+            }
         }
-        if let containRange = body.range(of: ":contains("),
-           let close = body[containRange.upperBound...].firstIndex(of: ")") {
-            contains = String(body[containRange.upperBound..<close])
-            body.removeSubrange(containRange.lowerBound..<body.index(after: close))
+        compound.tag = tag.trimmingCharacters(in: .whitespaces)
+
+        // 阅读 3.0 的 `class.x` / `id.x` / `tag.div` 写法：首个点号前是类别名而不是标签名。
+        if compound.tag == "class", !compound.classes.isEmpty {
+            compound.tag = ""
+        } else if compound.tag == "id", let first = compound.classes.first {
+            compound.ids.append(first)
+            compound.classes.removeFirst()
+            compound.tag = ""
+        } else if compound.tag == "tag", let first = compound.classes.first {
+            compound.tag = first
+            compound.classes.removeFirst()
         }
-        return Token(base: body, eq: eq, contains: contains, attributes: attributes)
+        return compound
     }
+
+    /// 从 `(` 之后开始，找与之配对的 `)`（跳过引号内的括号）。
+    private static func matchingCloseParen(in text: String, after start: String.Index) -> String.Index? {
+        var depth = 1
+        var quote: Character?
+        var cursor = start
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if let activeQuote = quote {
+                if ch == activeQuote { quote = nil }
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+            } else if ch == "(" {
+                depth += 1
+            } else if ch == ")" {
+                depth -= 1
+                if depth == 0 { return cursor }
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
+    }
+
+    private static func matchingCloseBracket(in text: String, after start: String.Index) -> String.Index? {
+        var quote: Character?
+        var cursor = start
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if let activeQuote = quote {
+                if ch == activeQuote { quote = nil }
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+            } else if ch == "]" {
+                return cursor
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
+    }
+
+    // MARK: - 匹配
 
     /// 判断单个节点是否满足一条选择器表达式（逐项规则需要包含节点自身时使用）。
     static func matches(_ node: HTMLNode, expression: String) -> Bool {
-        let tokens = tokenize(expression)
-        guard let last = tokens.last else { return false }
-        return matches(node, token: parse(last))
+        guard let last = parseSteps(expression).last else { return false }
+        return matches(node, compound: last.compound)
     }
 
-    private static func matches(_ node: HTMLNode, token: Token) -> Bool {        if let contains = token.contains, !node.textContent.contains(contains) { return false }
-        for (name, op, value) in token.attributes {
+    static func matches(_ node: HTMLNode, compound: Compound) -> Bool {
+        if let contains = compound.contains, !node.textContent.contains(contains) { return false }
+        // `:not(...)`：命中内部选择器的元素直接排除。
+        for negative in compound.negatives where matches(node, compound: negative) { return false }
+        for (name, op, value) in compound.attributes {
             let actual = node.attribute(name) ?? ""
             switch op {
-            case "exists": if actual.isEmpty { return false }
+            // 布尔属性（`disabled`、`hidden`）的值是空串，存在性必须看属性本身，
+            // 否则 `:not([disabled])` 会把真正的 disabled 元素当成「没有该属性」。
+            case "exists": if node.attribute(name) == nil { return false }
             case "*=": if !actual.contains(value) { return false }
             case "~=": if !actual.split(whereSeparator: { $0 == " " }).contains(Substring(value)) { return false }
             case "^=": if !actual.hasPrefix(value) { return false }
@@ -607,15 +794,10 @@ enum CSSSelector {
             default: if actual.caseInsensitiveCompare(value) != .orderedSame { return false }
             }
         }
-        let body = token.base
-        if body.isEmpty || body == "*" { return true }
-        if body.hasPrefix(".") { return node.hasClass(String(body.dropFirst())) }
-        if body.hasPrefix("#") { return node.attribute("id") == String(body.dropFirst()) }
-        if let dot = body.firstIndex(of: ".") {
-            let tag = String(body[..<dot])
-            let cls = String(body[body.index(after: dot)...])
-            return (tag.isEmpty || tag == "*" || node.tag == tag.lowercased()) && node.hasClass(cls)
-        }
-        return node.tag == body.lowercased()
+        for id in compound.ids where node.attribute("id") != id { return false }
+        for cls in compound.classes where !node.hasClass(cls) { return false }
+        let tag = compound.tag
+        if tag.isEmpty || tag == "*" { return true }
+        return node.tag == tag.lowercased()
     }
 }

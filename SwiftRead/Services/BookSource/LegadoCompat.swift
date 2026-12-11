@@ -117,6 +117,23 @@ struct LegadoRequestSpec: Hashable, Codable, Sendable {
 
 /// 模板变量替换。
 enum LegadoTemplate {
+    /// 变量替换 + `{{...}}` 表达式求值。
+    ///
+    /// `searchUrl` 允许直接写成内联脚本（`{{(function(){ ... return url })()}}`）：
+    /// 只做字面量替换的话，整段 JS 会被当成 URL 原文发出去，搜索必然是空结果。
+    static func expandAll(_ text: String,
+                          keyword: String?,
+                          page: Int,
+                          source: BookSource,
+                          context: LegadoRuleContext) -> String {
+        var output = expand(text, keyword: keyword, page: page, source: source)
+        guard output.contains("{{") else { return output }
+        if let expanded = LegadoRuleEngine.expandTemplates(output, item: nil, document: nil, context: context) {
+            output = expanded
+        }
+        return output
+    }
+
     static func expand(_ text: String, keyword: String?, page: Int, source: BookSource) -> String {
         var result = text
         result = result.replacingOccurrences(of: "{{page}}", with: "\(page)")

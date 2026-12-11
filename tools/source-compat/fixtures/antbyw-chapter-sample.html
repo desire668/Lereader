@@ -1,0 +1,43 @@
+<!--
+  真实响应截取（离线回归用）：2026-12-11 抓取
+  https://www.antbyw.com/plugin.php?id=jameson_manhua&c=index&a=bofang&kuid=139755
+  必须用书源声明的 User-Agent / Cookie 请求：站点按 UA 返回不同模板，
+  桌面/通用 UA 抓到的页面没有 uk-alert-warning / uk-subnav / uk-switcher / muludiv。
+  为控制体积，这里保留容器开头、单行本标签栏与 switcher 第一个 <li> 的前 3 个
+  .muludiv 块，其余原样裁剪；选择器依赖的 class 与层级未做任何改写。
+-->
+<div class="uk-container custom-container">
+            <div class="uk-alert-warning" uk-alert>
+                <p>“卷”为漫画单行本，“话”为杂志上的连载。“卷”包含了以往杂志上所有发表的“话”，故以下“卷”与“话”之间并没有缺少章节！</p>
+            </div>
+    
+            <!-- 单行本 展示栏 开始-->
+                            <h3 style="margin-top:0px;" class="uk-alert-warning" >单行本</h3>
+
+                 <!-- 单行本 下的标签 开始-->
+                                 <ul class="uk-subnav uk-subnav-pill " uk-switcher="animation: uk-animation-fade" style="padding-left: 0px;">
+                                              <li style="padding-left: 0px;"><a href="#">24-113</a></li>
+                                              <li style="padding-left: 0px;"><a href="#">1-23</a></li>
+                                      </ul>
+                                <!-- 单行本 下的标签 结束-->
+
+             
+                <ul class="uk-switcher uk-margin" style="padding-left: 0px;">
+                                            <li>
+                            <div class="uk-grid-collapse  uk-child-width-1-4 uk-grid">
+                                                                    <div class="muludiv" style="position:relative">
+                                        <a href="./plugin.php?id=jameson_manhua&amp;a=read&amp;kuid=139755&amp;zjid=1619276" class="uk-button uk-button-default zj-container"  >第113卷</a>
+                                        <a onclick="dl('982e800d', this, '1619276')" class="xiazai uk-button uk-button-primary" style="position:absolute;right:0;top:0;z-index:99" title="ONE PIECE航海王_第113卷">下载</a>
+                                    </div>
+                                                                    <div class="muludiv" style="position:relative">
+                                        <a href="./plugin.php?id=jameson_manhua&amp;a=read&amp;kuid=139755&amp;zjid=1568267" class="uk-button uk-button-default zj-container"  >第112卷</a>
+                                        <a onclick="dl('982e800d', this, '1568267')" class="xiazai uk-button uk-button-primary" style="position:absolute;right:0;top:0;z-index:99" title="ONE PIECE航海王_第112卷">下载</a>
+                                    </div>
+                                                                    <div class="muludiv" style="position:relative">
+                                        <a href="./plugin.php?id=jameson_manhua&amp;a=read&amp;kuid=139755&amp;zjid=1536659" class="uk-button uk-button-default zj-container"  >第111卷</a>
+                                        <a onclick="dl('982e800d', this, '1536659')" class="xiazai uk-button uk-button-primary" style="position:absolute;right:0;top:0;z-index:99" title="ONE PIECE航海王_第111卷">下载</a>
+                                    </div>
+                </div>
+              </li>
+          </ul>
+        </div>

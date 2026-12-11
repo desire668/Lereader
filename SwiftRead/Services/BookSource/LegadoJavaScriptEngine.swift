@@ -65,7 +65,24 @@ final class LegadoJavaScriptEngine {
         evaluate(code, result: input, resultObject: nil, context: context)
     }
 
-    func evaluate(_ code: String, result input: String, resultObject: Any?, context: LegadoRuleContext) -> [String] {
+    /// 列表级脚本：`result` 绑成「节点 HTML 数组」。
+    ///
+    /// 阅读 3.0 的列表规则 `选择器@js:脚本` 里，`result` 是选中的 Elements，
+    /// 脚本普遍写 `Array.from(result).filter(...)`。绑成单个拼接字符串会让
+    /// `Array.from` 拆成字符数组，整条规则静默失效。
+    func evaluate(_ code: String, resultItems: [String], context: LegadoRuleContext) -> [String] {
+        evaluate(code,
+                 result: resultItems.joined(),
+                 resultObject: nil,
+                 resultItems: resultItems,
+                 context: context)
+    }
+
+    func evaluate(_ code: String,
+                  result input: String,
+                  resultObject: Any?,
+                  resultItems: [String]? = nil,
+                  context: LegadoRuleContext) -> [String] {
         var output: [String] = []
         let semaphore = DispatchSemaphore(value: 0)
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -96,6 +113,15 @@ final class LegadoJavaScriptEngine {
             // 书源普遍写 `result.id`、`result.name`，绑成字符串只会得到 undefined。
             if let resultObject {
                 js.setObject(resultObject, forKeyedSubscript: "result" as NSString)
+            }
+            // 列表级脚本里 `result` 是节点集合（Elements）：必须绑成数组，
+            // `Array.from(result)` / `result.map(...)` 才有意义。
+            if let resultItems {
+                let array = JSValue(newArrayIn: js)
+                for (index, item) in resultItems.enumerated() {
+                    array?.setObject(item, atIndexedSubscript: index)
+                }
+                js.setObject(array, forKeyedSubscript: "result" as NSString)
             }
             // 阅读 3.0 的 JS 规则里 `src` 表示「当前页面的源码」，正文规则常用
             // `src.match(/token=.../)` 这类写法，不注入会直接抛 ReferenceError。
@@ -159,7 +185,17 @@ final class LegadoJavaScriptEngine {
                     }
                 } else {
                     let string = value.toString() ?? ""
-                    if !string.isEmpty, string != "undefined" { output = [Self.normalizeJSON(string)] }
+                    if string == "[object Object]" {
+                        // 表达式返回对象（`{{({url:'...',method:'POST'})}}`、`@js:` 返回对象）：
+                        // 转成 JSON 文本，调用方才有可用的值；直接给 "[object Object]" 等于丢结果。
+                        js.setObject(value, forKeyedSubscript: "__value" as NSString)
+                        if let json = js.evaluateScript("JSON.stringify(__value)")?.toString(),
+                           json != "undefined", !json.isEmpty {
+                            output = [Self.normalizeJSON(json)]
+                        }
+                    } else if !string.isEmpty, string != "undefined" {
+                        output = [Self.normalizeJSON(string)]
+                    }
                 }
             }
             if output.isEmpty,
@@ -450,9 +486,14 @@ final class LegadoJavaScriptEngine {
         let html2Text: @convention(block) (String) -> String = { value in
             HTMLDocument.parse(value).root.textContent
         }
-        let getString: @convention(block) (String) -> String = { selector in
-            let doc = HTMLDocument.parse(self.inputProxy(js))
-            return doc.select(selector).map(\.textContent).joined()
+        // `java.getString(选择器[, 节点])`：阅读 3.0 允许把节点或 HTML 片段作为第二个参数
+        //（分卷目录类书源写 `java.getString("text", voList[index])`），
+        // 只支持单参数时这些规则会静默取到空串。
+        let getString: @convention(block) (String, JSValue) -> String = { selector, target in
+            let html = (target.isUndefined || target.isNull)
+                ? self.inputProxy(js)
+                : (target.toString() ?? "")
+            return LegadoJavaScriptEngine.selectorText(selector, in: HTMLDocument.parse(html))
         }
         // JsonPath 桥：`Packages.com.jayway.jsonpath.JsonPath.read(json, path)`。
         // 返回 JSON 编码的值（字符串带引号，对象/数组为 JSON），由 JS 侧原样转交；
@@ -488,5 +529,23 @@ final class LegadoJavaScriptEngine {
 
     private func inputProxy(_ js: JSContext) -> String {
         js.objectForKeyedSubscript("result")?.toString() ?? ""
+    }
+
+    /// `java.getString` 的选择器语义：终止符（text / textNodes / @attr）与普通 CSS 都要支持。
+    static func selectorText(_ selector: String, in document: HTMLDocument) -> String {
+        let trimmed = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "text", "@text", "all":
+            return document.root.textContent
+        case "owntext", "textnodes", "@owntext":
+            return document.root.ownText
+        case "html", "@html":
+            return document.root.innerHTML
+        default:
+            if trimmed.hasPrefix("@") {
+                return document.root.attribute(String(trimmed.dropFirst())) ?? ""
+            }
+            return document.select(trimmed).map(\.textContent).joined()
+        }
     }
 }

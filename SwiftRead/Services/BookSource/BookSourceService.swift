@@ -259,10 +259,13 @@ final class BookSourceService {
 
     // MARK: - 搜索
 
-    /// 执行阅读 3.0 搜索规则。`searchUrl` 支持 `{{key}}` / `{{page}}` 与 `,{...}` 选项块。
-    func search(keyword: String,
-                source: BookSource,
-                page: Int = 1) async throws -> [RemoteBook] {
+    /// 生成搜索请求描述（地址 / 方法 / body / 头）。
+    ///
+    /// 单独抽出来是为了让「模板求值后的地址」可观测：`searchUrl` 允许写成
+    /// `{{(function(){...})()}}` 或 `@js:` 脚本，出问题时必须先看它算出了什么。
+    func searchRequest(keyword: String,
+                       source: BookSource,
+                       page: Int = 1) throws -> LegadoRequestSpec {
         let raw = source.searchURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { throw BookSourceServiceError.noSearchRule }
 
@@ -282,6 +285,14 @@ final class BookSourceService {
                 throw BookSourceServiceError.ruleFailed("searchUrl 脚本没有返回地址")
             }
             searchTemplate = output
+        } else if raw.contains("{{") {
+            // `{{...}}` 既可能是变量（`{{key}}`），也可能是内联脚本（IIFE + java.ajax）。
+            // 必须在构造请求前求值，否则整段 JS 会被当成 URL 原文发出去。
+            let context = LegadoRuleContext(source: source,
+                                            baseURL: URL(string: source.sourceURL),
+                                            variables: ["key": keyword, "page": "\(page)"])
+            searchTemplate = LegadoTemplate.expandAll(raw, keyword: keyword, page: page,
+                                                      source: source, context: context)
         }
 
         var spec = LegadoRequestSpec.objectSpec(from: searchTemplate)
@@ -291,6 +302,14 @@ final class BookSourceService {
             throw BookSourceServiceError.ruleFailed("搜索地址无法解析")
         }
         spec.url = absolute.absoluteString
+        return spec
+    }
+
+    /// 执行阅读 3.0 搜索规则。`searchUrl` 支持 `{{key}}` / `{{page}}` 与 `,{...}` 选项块。
+    func search(keyword: String,
+                source: BookSource,
+                page: Int = 1) async throws -> [RemoteBook] {
+        let spec = try searchRequest(keyword: keyword, source: source, page: page)
 
         // 搜索规则可能整段写在 ruleSearch 里，也可能只写了分类规则；缺字段时回退到 ruleExplore。
         var ruleSearch = source.ruleDictionary("ruleSearch")
@@ -742,6 +761,21 @@ final class BookSourceService {
         return parts
     }
 
+    /// 从一份页面源码解析目录（诊断入口：走与 `detail` 完全相同的规则链路）。
+    ///
+    /// 用于书源诊断与离线回归：不需要真的把详情页请求一遍，也能看到目录规则算出了什么。
+    func chapters(inHTML html: String,
+                  source: BookSource,
+                  book: RemoteBook,
+                  base: URL,
+                  json: Any? = nil) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
+        try await parseChapters(document: HTMLDocument.parse(html),
+                                json: json,
+                                base: base,
+                                source: source,
+                                book: book)
+    }
+
     private func parseChapters(document: HTMLDocument,
                                json: Any?,
                                base: URL,
@@ -809,46 +843,45 @@ final class BookSourceService {
             return ordered(chapters).isEmpty ? ([], .fieldMapping) : (ordered(chapters), nil)
         }
 
-        var nodes = document.selectMerged(listRule)
-        // 2) 目录用 JS 生成时，脚本可能返回 HTML 片段数组，也可能返回结构化对象数组。
+        // 2) 列表级脚本：`选择器@js:脚本`（分卷目录类书源的标准写法）。
+        //    选择器命中的节点以 HTML 数组形式绑给脚本的 `result`，脚本自己拼出最终列表；
+        //    输出既可能是结构化对象数组，也可能是 HTML 片段。
+        var nodes: [HTMLNode] = []
+        if let script = LegadoRuleEngine.listScript(listRule) {
+            let baseNodes = script.selector.isEmpty ? [document.root] : document.selectMerged(script.selector)
+            let fragments = LegadoJavaScriptEngine.shared
+                .evaluate(script.js, resultItems: baseNodes.map(\.outerHTML), context: context)
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let converted = convertFragments(fragments,
+                                             nameRule: nameRule,
+                                             urlRule: urlRule,
+                                             context: context,
+                                             base: base,
+                                             volumeRule: volumeRule,
+                                             remainder: nil)
+            if !converted.chapters.isEmpty { return (ordered(converted.chapters), nil) }
+            nodes = converted.nodes
+            if nodes.isEmpty { return ([], .fieldMapping) }
+        } else {
+            nodes = document.selectMerged(listRule)
+        }
+
+        // 3) 目录用 JS 生成时，脚本可能返回 HTML 片段数组，也可能返回结构化对象数组。
         //    `<js>...</js>selector` 形式的尾随选择器需作用于 JS 输出的 HTML（全本小说等写法）。
         if nodes.isEmpty, let js = LegadoRuleEngine.jsBody(listRule) {
             let remainder = LegadoRuleEngine.jsRemainder(listRule)
             let fragments = LegadoJavaScriptEngine.shared
                 .evaluate(js, result: document.root.outerHTML, context: context)
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            var objectChapters: [RemoteChapter] = []
-            var fragmentNodes: [HTMLNode] = []
-            for fragment in fragments {
-                guard let data = fragment.data(using: .utf8) else { continue }
-                if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    if let chapter = makeChapter(fromJSON: object, nameRule: nameRule, urlRule: urlRule,
-                                                 context: context, base: base,
-                                                 volumeRule: volumeRule) {
-                        objectChapters.append(chapter)
-                    }
-                } else if let array = try? JSONSerialization.jsonObject(with: data) as? [Any] {
-                    for element in array {
-                        guard let dict = element as? [String: Any] else { continue }
-                        if let chapter = makeChapter(fromJSON: dict, nameRule: nameRule, urlRule: urlRule,
-                                                     context: context, base: base,
-                                                     volumeRule: volumeRule) {
-                            objectChapters.append(chapter)
-                        }
-                    }
-                } else {
-                    let parsed = HTMLDocument.parse(fragment)
-                    // 尾随选择器命中时用它取节点；否则退回片段根节点（旧语义）。
-                    let selected = (remainder.flatMap { parsed.selectMerged($0) }) ?? []
-                    if selected.isEmpty {
-                        fragmentNodes.append(parsed.root)
-                    } else {
-                        fragmentNodes.append(contentsOf: selected)
-                    }
-                }
-            }
-            if !objectChapters.isEmpty { return (ordered(objectChapters), nil) }
-            nodes = fragmentNodes
+            let converted = convertFragments(fragments,
+                                             nameRule: nameRule,
+                                             urlRule: urlRule,
+                                             context: context,
+                                             base: base,
+                                             volumeRule: volumeRule,
+                                             remainder: remainder)
+            if !converted.chapters.isEmpty { return (ordered(converted.chapters), nil) }
+            nodes = converted.nodes
             if nodes.isEmpty { return ([], .fieldMapping) }
         }
         guard !nodes.isEmpty else { return ([], .emptyList) }
@@ -863,6 +896,47 @@ final class BookSourceService {
         }
         if chapters.isEmpty { return ([], .fieldMapping) }
         return (ordered(chapters), nil)
+    }
+
+    /// 把脚本产出的片段整理成章节或节点。
+    ///
+    /// 片段可能是 JSON 对象、JSON 数组，也可能是 HTML 片段（`<li>...</li>`）：
+    /// 分卷目录类书源的列表脚本返回 `[{href,text,volume}]`，其余仍返回 HTML 片段。
+    /// `remainder` 是 `<js>...</js>选择器` 里的尾随选择器。
+    private func convertFragments(_ fragments: [String],
+                                  nameRule: String,
+                                  urlRule: String,
+                                  context: LegadoRuleContext,
+                                  base: URL,
+                                  volumeRule: String?,
+                                  remainder: String?) -> (chapters: [RemoteChapter], nodes: [HTMLNode]) {
+        var chapters: [RemoteChapter] = []
+        var nodes: [HTMLNode] = []
+        for fragment in fragments {
+            guard let data = fragment.data(using: .utf8) else { continue }
+            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let chapter = makeChapter(fromJSON: object, nameRule: nameRule, urlRule: urlRule,
+                                             context: context, base: base,
+                                             volumeRule: volumeRule) {
+                    chapters.append(chapter)
+                }
+            } else if let array = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+                for element in array {
+                    guard let dict = element as? [String: Any] else { continue }
+                    if let chapter = makeChapter(fromJSON: dict, nameRule: nameRule, urlRule: urlRule,
+                                                 context: context, base: base,
+                                                 volumeRule: volumeRule) {
+                        chapters.append(chapter)
+                    }
+                }
+            } else {
+                let parsed = HTMLDocument.parse(fragment)
+                // 尾随选择器命中时用它取节点；否则退回片段根节点（旧语义）。
+                let selected = (remainder.flatMap { parsed.selectMerged($0) }) ?? []
+                nodes.append(contentsOf: selected.isEmpty ? [parsed.root] : selected)
+            }
+        }
+        return (chapters, nodes)
     }
 
     /// JSON 目录项 → 章节模型；地址是请求模板时一并保存请求描述。

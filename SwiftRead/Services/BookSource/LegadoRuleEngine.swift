@@ -228,28 +228,36 @@ enum LegadoRuleEngine {
             result = extracted.map { $0.textContent }
         }
         if !firstStepIsExtractor {
+            // 逐项规则的步骤里允许出现空步骤（`@href` → ["", "href"]）：
+            // 空步骤表示「当前节点自身」，所以必须按「有实际意义的步骤」判断首尾。
+            let meaningful = steps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             var current = nodes
             var output: [String] = []
-            var isFirstNodeStep = true
-            for step in steps {
-                let s = step.trimmingCharacters(in: .whitespacesAndNewlines)
-                if s.isEmpty { continue }
-                if !isFirstNodeStep, let extractor = HTMLDocument.extractor(for: s) {
+            var consumedNodeStep = false
+            for (index, s) in meaningful.enumerated() {
+                let isLast = index == meaningful.count - 1
+                if consumedNodeStep, let extractor = HTMLDocument.extractor(for: s) {
                     output = extractor(current).map { $0.textContent }
                     break
                 }
-                // 末步是属性名（`img@data-src`、`[property=og:image]@content`）时直接取属性，
-                // 不能当成标签名去找。
-                if !isFirstNodeStep,
+                // 属性步骤：`@href` / `@data-title`（当前节点自身）与 `img@data-src`（末步）。
+                // 不是末步时不按属性处理，避免把同名的标签选择器判成属性。
+                if isLast,
                    !current.isEmpty,
                    current.contains(where: { $0.attribute(s) != nil }) {
                     output = current.compactMap { $0.attribute(s) }
                     break
                 }
+                // 首步就是终止符（`@href`、`@src`、`text`）：直接作用于当前节点。
+                if !consumedNodeStep, let extractor = HTMLDocument.extractor(for: s), !current.isEmpty {
+                    output = extractor(current).map { $0.textContent }
+                    break
+                }
                 // 首个步骤允许命中节点自身：`chapterList` 已选到 `<a>`、
                 // `chapterName` 又写 `a@text` 时，只在后代里找会得到空串。
-                current = HTMLDocument.descendantsMatching(s, in: current, includeSelf: isFirstNodeStep)
-                isFirstNodeStep = false
+                current = HTMLDocument.descendantsMatching(s, in: current, includeSelf: !consumedNodeStep)
+                consumedNodeStep = true
             }
             result = output.isEmpty ? current.map { $0.textContent } : output
         }
@@ -274,28 +282,168 @@ enum LegadoRuleEngine {
                                 document: HTMLDocument?,
                                 context: LegadoRuleContext) -> String? {
         guard rule.contains("{{") else { return nil }
-        guard let regex = try? NSRegularExpression(pattern: "\\{\\{(.+?)\\}\\}",
-                                                   options: [.dotMatchesLineSeparators]) else { return nil }
-        let matches = regex.matches(in: rule, range: NSRange(location: 0, length: (rule as NSString).length))
-        guard !matches.isEmpty else { return nil }
-
+        let segments = templateSegments(rule)
+        guard !segments.isEmpty else {
+            // `{{` 存在但没有成对闭合：保留原文，并把情况写进执行日志（不静默吞掉）。
+            logTemplateIssue("模板表达式未闭合，已跳过求值：\(rule.prefix(120))")
+            return nil
+        }
+        // 整条规则就是一个模板时按「列表」语义求值（`{{["a","b"]}}` → 多值）；
+        // 模板嵌在 URL 里时只取第一个值，否则会拼出带换行的非法地址。
+        let wholeRule = segments.count == 1
+            && rule.trimmingCharacters(in: .whitespacesAndNewlines) == String(rule[segments[0].range])
         var result = rule
-        for match in matches.reversed() {
-            guard match.numberOfRanges > 1,
-                  let innerRange = Range(match.range(at: 1), in: rule) else { continue }
-            let inner = String(rule[innerRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let value = templateValue(inner, item: item, document: document, context: context) else { continue }
-            if let fullRange = Range(match.range(at: 0), in: result) {
-                result.replaceSubrange(fullRange, with: value)
+        for segment in segments.reversed() {
+            let expression = segment.expression.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let value = templateValue(expression, item: item, document: document,
+                                            context: context, joined: wholeRule) else {
+                continue
             }
+            result.replaceSubrange(segment.range, with: value)
         }
         return result == rule ? nil : result
+    }
+
+    /// 扫描 `{{...}}` 片段，返回（范围, 表达式），按出现顺序。
+    ///
+    /// 不能用非贪婪正则：`{{(function(){if(a){return "x"}})()}}` 里函数体末尾的
+    /// `}}` 会被当成模板结束，表达式被截成语法错误；`{{"a}}b"}}` 这种字符串内的
+    /// `}}` 同样会提前截断。这里按花括号深度 + 字符串字面量（含转义）扫描。
+    static func templateSegments(_ text: String) -> [(range: Range<String.Index>, expression: String)] {
+        var segments: [(Range<String.Index>, String)] = []
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            guard text[cursor] == "{" else {
+                cursor = text.index(after: cursor)
+                continue
+            }
+            let second = text.index(after: cursor)
+            guard second < text.endIndex, text[second] == "{" else {
+                cursor = text.index(after: cursor)
+                continue
+            }
+            let bodyStart = text.index(after: second)
+            var scan = bodyStart
+            var depth = 0
+            var quote: Character?
+            var lastSignificant: Character?
+            var closing: String.Index?
+            while scan < text.endIndex {
+                let ch = text[scan]
+                if let activeQuote = quote {
+                    if ch == "\\" {
+                        scan = text.index(after: scan)
+                        if scan < text.endIndex { scan = text.index(after: scan) }
+                        continue
+                    }
+                    if ch == activeQuote { quote = nil }
+                    if !ch.isWhitespace { lastSignificant = ch }
+                    scan = text.index(after: scan)
+                    continue
+                }
+                if ch == "/" {
+                    let next = text.index(after: scan)
+                    if next < text.endIndex, text[next] == "/" {
+                        // 行注释：整行跳过，注释里的 `}}` 不是模板结束。
+                        while scan < text.endIndex, text[scan] != "\n" {
+                            scan = text.index(after: scan)
+                        }
+                        continue
+                    }
+                    if next < text.endIndex, text[next] == "*" {
+                        // 块注释：跳到 `*/`。
+                        var cursor = text.index(after: next)
+                        while cursor < text.endIndex {
+                            if text[cursor] == "*" {
+                                let after = text.index(after: cursor)
+                                if after < text.endIndex, text[after] == "/" {
+                                    cursor = text.index(after: after)
+                                    break
+                                }
+                            }
+                            cursor = text.index(after: cursor)
+                        }
+                        scan = cursor
+                        continue
+                    }
+                    // 正则字面量：`/href="..." class="search"/` 里的引号与 `{}` 不是字符串/代码块，
+                    // 按引号处理会把整段表达式截断（毒牙的 searchUrl 正是这种写法）。
+                    if regexPrefixCharacters.contains(lastSignificant ?? " ") {
+                        scan = skipRegexLiteral(text, from: scan)
+                        lastSignificant = "/"
+                        continue
+                    }
+                }
+                if ch == "\"" || ch == "'" || ch == "`" {
+                    quote = ch
+                } else if ch == "{" {
+                    depth += 1
+                } else if ch == "}" {
+                    if depth > 0 {
+                        depth -= 1
+                    } else {
+                        let next = text.index(after: scan)
+                        if next < text.endIndex, text[next] == "}" {
+                            closing = scan
+                            break
+                        }
+                    }
+                }
+                if !ch.isWhitespace { lastSignificant = ch }
+                scan = text.index(after: scan)
+            }
+            guard let end = closing else { break }
+            let segmentEnd = text.index(after: text.index(after: end))
+            segments.append((cursor..<segmentEnd, String(text[bodyStart..<end])))
+            cursor = segmentEnd
+        }
+        return segments
+    }
+
+    /// 可以出现在正则字面量之前的字符（`( , = : [ ! & | ? { } ; + - * % ~ ^`）。
+    static let regexPrefixCharacters = Set("(,=:[!&|?{};+-*%~^".map { $0 })
+
+    /// 从正则字面量的起始 `/` 跳到结束 `/`（含 flags）；识别失败时只前进一个字符。
+    static func skipRegexLiteral(_ text: String, from open: String.Index) -> String.Index {
+        let fallback = text.index(after: open)
+        var cursor = text.index(after: open)
+        var escaped = false
+        var inClass = false
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if escaped {
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\n" {
+                // 正则不能跨行：这不是正则字面量，按除号处理。
+                return fallback
+            } else if inClass {
+                if ch == "]" { inClass = false }
+            } else if ch == "[" {
+                inClass = true
+            } else if ch == "/" {
+                cursor = text.index(after: cursor)
+                while cursor < text.endIndex, text[cursor].isLetter {
+                    cursor = text.index(after: cursor)
+                }
+                return cursor
+            }
+            cursor = text.index(after: cursor)
+        }
+        return fallback
+    }
+
+    /// 模板/脚本求值失败的诊断入口（避免异常被静默吞掉）。
+    static func logTemplateIssue(_ message: String) {
+        Task { @MainActor in LegadoExecutionLog.shared.append(message) }
     }
 
     private static func templateValue(_ expression: String,
                                       item: Any?,
                                       document: HTMLDocument?,
-                                      context: LegadoRuleContext) -> String? {
+                                      context: LegadoRuleContext,
+                                      joined: Bool = false) -> String? {
         if expression.hasPrefix("$") {
             guard let item else { return "" }
             // 模板里也可能带 `##正则##替换`，例如 `{{$.updated##T.*}}`。
@@ -367,7 +515,7 @@ enum LegadoRuleEngine {
             }
         }
         if expression.hasPrefix("java.") || expression.hasPrefix("(") {
-            return LegadoJavaScriptEngine.shared.evaluate(expression, result: "", context: context).first ?? ""
+            return evaluateTemplateExpression(expression, context: context, joined: joined)
         }
         // `{{baseUrl.match(/bookId=(\d+)/)[1]}}`：逐章模板里非常常见。
         // 这类表达式只依赖页面地址，用原生正则求值，避免上万章时每章都新建一次 JSContext。
@@ -375,7 +523,27 @@ enum LegadoRuleEngine {
             return value
         }
         // 其余表达式按 JS 求值：`{{book.name}}` 这类写法在目录/正文模板里也会出现。
-        return LegadoJavaScriptEngine.shared.evaluate(expression, result: "", context: context).first ?? ""
+        return evaluateTemplateExpression(expression, context: context, joined: joined)
+    }
+
+    /// 模板表达式求值：IIFE / `java.xxx()` / 取值表达式走同一条 JS 通道。
+    ///
+    /// 异常不会静默丢弃——JS 引擎本身会记录 `JS 异常: ...`，这里再补一条带表达式的记录，
+    /// 否则书源表现为「搜索地址为空」，却没有可诊断的线索。
+    private static func evaluateTemplateExpression(_ expression: String,
+                                                  context: LegadoRuleContext,
+                                                  joined: Bool = false) -> String {
+        let output = LegadoJavaScriptEngine.shared.evaluate(expression, result: "", context: context)
+        if joined, output.count > 1 {
+            return output.joined(separator: "\n")
+        }
+        guard let value = output.first else {
+            if expression.contains("(") {
+                logTemplateIssue("模板表达式没有返回值：\(expression.prefix(160))")
+            }
+            return ""
+        }
+        return value
     }
 
     /// 求值只依赖 baseUrl 的模板表达式；不是这类表达式时返回 nil。
@@ -466,6 +634,20 @@ enum LegadoRuleEngine {
             return body
         }
         return nil
+    }
+
+    /// 列表级 `@js:` 后缀：`选择器@js:脚本`。
+    ///
+    /// 返回 (选择器, 脚本)；规则本身以 `@js:` 开头时返回 nil——那是「整个响应当输入」的
+    /// 整段脚本形态，由 `jsBody` 处理，两者不能混为一谈。
+    static func listScript(_ rule: String) -> (selector: String, js: String)? {
+        guard let range = rule.range(of: "@js:"), range.lowerBound != rule.startIndex else { return nil }
+        let selector = String(rule[..<range.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let js = String(rule[range.upperBound...])
+        guard !selector.isEmpty,
+              !js.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return (selector, js)
     }
 
     /// `<js>...</js>` 后尾随的规则段（如 `<js>...</js>ul li a` 的 `ul li a`）。

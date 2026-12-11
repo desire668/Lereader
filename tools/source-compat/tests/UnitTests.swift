@@ -5024,6 +5024,187 @@ struct UnitTests {
         check("漫画正文只有图片没有文本", "\(comicParseResult.content?.imageURLs.count ?? -1)", "2")
         check("漫画章节键落到模型", comicParseResult.content?.chapterId ?? "nil", "c1")
 
+        print("\n—— 25. 规则引擎通用语义（M18-B）——")
+
+        // 25a. `{{...}}` 边界扫描：花括号嵌套、字符串内的 `}}`、多行、嵌套括号
+        let m18bSource = gSource("模板源", "https://demo.example")
+        func templateContext(key: String = "") -> LegadoRuleContext {
+            LegadoRuleContext(source: m18bSource,
+                              baseURL: URL(string: "https://demo.example/list/2"),
+                              variables: ["key": key, "page": "1"])
+        }
+        func expandTemplate(_ rule: String, key: String = "") -> String {
+            LegadoRuleEngine.expandTemplates(rule, item: nil, document: nil,
+                                             context: templateContext(key: key)) ?? rule
+        }
+
+        let mixedTemplate = #"https://h/{{key}}/{{(function(){if(true){return "p2"}})()}}"#
+        let mixedSegments = LegadoRuleEngine.templateSegments(mixedTemplate)
+        check("模板片段数量", "\(mixedSegments.count)", "2")
+        check("模板首段表达式", mixedSegments.first?.expression ?? "nil", "key")
+        check("嵌套花括号不被提前截断",
+              mixedSegments.last?.expression ?? "nil",
+              #"(function(){if(true){return "p2"}})()"#)
+        check("字符串内的 }} 不截断表达式",
+              LegadoRuleEngine.templateSegments(#"{{"a}}b"}}"#).first?.expression ?? "nil",
+              #""a}}b""#)
+        check("IIFE 返回字符串",
+              expandTemplate(#"{{(function(){return "https://a/b"})()}}"#), "https://a/b")
+        check("IIFE 内嵌 if 块（连续 }}）",
+              expandTemplate(#"{{(function(){if(true){return "u1"}})()}}"#), "u1")
+        check("多行 + 嵌套括号",
+              expandTemplate("{{(function(){\n  var x = (1 + (2 * 3));\n  return String(x)\n})()}}"),
+              "7")
+        check("字符串内的 }} 参与求值", expandTemplate(#"{{"a}}b"}}"#), "a}}b")
+        check("表达式返回对象转 JSON",
+              expandTemplate(#"{{({url:"https://x/y",method:"POST"})}}"#),
+              #"{"url":"https://x/y","method":"POST"}"#)
+        check("整条模板按多值返回", expandTemplate(#"{{["a","b"]}}"#), "a\nb")
+        check("表达式返回空值", expandTemplate(#"{{(function(){return ""})()}}"#), "")
+        check("JS 抛异常不崩溃",
+              expandTemplate(#"{{(function(){throw new Error("boom")})()}}"#), "")
+        check("未闭合模板保留原文", expandTemplate("{{abc"), "{{abc")
+        check("变量模板与 JS 模板混合",
+              expandTemplate(#"https://h/{{key}}/{{(function(){return "p2"})()}}"#, key: "斗破"),
+              "https://h/斗破/p2")
+
+        // 正则字面量里出现引号与 `{}`：不能按字符串/代码块截断（毒牙 searchUrl 的真实写法）
+        check("正则字面量里的引号不截断表达式",
+              expandTemplate(#"{{(function(){var h='nothing';var p=(h.match(/href="[/]([a-z0-9]+)" class="search"/)||[,'f51'])[1];return 'https://h/'+p})()}}"#),
+              "https://h/f51")
+        check("正则字面量命中分支",
+              expandTemplate(#"{{(function(){var h='href="/f52" class="search"';var p=(h.match(/href="[/]([a-z0-9]+)" class="search"/)||[,'f51'])[1];return 'https://h/'+p})()}}"#),
+              "https://h/f52")
+        check("行注释里的 }} 不截断模板",
+              expandTemplate("{{(function(){ // 注释 }} 不影响\n return 'ok'})()}}"), "ok")
+
+        // 真实 searchUrl：毒牙把整段搜索地址写成 IIFE（java.ajax + 正则 + while 轮询）。
+        // 这里只验证「表达式边界」与「URL 拼装」，不联网；java.ajax 的真实执行见 live-comic.sh。
+        let duyaSource = comic1174.first { $0.name.contains("毒牙") }
+        let duyaSegments = LegadoRuleEngine.templateSegments(duyaSource?.searchURL ?? "")
+        check("毒牙 searchUrl 识别为单个模板", "\(duyaSegments.count)", "1")
+        check("毒牙模板表达式是完整 IIFE",
+              "\(duyaSegments.first?.expression.hasPrefix("(function(){var h=java.ajax(") ?? false)",
+              "true")
+        check("毒牙模板表达式未被截断",
+              "\(duyaSegments.first?.expression.hasSuffix("})()") ?? false)", "true")
+
+        // 表达式只执行一次：用书源变量计数（重复执行会变成 2）
+        let counterKey = "m18bTemplateCounter"
+        let variableStore = BookSourceVariableStore.shared
+        variableStore.setVariable("0", key: counterKey, for: m18bSource.sourceURL)
+        _ = expandTemplate("{{(function(){java.put('" + counterKey
+                           + "', String(Number(java.get('" + counterKey + "')||0)+1)); return 'x'})()}}")
+        check("模板表达式只执行一次",
+              variableStore.variable(counterKey, for: m18bSource.sourceURL) ?? "nil", "1")
+
+        // 25b. 逐项 JS 的 result 语义：属性值 / 文本 / 节点 HTML / JSON 对象
+        let rowHref = "/comic/67575/678303"
+        let itemDoc = HTMLDocument.parse(
+            "<div class=\"row\"><a href=\"\(rowHref)\" data-title=\"第1话\">第1话</a></div>")
+        let rowNodes = itemDoc.select(".row a")
+        let rowContext = templateContext()
+        func rowValue(_ rule: String) -> String {
+            LegadoRuleEngine.values(rule, in: rowNodes, context: rowContext).first ?? ""
+        }
+        check("逐项节点已取到", "\(rowNodes.count)", "1")
+        check("@href 取当前节点属性", rowValue("@href"), rowHref)
+        check("@data-title 取当前节点属性", rowValue("@data-title"), "第1话")
+        check("a@text 仍取文本", rowValue("a@text"), "第1话")
+        check("@href 后的 JS 拿到属性字符串",
+              rowValue(#"@href@js:result.split("/")[3]"#), "678303")
+        check("result 支持 match()",
+              rowValue(#"@href@js:(result.match(/(\d+)$/)||[])[1]"#), "678303")
+        check("字符串 result 支持 length",
+              rowValue("@href@js:String(result.length)"), "\(rowHref.count)")
+        check("纯 @js 的 result 是节点 HTML",
+              rowValue(#"@js:String(result.indexOf("data-title") >= 0)"#), "true")
+
+        // 真实规则：漫蛙 chapterUrl = `@href@js:result.split("/")[3]`（这才是原站点写法）
+        let m18bManwaSource = comic1174.first { $0.name == "漫蛙" }
+        let manwaURLRule = m18bManwaSource?.ruleDictionary("ruleToc")["chapterUrl"] ?? ""
+        check("漫蛙 chapterUrl 规则已载入", manwaURLRule.isEmpty ? "空" : "非空", "非空")
+        check("漫蛙章节地址由属性 + JS 生成",
+              LegadoRuleEngine.values(manwaURLRule, in: rowNodes, context: rowContext).first ?? "nil",
+              "https://mwuu.cc/api/comic/image/678303?count=true&page=1")
+
+        // 25c. CSS 选择器：`:not()` 与四种组合器
+        let cssHTML = """
+        <html><body>
+        <div class="list">
+          <div class="item" id="a1">1</div>
+          <div class="item hidden" id="a2">2</div>
+          <div class="item" id="a3" disabled>3</div>
+          <div class="item" id="a4">4</div>
+          <span class="item" id="a5">5</span>
+        </div>
+        <div class="list" id="second">
+          <p class="chapter" id="c1">6</p>
+          <p class="chapter" id="c2">7</p>
+          <em id="noise">x</em>
+          <p class="chapter" id="c3">8</p>
+        </div>
+        <div class="container">
+          <span class="item ok" id="b1">9</span>
+          <span class="item disabled" id="b2">10</span>
+          <span class="item ok" id="b3">11</span>
+        </div>
+        </body></html>
+        """
+        let cssDoc = HTMLDocument.parse(cssHTML)
+        func cssIDs(_ selector: String) -> String {
+            cssDoc.select(selector).compactMap { $0.attribute("id") }.joined(separator: ",")
+        }
+        check(".item:not(.hidden)", cssIDs(".item:not(.hidden)"), "a1,a3,a4,a5,b1,b2,b3")
+        check(".item:not([disabled])", cssIDs(".item:not([disabled])"), "a1,a2,a4,a5,b1,b2,b3")
+        check(".item:not(#a2)", cssIDs(".item:not(#a2)"), "a1,a3,a4,a5,b1,b2,b3")
+        check(".item:not(div)", cssIDs(".item:not(div)"), "a5,b1,b2,b3")
+        check(".list > .item ~ .item", cssIDs(".list > .item ~ .item"), "a2,a3,a4,a5")
+        check(".chapter + .chapter", cssIDs(".chapter + .chapter"), "c2")
+        check(".chapter ~ .chapter", cssIDs(".chapter ~ .chapter"), "c2,c3")
+        check(".container .item:not(.disabled) ~ .item",
+              cssIDs(".container .item:not(.disabled) ~ .item"), "b2,b3")
+        check("~ 不是 +（跨过噪声节点）",
+              cssIDs(".chapter ~ .chapter").contains("c3") ? "true" : "false", "true")
+        check(":not() 与属性选择器组合",
+              cssIDs(".chapter:not([id=c3])"), "c1,c2")
+
+        // 25d. 综合链路：IIFE 生成搜索地址 + `:not`/`~` 目录 + `result.split` 章节地址
+        let iifeSource = gSource("IIFE 源", "https://demo.example",
+                                 searchURL: #"{{(function(){var k=java.encodeURI(key);return "https://demo.example/search?q="+k})()}}"#)
+        let iifeSpec = try? BookSourceService.shared.searchRequest(keyword: "斗 破", source: iifeSource)
+        check("搜索地址由 IIFE 生成",
+              iifeSpec?.url ?? "nil", "https://demo.example/search?q=%E6%96%97+%E7%A0%B4")
+        check("搜索地址无模板残留",
+              "\((iifeSpec?.url ?? "").contains("{{"))", "false")
+        check("搜索地址无重复编码",
+              "\((iifeSpec?.url ?? "").contains("%25"))", "false")
+
+        // 搬运（优+）的真实目录规则：选择器用 :not()/~/&&，列表由 @js: 生成。
+        // 站点模板已变更（当前书籍页没有这些 class），样本为离线构造，标注为离线验证。
+        let antbywSource = comic1174.first { $0.name.contains("搬运") }
+        let antbywHTML = fixture("antbyw-chapter-sample.html")
+            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check("搬运离线样本已载入", "\(!antbywHTML.isEmpty)", "true")
+        if let antbywSource {
+            let antbywBase = URL(string: "https://www.antbyw.com/plugin.php?id=jameson_manhua&c=index&a=bofang&kuid=156096")!
+            let antbywBook = gBook("游世无双", "", source: antbywSource, path: antbywBase.absoluteString)
+            let parsedToc = try? await BookSourceService.shared.chapters(inHTML: antbywHTML,
+                                                                        source: antbywSource,
+                                                                        book: antbywBook,
+                                                                        base: antbywBase)
+            let antbywChapters = parsedToc?.chapters ?? []
+            check("搬运目录规则解析出章节（真实片段）", "\(antbywChapters.count)", "3")
+            check("章节地址来自 .muludiv a[href]",
+                  "\(antbywChapters.contains { $0.url.contains("zjid=1619276") })", "true")
+            check("章节地址是绝对地址",
+                  "\(antbywChapters.allSatisfy { $0.url.hasPrefix("https://www.antbyw.com/") })", "true")
+            check("卷标题被 isVolume 过滤",
+                  "\(antbywChapters.contains { $0.name == "单行本" })", "false")
+            check("章节名来自列表脚本 text 字段",
+                  "\(antbywChapters.contains { $0.name == "第113卷" })", "true")
+        }
+
         print("\n结果：\(passed) 通过，\(failed) 失败")
         exit(failed == 0 ? 0 : 1)
     }
