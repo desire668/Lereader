@@ -11,6 +11,10 @@ final class ComicImageMemoryCache: @unchecked Sendable {
     static let shared = ComicImageMemoryCache()
 
     private let cache = NSCache<NSString, UIImage>()
+    /// 键索引：NSCache 不支持按前缀删除，自己记一份才能「只清某一章」。
+    /// 用锁保护，读多写少；条目数受 `countLimit` 间接约束（清理时同步修剪）。
+    private let lock = NSLock()
+    private var keysByChapter: [String: Set<String>] = [:]
 
     private init() {
         // 按「张数」控制：长图单张解码后可达数十 MB，40 张已接近 200MB，
@@ -31,9 +35,36 @@ final class ComicImageMemoryCache: @unchecked Sendable {
             cost = 1
         }
         cache.setObject(image, forKey: key as NSString, cost: cost)
+        // 键格式固定为 `chapterKey|url`（见 ComicImageLoader.memoryKey）。
+        let chapterKey = Self.chapterKey(of: key)
+        guard !chapterKey.isEmpty else { return }
+        lock.lock()
+        keysByChapter[chapterKey, default: []].insert(key)
+        lock.unlock()
     }
 
-    func removeAll() { cache.removeAllObjects() }
+    /// 只清某一章的图片（刷新本章用）。
+    func removeChapter(chapterKey: String) {
+        lock.lock()
+        let keys = keysByChapter.removeValue(forKey: chapterKey) ?? []
+        lock.unlock()
+        for key in keys { cache.removeObject(forKey: key as NSString) }
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+        lock.lock()
+        keysByChapter.removeAll()
+        lock.unlock()
+    }
+
+    /// `chapterKey` 形如 `sourceURL|comicID|chapterID`，用前两段 `|` 之外的最后一段切分。
+    private static func chapterKey(of key: String) -> String {
+        // chapterKey 自身含两个 `|`，图片键在其后再加一个 `|` 与 URL。
+        let parts = key.components(separatedBy: "|")
+        guard parts.count >= 4 else { return "" }
+        return parts[0...2].joined(separator: "|")
+    }
 }
 
 /// 漫画图片缓存与加载器。

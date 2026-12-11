@@ -21,6 +21,15 @@ enum ComicReadingMode: String, CaseIterable, Identifiable, Codable {
         }
     }
 
+    /// 设置面板里展示的读法名称（漫画语境：纵向连续 = 条漫）。
+    var displayTitle: String {
+        switch self {
+        case .vertical: return "条漫"
+        case .single: return "单页"
+        case .horizontal: return "左右翻页"
+        }
+    }
+
     var icon: String {
         switch self {
         case .vertical: return "arrow.up.and.down"
@@ -62,8 +71,9 @@ struct ComicReadingPosition: Codable, Hashable {
 @MainActor
 final class ComicReaderViewModel: ObservableObject {
     let book: Book
-    let link: RemoteBookLink
-    let source: BookSource
+    /// 当前来源。换源是用户显式操作，允许整体替换（见 `switchSource`）。
+    private(set) var link: RemoteBookLink
+    private(set) var source: BookSource
 
     @Published private(set) var chapters: [RemoteChapter] = []
     @Published private(set) var currentChapter = 0
@@ -268,6 +278,73 @@ final class ComicReaderViewModel: ObservableObject {
     func jump(to index: Int) async {
         guard chapters.indices.contains(index), index != currentChapter else { return }
         await loadChapter(at: index, restoreImageIndex: 0)
+    }
+
+    // MARK: - 设置面板动作
+
+    /// 刷新：重新拉当前章图片（丢弃图片缓存，保证拿到最新内容）。
+    ///
+    /// 只清当前章的图片缓存：其他章缓存仍然有效，清全量会让整本漫画重新下载。
+    func refreshChapter() async {
+        let key = chapterCacheKey
+        await ComicImageLoader.shared.cancelAll(chapterKey: key)
+        ComicImageMemoryCache.shared.removeChapter(chapterKey: key)
+        await loadChapter(at: currentChapter, restoreImageIndex: currentImage)
+    }
+
+    /// 刷新目录：重新读站点详情，章节列表变化时尽量保住当前章节。
+    ///
+    /// 与小说链路一致：不静默替换章节索引，而是按稳定键找回当前章；
+    /// 找不到就停在同序号位置，并把目录快照更新掉，供下次打开使用。
+    func refreshCatalog() async {
+        isLoadingCatalog = true
+        defer { isLoadingCatalog = false }
+        let previousKey = chapters.indices.contains(currentChapter) ? chapters[currentChapter].id : ""
+        let previousIndex = currentChapter
+        do {
+            let detail = try await service.detail(for: link.remoteBook, source: source)
+            guard !detail.chapters.isEmpty else {
+                errorMessage = "刷新后目录为空，已保留原目录。"
+                return
+            }
+            chapters = detail.chapters
+            // 用户主动刷新 = 明确确认：这里用 save 覆盖基线，而不是 recordIfAbsent。
+            RemoteCatalogStore.save(RemoteCatalogSnapshot(link: link, chapters: detail.chapters),
+                                    bookID: book.id)
+            // 按稳定键找回原章节，找不到就退回同序号。
+            let target: Int
+            if !previousKey.isEmpty,
+               let matched = chapters.firstIndex(where: { $0.id == previousKey }) {
+                target = matched
+            } else {
+                target = min(previousIndex, chapters.count - 1)
+            }
+            await loadChapter(at: target, restoreImageIndex: 0)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// 换源后重载：书源与书籍地址已变，按新来源重新取目录与正文。
+    ///
+    /// `link` / `source` 原本是 `let`（阅读期间来源不应悄悄变化）。换源是用户显式操作，
+    /// 这里允许整体替换并重置所有章节状态，避免旧目录与新来源混用。
+    func switchSource(link newLink: RemoteBookLink, source newSource: BookSource) async {
+        link = newLink
+        source = newSource
+        chapters = []
+        currentChapter = 0
+        imageURLs = []
+        currentImage = 0
+        scrollRatio = 0
+        errorMessage = nil
+        isLocked = false
+        lockedNotice = nil
+        previewUnlocked = false
+        // 不删目录基线：`load()` 会先按新 link 校验快照是否匹配，
+        // 不匹配自然重新拉取并用 `recordIfAbsent` 覆盖成新来源的基线。
+        // 提前 remove 会让「换回原来源」时丢掉已有快照，白白多一次网络请求。
+        await load()
     }
 
     // MARK: - 页码

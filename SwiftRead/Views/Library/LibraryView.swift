@@ -136,6 +136,17 @@ struct LibraryView: View {
             // 无论当前停留在哪个 Tab，最终都走同一个导入服务。
             .task {
                 await processPendingExternalFiles()
+                #if DEBUG
+                // 免点击调试入口：模拟器无法注入点击时，直接打开第一本漫画，
+                // 用于验证漫画阅读器工具栏与设置面板。仅在启动参数开启时生效。
+                if UserDefaults.standard.bool(forKey: "debugOpenFirstComic"),
+                   let comic = books.first(where: {
+                       $0.isRemote && ($0.remoteLink?.resolvedIsComic(
+                           sources: BookSourceStore.shared.sources) ?? false)
+                   }) {
+                    selectedBook = comic
+                }
+                #endif
             }
             .onChange(of: openCenter.pending.count) { _, _ in
                 Task { await processPendingExternalFiles() }
