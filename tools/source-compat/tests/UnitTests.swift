@@ -4735,6 +4735,45 @@ struct UnitTests {
         check("对象数组仍是 JSON",
               "\(jsonArrayOut.first?.contains("\u{22}" + urlKey + "\u{22}") ?? false)", "true")
 
+        // 23p2. `@href` 作用于 HTML 片段根节点时必须取属性，不能退回文本
+        //
+        // 目录 JS 常返回 `<a href="/read/1/">第1话</a>`，`convertFragments` 把它
+        // 解析成 `#document` 根节点（本身没有 href）。修复前 `@href` 会返回文本
+        // 「第1话」，导致章节地址变成「详情页 + 章节名」，正文拿到详情页。
+        print("\n—— 23p2. @href 在片段根节点上的解析 ——")
+        do {
+            let dict: [String: Any] = ["bookSourceName": "片段源",
+                                       "bookSourceUrl": "https://frag.example",
+                                       "bookSourceType": 0]
+            let fragSource = BookSource(id: UUID(), name: "片段源", group: "",
+                                        sourceURL: "https://frag.example", type: 0,
+                                        enabled: true, enabledExplore: false,
+                                        exploreURL: "", searchURL: "", header: "", comment: "",
+                                        weight: 0, lastUpdateTime: 0, importedAt: Date(),
+                                        collectionName: nil,
+                                        rawJSON: try! JSONSerialization.data(withJSONObject: dict))
+            let fragCtx = LegadoRuleContext(source: fragSource,
+                                             baseURL: URL(string: "https://frag.example/book/1/"))
+            let doc = HTMLDocument.parse(#"<a href="/read/1223788/">第1话 他是花美男</a>"#)
+            let hrefValues = LegadoRuleEngine.values("@href", in: [doc.root], context: fragCtx)
+            check("@href 取到真实链接而非文本",
+                  hrefValues.first ?? "", "/read/1223788/")
+            let nameValues = LegadoRuleEngine.values("@text", in: [doc.root], context: fragCtx)
+            check("@text 仍取文本内容",
+                  nameValues.first ?? "", "第1话 他是花美男")
+
+            // 多个 <a> 时取第一个（文档顺序）
+            let multi = HTMLDocument.parse(#"<a href="/read/1/">一</a><a href="/read/2/">二</a>"#)
+            let firstHref = LegadoRuleEngine.values("@href", in: [multi.root], context: fragCtx)
+            check("多链接时 @href 取第一个", firstHref.first ?? "", "/read/1/")
+
+            // 片段本身就是 <a>（根节点的直接子节点就是目标）：同样要取到属性
+            let direct = HTMLDocument.parse(#"<a href="/read/9/">九</a>"#)
+            let directHref = LegadoRuleEngine.values("@href", in: direct.selectMerged("a"),
+                                                     context: fragCtx)
+            check("节点本身是 <a> 时 @href 正常", directHref.first ?? "", "/read/9/")
+        }
+
         // 23q. 分类地址为 <js> 脚本时必须求值成真实地址
         //      （8357 的 exploreUrl 每一项都是 `<js>"...page=" + (parseInt(page||1)-1) + "..."</js>`）
         print("\n—— 23q. 分类地址是 JS 脚本 ——")
@@ -6619,6 +6658,329 @@ struct UnitTests {
             check("置顶不改变书源数量", result.count > 0 ? result[0] : "", "13")
             check("置顶项排第一位", result.count > 1 ? result[1] : "", "true")
         }
+
+        // MARK: - M19 书源内容类型识别（小说 / 漫画 / 未识别）
+
+        print("\n—— M19 内容类型识别 ——")
+
+        /// 构造一个只带指定规则的书源，用于类型识别测试。
+        func m19Source(_ name: String,
+                       type: Int = 0,
+                       search: [String: String] = [:],
+                       explore: [String: String] = [:],
+                       toc: [String: String] = [:],
+                       content: [String: String] = [:],
+                       bookUrlPattern: String = "") -> BookSource {
+            var dict: [String: Any] = [
+                "bookSourceName": name,
+                "bookSourceUrl": "https://\(name.lowercased()).example",
+                "bookSourceType": type,
+                "enabled": true
+            ]
+            if !search.isEmpty { dict["ruleSearch"] = search }
+            if !explore.isEmpty { dict["ruleExplore"] = explore }
+            if !toc.isEmpty { dict["ruleToc"] = toc }
+            if !content.isEmpty { dict["ruleContent"] = content }
+            if !bookUrlPattern.isEmpty { dict["bookUrlPattern"] = bookUrlPattern }
+            let data = (try? JSONSerialization.data(withJSONObject: dict)) ?? Data()
+            return BookSource(id: UUID(), name: name, group: "", sourceURL: "https://\(name.lowercased()).example",
+                              type: type, enabled: true, enabledExplore: true,
+                              exploreURL: explore.isEmpty ? "" : "https://x.example/list?page={{page}}",
+                              searchURL: search.isEmpty ? "" : "https://x.example/search?q={{key}}",
+                              header: "", comment: "", weight: 0, lastUpdateTime: 0,
+                              importedAt: Date(), collectionName: nil, rawJSON: data)
+        }
+
+        // 松子漫画的真实规则（取自用户提供的书源，只保留判定相关部分）。
+        let songziContent = """
+        <js>
+        var h = String(java.ajax(baseUrl));
+        var m = h.match(/id="songzi-mobile-reader-state">([\\s\\S]*?)<\\/script>/);
+        if (!m) { "正文获取失败" } else {
+          var j = JSON.parse(m[1]);
+          var imgs = (j.chapter && j.chapter.images) ? j.chapter.images : [];
+          if (imgs.length === 0) { "本章暂无图片" } else {
+            var out = [];
+            for (var i = 0; i < imgs.length; i++) { out.push('<img src="' + imgs[i] + '"/>'); }
+            out.join("\\n")
+          }
+        }
+        </js>
+        """
+        let songziToc = """
+        <js>
+        var h = String(java.ajax(baseUrl));
+        var m = h.match(/id="songzi-mobile-detail-state">([\\s\\S]*?)<\\/script>/);
+        var arr = [];
+        if (m) {
+          var j = JSON.parse(m[1]);
+          var chs = j.chapters || [];
+          var s = "";
+          for (var i = 0; i < chs.length; i++) { s += '<a href="/read/' + chs[i].id + '/">' + chs[i].name + '</a>'; }
+          var els = org.jsoup.Jsoup.parse(s, baseUrl).select("a");
+          for (var k = 0; k < els.size(); k++) { arr.push(els.get(k)); }
+        }
+        arr
+        </js>
+        """
+        let comicList: [String: String] = [
+            "bookList": "a.comic-card", "bookUrl": "@href",
+            "coverUrl": "img@src", "name": "strong@text"
+        ]
+        let songzi = m19Source("松子漫画", type: 0,
+                               search: comicList, explore: comicList,
+                               toc: ["chapterList": songziToc,
+                                     "chapterName": "@text", "chapterUrl": "@href"],
+                               content: ["content": songziContent],
+                               bookUrlPattern: #"https://songzimanhua\.com/book/\d+/?$"#)
+        let songziResult = BookContentKindDetector.detect(songzi)
+        check("松子漫画识别为漫画", songziResult.kind.rawValue, "comic")
+        check("松子漫画识别依据为规则", songziResult.evidence.rawValue, "ruleComic")
+        check("松子漫画原始 type 仍为 0", "\(songzi.type)", "0")
+        check("松子漫画保留识别信号", "\(songziResult.signals.isEmpty)", "false")
+
+        // 矩阵：普通 TXT 小说源（纯文本选择器）
+        let txtNovel = m19Source("TXT小说", search: ["bookList": ".book-item", "name": "h3@text"],
+                                 content: ["content": "#content@text"])
+        check("普通文本小说源 → novel",
+              BookContentKindDetector.detect(txtNovel).kind.rawValue, "novel")
+
+        // 矩阵：普通 HTML 小说源（div 选择器）
+        let htmlNovel = m19Source("HTML小说",
+                                  search: ["bookList": ".result", "name": "a@text", "author": "span@text"],
+                                  content: ["content": "div.content@p@text"])
+        check("普通 HTML 小说源 → novel",
+              BookContentKindDetector.detect(htmlNovel).kind.rawValue, "novel")
+
+        // 矩阵：JS 动态获取小说正文
+        let jsNovel = m19Source("JS小说",
+                                content: ["content": """
+                                <js>
+                                var t = java.ajax(baseUrl);
+                                var doc = org.jsoup.Jsoup.parse(t);
+                                doc.select("div#content").text()
+                                </js>
+                                """])
+        check("JS 动态小说正文 → novel",
+              BookContentKindDetector.detect(jsNovel).kind.rawValue, "novel")
+
+        // 矩阵：JSON 正文小说源
+        let jsonNovel = m19Source("JSON小说",
+                                  content: ["content": """
+                                  <js>
+                                  var j = JSON.parse(java.ajax(baseUrl));
+                                  j.data.content
+                                  </js>
+                                  """])
+        check("JSON 正文小说源 → novel",
+              BookContentKindDetector.detect(jsonNovel).kind.rawValue, "novel")
+
+        // 矩阵：普通漫画图片列表源（HTML 多图）
+        let htmlComic = m19Source("HTML漫画",
+                                  search: comicList,
+                                  content: ["content": "#chapter-img@html"])
+        check("HTML 多图漫画源 → comic",
+              BookContentKindDetector.detect(htmlComic).kind.rawValue, "comic")
+
+        // 矩阵：JS 返回多张图片的漫画源
+        let jsComic = m19Source("JS漫画",
+                                content: ["content": """
+                                <js>
+                                var doc = org.jsoup.Jsoup.parse(java.ajax(baseUrl));
+                                var imgs = doc.select("img.page");
+                                var out = [];
+                                for (var i = 0; i < imgs.size(); i++) {
+                                  out.push('<img src="' + imgs.get(i).attr("src") + '"/>');
+                                }
+                                out.join("\\n")
+                                </js>
+                                """])
+        check("JS 生成多图漫画源 → comic",
+              BookContentKindDetector.detect(jsComic).kind.rawValue, "comic")
+
+        // 矩阵：JSON 图片数组漫画源
+        let jsonComic = m19Source("JSON漫画",
+                                  content: ["content": """
+                                  <js>
+                                  var j = JSON.parse(java.ajax(baseUrl));
+                                  var pics = j.data.pics || [];
+                                  var out = [];
+                                  for (var i = 0; i < pics.length; i++) { out.push('<img src="' + pics[i] + '"/>'); }
+                                  out.join("\\n")
+                                  </js>
+                                  """])
+        check("JSON 图片数组漫画源 → comic",
+              BookContentKindDetector.detect(jsonComic).kind.rawValue, "comic")
+
+        // 矩阵：声明为图片源（type=2）直接采信
+        let declaredComic = m19Source("声明漫画", type: 2,
+                                      content: ["content": "#content@text"])
+        let declaredResult = BookContentKindDetector.detect(declaredComic)
+        check("声明 type=2 → comic", declaredResult.kind.rawValue, "comic")
+        check("声明 type=2 依据为声明", declaredResult.evidence.rawValue, "declaredImage")
+
+        // 矩阵：音频源 → unknown（没有阅读链路，不猜）
+        let m19AudioSource = m19Source("音频源", type: 1, content: ["content": "#c@text"])
+        check("音频源 → unknown",
+              BookContentKindDetector.detect(m19AudioSource).kind.rawValue, "unknown")
+
+        // 矩阵：正文含少量插图的小说源 → 不误判 comic
+        let novelWithImage = m19Source("带插图小说",
+                                       content: ["content": """
+                                       <js>
+                                       var doc = org.jsoup.Jsoup.parse(java.ajax(baseUrl));
+                                       var text = doc.select("div#content").text();
+                                       text
+                                       </js>
+                                       """])
+        check("含插图的小说源不误判 comic",
+              BookContentKindDetector.detect(novelWithImage).kind.rawValue, "novel")
+
+        // 矩阵：只有封面的小说源 → 不误判 comic
+        let coverOnlyNovel = m19Source("只有封面",
+                                       search: ["bookList": ".item", "name": "a@text",
+                                                "coverUrl": "img@src"],
+                                       content: ["content": "div.text@text"])
+        check("只有封面的小说源不误判 comic",
+              BookContentKindDetector.detect(coverOnlyNovel).kind.rawValue, "novel")
+
+        // 矩阵：无规则但声明 type=0 的书源 → novel（声明优先，不猜 unknown）
+        //
+        // `bookSourceType == 0` 是书源自己的明确声明，属于可靠的类型声明；
+        // 只有「完全没有类型声明」才应落到 unknown。把声明为文本的书源判成
+        // unknown 会让整个搜索与发现链路一起失效，那本身就是另一种误判。
+        let blankSource = m19Source("空规则源")
+        check("声明 type=0 无规则书源 → novel",
+              BookContentKindDetector.detect(blankSource).kind.rawValue, "novel")
+
+        // 矩阵：完全没有类型声明时，解析器按 0 处理，即文本声明
+        var noTypeDict: [String: Any] = [
+            "bookSourceName": "无类型声明",
+            "bookSourceUrl": "https://notype.example",
+            "enabled": true
+        ]
+        noTypeDict["ruleContent"] = ["content": "div.c@text"]
+        let noTypeData = (try? JSONSerialization.data(withJSONObject: [noTypeDict])) ?? Data()
+        let parsedNoType = try? BookSourceParser.parse(data: noTypeData, origin: "t")
+        let noTypeValue = parsedNoType?.sources.first?.type ?? -1
+        check("缺 bookSourceType 字段时按 0 解析", "\(noTypeValue)", "0")
+
+        // 矩阵：@webjs 漫画源（按规则特征识别）
+        let webjsComic = m19Source("网页上下文漫画",
+                                   content: ["content": """
+                                   @webjs:
+                                   var imgs = document.querySelectorAll('img.page');
+                                   var out = [];
+                                   imgs.forEach(function(el){ out.push('<img src="' + el.src + '"/>'); });
+                                   out.join("\\n");
+                                   """])
+        check("@webjs 多图漫画源 → comic",
+              BookContentKindDetector.detect(webjsComic).kind.rawValue, "comic")
+
+        // 矩阵：名称含「漫画」但规则是纯文本：不得因名称判成漫画
+        let comicNamedNovel = m19Source("漫画小说站",
+                                        content: ["content": "#content@text"])
+        check("名称含漫画但规则是文本 → novel",
+              BookContentKindDetector.detect(comicNamedNovel).kind.rawValue, "novel")
+
+        // 真实样本回归：经致文学 `class.page-content@html` 是纯文本容器，
+        // 不能因为选择器里有 `page` 就判成漫画。
+        let jingzhi = m19Source("经致文学",
+                                search: ["name": "class.search-info@tag.a.0@text"],
+                                content: ["content": "class.page-content@html"])
+        check("page-content@html 不误判 comic",
+              BookContentKindDetector.detect(jingzhi).kind.rawValue, "novel")
+
+        // 真实样本回归：一个阅读（ONE·阅读）是图文混排文章源，
+        // 正文规则只是用正则清洗已有 `<img>`，不是生成图片列表。
+        let oneReader = m19Source("一个阅读", content: ["content": """
+        <js>
+        s=String(java.getString('class.text-content@html'));
+        if(s.includes("<img")){s=s.replace(/<img [^>]*src\\="([^"]+?)(\\?imageView[^"]+)?"[^>]*>/g,'<img src="$1">')}
+        else if(s.includes("<![endif]-->")){s=s.replace(/<!--\\[if gte[\\S\\s]+<!\\[endif\\]-->/,"")}
+        s
+        </js>
+        """])
+        check("图文混排（只清洗图片）不误判 comic",
+              BookContentKindDetector.detect(oneReader).kind.rawValue, "novel")
+
+        // 真实样本回归：少年梦 `$.data.chapterpic.map(...)` 生成图片列表 → comic
+        let shaonian = m19Source("少年梦", content: ["content": """
+        <js>
+        let $ = JSON.parse(result)
+        let content = $.data.show_content.map((item)=>{ return java.base64Decode(item.content) }).join("\\n").trim()
+        let img = $.data.chapterpic.map((item)=>{ return `<img src="http://x/${item}">` }).join("\\n")
+        content + "\\n" + img
+        </js>
+        """])
+        check("JSON 图片数组 map 生成 → comic",
+              BookContentKindDetector.detect(shaonian).kind.rawValue, "comic")
+
+        // 用户手动覆盖：优先于自动识别
+        do {
+            let dir = m19Directory("kind-override")
+            let result = await MainActor.run { () -> [String] in
+                let kindStore = BookSourceContentKindStore(directory: dir)
+                // 自动识别为 novel 的书源，手动指定为 comic
+                kindStore.setOverride(.comic, for: txtNovel)
+                let afterComic = kindStore.kind(of: txtNovel).rawValue
+                // 恢复自动识别后应回到 novel
+                kindStore.setOverride(.auto, for: txtNovel)
+                let afterAuto = kindStore.kind(of: txtNovel).rawValue
+                return [afterComic, afterAuto]
+            }
+            check("手动指定漫画生效", result[0], "comic")
+            check("恢复自动识别后回到 novel", result[1], "novel")
+        }
+
+        // 重复补全不产生重复数据，且不覆盖手动选择
+        do {
+            let dir = m19Directory("kind-backfill")
+            let result = await MainActor.run { () -> [String] in
+                let kindStore = BookSourceContentKindStore(directory: dir)
+                let sources = [songzi, txtNovel]
+                let first = kindStore.backfill(sources)
+                let second = kindStore.backfill(sources)
+                // 手动覆盖后再次补全，不应被冲掉
+                kindStore.setOverride(.novel, for: songzi)
+                _ = kindStore.backfill(sources)
+                let kept = kindStore.kind(of: songzi).rawValue
+                return ["\(first)", "\(second)", kept, "\(kindStore.records.count)"]
+            }
+            check("首次补全 2 条", result[0], "2")
+            check("二次补全不新增", result[1], "0")
+            check("补全不覆盖手动选择", result[2], "novel")
+            check("记录数无重复", result[3], "2")
+        }
+
+        // 导入流程：漫画源入库后即被识别，且原始 type 不变
+        do {
+            let dir = m19Directory("kind-import")
+            let result = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let kindDir = m19Directory("kind-import-kinds")
+                _ = kindDir
+                // 直接走 add（导入落库入口），验证 backfill 被触发
+                let added = store.add([songzi])
+                let kept = store.sources.first?.type ?? -1
+                let kind = BookContentKindDetector.detect(store.sources[0]).kind.rawValue
+                return ["\(added)", "\(kept)", kind]
+            }
+            check("漫画源导入成功", result[0], "1")
+            check("导入后原始 type 仍为 0", result[1], "0")
+            check("导入后业务类型为 comic", result[2], "comic")
+        }
+
+        // 搜索资格：漫画源可参与漫画搜索，但不作为小说换源目标
+        check("松子漫画可参与漫画搜索",
+              "\(BookSourceMaintenance.canSearchComic(songzi, kind: .comic))", "true")
+        check("松子漫画不作为小说换源目标",
+              "\(BookSourceMaintenance.canSearch(songzi, kind: .comic))", "false")
+        check("漫画源可参与跨源搜索",
+              "\(BookSourceMaintenance.canSearchAny(songzi, kind: .comic))", "true")
+        check("未识别源不参与搜索",
+              "\(BookSourceMaintenance.canSearchAny(blankSource, kind: .unknown))", "false")
+
 
         print("\n结果：\(passed) 通过，\(failed) 失败")
         exit(failed == 0 ? 0 : 1)

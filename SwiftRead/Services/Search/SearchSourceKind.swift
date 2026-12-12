@@ -35,8 +35,16 @@ enum SearchSourceKind: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 
     /// 书源所属的可置顶类型；音频等没有阅读链路的书源返回 nil。
+    /// 书源所属的可置顶类型；音频等没有阅读链路的书源返回 nil。
+    ///
+    /// 按识别后的业务类型映射，而不是原始 `bookSourceType`：
+    /// 松子漫画声明为 0，按原始字段会被归到「小说」分组。
     static func kind(of source: BookSource) -> SearchSourceKind? {
-        SearchSourceKind(bookSourceType: source.type)
+        switch BookContentKindDetector.detect(source).kind {
+        case .novel: return .text
+        case .comic: return .comic
+        case .unknown: return nil
+        }
     }
 
     /// 面板里的展示顺序：已置顶的按用户勾选顺序在前（顺序即优先级），

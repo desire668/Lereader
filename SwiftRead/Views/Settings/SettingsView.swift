@@ -27,6 +27,10 @@ struct SettingsView: View {
                                     ? "已启用 \(sourceStore.enabledCount) 个书源"
                                     : "未导入书源")
                     }
+                    #if DEBUG
+                    // 免点击调试入口：直接推入书源管理页，用于截图验证类型标签。
+                    .background(debugOpenSourceManageLink)
+                    #endif
                 }
 
                 Section {
@@ -148,4 +152,18 @@ struct SettingsView: View {
         .padding(.vertical, 3)
         .contentShape(Rectangle())
     }
+
+    #if DEBUG
+    /// 免点击调试入口：开启 `debugOpenSourceManage` 时自动进入书源管理页。
+    @ViewBuilder
+    private var debugOpenSourceManageLink: some View {
+        if UserDefaults.standard.bool(forKey: "debugOpenSourceManage") {
+            NavigationLink("", isActive: .constant(true)) {
+                BookSourceManagementView()
+                    .environmentObject(appSettings)
+            }
+            .hidden()
+        }
+    }
+    #endif
 }

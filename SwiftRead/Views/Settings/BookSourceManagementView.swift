@@ -425,7 +425,7 @@ struct BookSourceManagementView: View {
                     .lineLimit(1)
 
                 HStack(spacing: 6) {
-                    tag(Self.typeLabel(for: source.type), color: .secondary)
+                    tag(Self.typeLabel(for: source), color: .secondary)
                     if let collection = source.collectionName {
                         tag("集合：\(collection)", color: accent)
                     } else {
@@ -544,13 +544,18 @@ struct BookSourceManagementView: View {
             .background(color.opacity(0.10), in: Capsule())
     }
 
-    /// 书源类型标签。`bookSourceType`：0 文本、1 音频、2 图片（漫画）。
-    private static func typeLabel(for type: Int) -> String {
-        switch type {
-        case 0: return "文本"
-        case 1: return "音频"
-        case 2: return "漫画"
-        default: return "类型 \(type)"
+    /// 书源类型标签：显示**识别后的业务类型**，而不是原始 `bookSourceType`。
+    ///
+    /// 松子漫画声明为 0（文本），但业务上是漫画源；按原始字段显示「文本」
+    /// 会让用户以为识别错了。手动覆盖优先于自动识别。
+    private static func typeLabel(for source: BookSource) -> String {
+        let record = BookSourceContentKindStore.shared.record(for: source)
+        switch record.effectiveKind {
+        case .novel: return "小说"
+        case .comic: return "漫画"
+        case .unknown:
+            // 未识别时退回原始字段，至少让用户知道书源声明了什么。
+            return "未识别（声明 \(source.type)）"
         }
     }
 
@@ -778,11 +783,13 @@ struct BookSourceEditView: View {
     @Environment(\.modelContext) private var context
     @EnvironmentObject private var appSettings: AppSettings
     @StateObject private var store = BookSourceStore.shared
+    @StateObject private var kindStore = BookSourceContentKindStore.shared
 
     let source: BookSource
     @State private var name: String
     @State private var group: String
     @State private var url: String
+    @State private var kindOverride: BookContentKindOverride
     @State private var errorMessage: String?
 
     init(source: BookSource) {
@@ -790,6 +797,8 @@ struct BookSourceEditView: View {
         _name = State(initialValue: source.name)
         _group = State(initialValue: source.group)
         _url = State(initialValue: source.sourceURL)
+        _kindOverride = State(initialValue: BookSourceContentKindStore.shared
+            .record(for: source).override)
     }
 
     var body: some View {
@@ -803,8 +812,32 @@ struct BookSourceEditView: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                 }
+
+                Section("内容类型") {
+                    Picker("内容类型", selection: $kindOverride) {
+                        ForEach(BookContentKindOverride.allCases, id: \.self) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    // 自动识别结果展示在下方：用户需要知道「自动」意味着什么。
+                    // 这不是冗余说明，而是选择「自动」时的必要信息。
+                    if kindOverride == .auto {
+                        HStack(spacing: 6) {
+                            Text("识别为")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            Text(detectedRecord.detected.kind.title)
+                                .font(.system(size: 12, weight: .medium))
+                            Text(detectedRecord.detected.evidence.title)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 Section {
-                    Text("规则来自原始 JSON，这里只可修改名称、分组与地址。")
+                    Text("规则来自原始 JSON，这里只可修改名称、分组、地址与内容类型。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                     Text("修改地址时会同步更新书架里来自该书源的书籍，阅读进度不变。")
@@ -833,6 +866,11 @@ struct BookSourceEditView: View {
         .tint(Color(hex: appSettings.appAccentHex))
     }
 
+    /// 当前书源的自动识别记录（不受本地未保存的 override 影响）。
+    private var detectedRecord: BookSourceContentKindStore.Record {
+        kindStore.record(for: source)
+    }
+
     private func save() {
         // 校验放在保存时而不是输入时，避免用户边打字边被报错打断。
         if let problem = BookSourceMaintenance.editValidation(name: name,
@@ -854,6 +892,11 @@ struct BookSourceEditView: View {
             BookSourceVariableStore.shared.migrateScope(from: source.sourceURL,
                                                         to: updated.sourceURL)
         }
+        // 类型覆盖按「新地址」落库：地址变了以后识别记录也要跟着搬，
+        // 否则用户的手动选择会留在旧键上，等于白设。
+        kindStore.setOverride(kindOverride, for: updated)
+        // 类型变了要同步书架里已有的书籍，否则旧书还按旧类型进阅读器。
+        RemoteShelfService.syncComicFlag(for: updated, kind: kindStore.kind(of: updated), context: context)
         dismiss()
     }
 }

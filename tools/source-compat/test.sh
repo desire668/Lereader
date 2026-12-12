@@ -50,6 +50,9 @@ cp "$ROOT/SwiftRead/Services/BookSource/"{WebContextRule,WebCookieJar,WebContext
 cp "$ROOT/SwiftRead/Models/ComicChapterContent.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{ComicSourceKind,ComicImageListExtractor,ComicImageRequestPolicy,TocPagination}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/ComicContentService.swift" "$WORK/"
+# M19 内容类型识别：业务类型模型 / 静态规则识别 / 类型记录存储。
+cp "$ROOT/SwiftRead/Models/BookContentKind.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{BookContentKindDetector,BookSourceContentKindStore}.swift "$WORK/"
 cp "$ROOT/tools/source-compat/tests/BookFileStoreTestStub.swift" "$WORK/"
 cp "$ROOT/tools/source-compat/tests/UnitTests.swift" "$WORK/"
 

@@ -15,11 +15,14 @@ struct RemoteBookLink: Codable, Hashable {
     var intro: String
     /// `bookUrl` 规则返回 `{url, method, body}` 时保存，详情/目录/正文沿用同一份请求。
     var requestSpec: LegadoRequestSpec?
-    /// 是否漫画源书籍（`bookSourceType == 2`）。
+    /// 是否漫画源书籍。
     ///
     /// 用可选类型而不是带默认值的 Bool：旧数据（升级前入架的书）没有这个键，
     /// 可选类型能让 `JSONDecoder` 正常解出 nil，不需要写自定义解码器，
     /// 也就不需要动 SwiftData 模型（避免迁移风险）。
+    ///
+    /// 写入时取 `BookSourceContentKindStore` 的识别结果，而不是原始
+    /// `bookSourceType` —— 后者对松子漫画这类源是 0，会把漫画记成小说。
     var isComic: Bool?
 
     init(sourceID: UUID,
@@ -44,6 +47,12 @@ struct RemoteBookLink: Codable, Hashable {
         self.isComic = isComic
     }
 
+    /// 入架时记录识别结果。
+    ///
+    /// 这里用 `nonisolated` 的纯静态判定而不是 `BookSourceContentKindStore.shared`：
+    /// 构造函数可能在任何线程被调用，而类型存储是 @MainActor 隔离的。
+    /// 手动覆盖属于「用户后来的显式选择」，由 `resolvedIsComic(sources:)`
+    /// 在阅读时以 MainActor 上下文重新求值，不会丢。
     init(book: RemoteBook, source: BookSource) {
         self.init(sourceID: source.id,
                   sourceURL: source.sourceURL,
@@ -54,7 +63,9 @@ struct RemoteBookLink: Codable, Hashable {
                   coverURL: book.coverURL,
                   intro: book.intro,
                   requestSpec: book.requestSpec,
-                  isComic: source.type == 2)
+                  // 不用原始 bookSourceType：松子漫画声明为 0，只看字段会记成小说，
+                  // 之后打开书籍就再也走不到漫画链路了。
+                  isComic: BookContentKindDetector.detect(source).kind == .comic)
     }
 
     /// 回到 `BookSourceService` 需要的远程书籍模型。
@@ -96,13 +107,17 @@ struct RemoteBookLink: Codable, Hashable {
     /// 是否漫画书籍（决定进入漫画阅读器还是小说阅读器）。
     ///
     /// 判定顺序（任一命中即漫画）：
-    /// 1. 入架时记录的 `isComic`（`bookSourceType == 2`）——最可靠；
-    /// 2. 当前书源仍是漫画源（旧数据入架时没记这个字段，靠书源补判）。
+    /// 1. 入架时记录的 `isComic` —— 入架那一刻的识别结果，最可靠；
+    /// 2. 当前书源仍被识别为漫画源 —— 覆盖旧数据（升级前入架时没记这个字段）。
     ///
-    /// 只做「是否为漫画」这一件事，不改变小说书的任何行为。
+    /// 第 2 步必须走 `BookSourceContentKindStore` 而不是 `type == 2`：
+    /// 否则松子漫画（声明 0）的旧书永远被判成小说。
+    /// 判定放在 MainActor 上，因为类型存储是 @MainActor 隔离的。
+    @MainActor
     func resolvedIsComic(sources: [BookSource]) -> Bool {
         if let isComic { return isComic }
-        return source(in: sources).map { $0.type == 2 } ?? false
+        guard let source = source(in: sources) else { return false }
+        return BookSourceContentKindStore.shared.kind(of: source) == .comic
     }
 }
 

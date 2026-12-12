@@ -10,7 +10,15 @@ enum ComicSourceKind {
     static let placeholderImagePath = "/skin/images/shikan.png"
 
     /// 书源是否漫画源。
-    static func isComic(_ source: BookSource) -> Bool { source.type == 2 }
+    ///
+    /// **不要再用 `source.type == 2` 直接判断**：大量漫画源（例如松子漫画）
+    /// 把 `bookSourceType` 声明为 0，只看该字段会把漫画送进小说排版引擎。
+    /// 这里改为走统一的内容类型识别（手动覆盖 → 声明 → 规则特征），
+    /// 是「是否为漫画」的唯一权威判定。
+    @MainActor
+    static func isComic(_ source: BookSource) -> Bool {
+        BookSourceContentKindStore.shared.kind(of: source) == .comic
+    }
 
     // MARK: - 站点无关的稳定键
 

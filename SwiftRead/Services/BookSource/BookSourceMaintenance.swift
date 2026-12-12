@@ -205,23 +205,47 @@ enum BookSourceMaintenance {
         init(_ value: BookSourceCapabilities) { self.value = value }
     }
 
-    /// 是否具备参与多书源搜索的资格：已启用、文本类型、有搜索入口。
-    /// 是否具备参与**小说**搜索 / 换源的资格：已启用、文本书源、有搜索入口。
+    /// 是否具备参与**小说**搜索 / 换源的资格：已启用、小说源、有搜索入口。
     ///
-    /// 漫画源（type=2）不参与小说换源与小说搜索：把漫画换到小说书上会拿到
-    /// 一堆图片地址当正文，是明确的错误结果。漫画自己的搜索走 `canSearchComic`。
+    /// 这里必须用「识别后的业务类型」而不是 `type == 0`：
+    /// 松子漫画声明为 0，但业务上是漫画源，把它当小说换源目标会拿到一堆
+    /// 图片地址当正文，是明确的错误结果。
+    ///
+    /// 类型判定走 `BookContentKindDetector`（纯静态、无副作用），
+    /// 因此可以在任何线程调用；用户手动覆盖由 `canSearch(_:kind:)` 覆盖。
     static func canSearch(_ source: BookSource) -> Bool {
-        source.enabled && source.type == 0 && capabilities(of: source).canSearch
+        source.enabled && BookContentKindDetector.detect(source).kind == .novel
+            && capabilities(of: source).canSearch
+    }
+
+    /// 带显式业务类型的版本：调用方已知类型（含用户手动覆盖）时用这个。
+    static func canSearch(_ source: BookSource, kind: BookContentKind) -> Bool {
+        source.enabled && kind == .novel && capabilities(of: source).canSearch
     }
 
     /// 漫画源是否可搜索（漫画发现页 / 漫画搜索用）。
     static func canSearchComic(_ source: BookSource) -> Bool {
-        source.enabled && source.type == 2 && capabilities(of: source).canSearch
+        source.enabled && BookContentKindDetector.detect(source).kind == .comic
+            && capabilities(of: source).canSearch
     }
 
-    /// 文本或漫画都可搜索（搜索范围选择、跨源搜索候选）。
+    /// 带显式业务类型的版本。
+    static func canSearchComic(_ source: BookSource, kind: BookContentKind) -> Bool {
+        source.enabled && kind == .comic && capabilities(of: source).canSearch
+    }
+
+    /// 小说或漫画都可搜索（搜索范围选择、跨源搜索候选）。
+    ///
+    /// `unknown` 不参与：类型没确定就贸然参与搜索，只会得到无法渲染的结果。
     static func canSearchAny(_ source: BookSource) -> Bool {
-        source.enabled && (source.type == 0 || source.type == 2) && capabilities(of: source).canSearch
+        guard source.enabled, capabilities(of: source).canSearch else { return false }
+        let kind = BookContentKindDetector.detect(source).kind
+        return kind == .novel || kind == .comic
+    }
+
+    /// 带显式业务类型的版本。
+    static func canSearchAny(_ source: BookSource, kind: BookContentKind) -> Bool {
+        source.enabled && (kind == .novel || kind == .comic) && capabilities(of: source).canSearch
     }
 
     // MARK: - 删除范围

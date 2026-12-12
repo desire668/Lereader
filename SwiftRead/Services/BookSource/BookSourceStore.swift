@@ -84,6 +84,9 @@ final class BookSourceStore: ObservableObject {
         if added > 0 {
             sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             persist()
+            // 新书源立即跑一次内容类型识别并落库：让「导入时」就确定小说/漫画，
+            // 而不是等到第一次打开书籍时临时猜。
+            BookSourceContentKindStore.shared.backfill(sources)
         }
         return added
     }
@@ -131,6 +134,14 @@ final class BookSourceStore: ObservableObject {
         if outcome.added > 0 || outcome.replaced > 0 {
             sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             persist()
+            // 覆盖导入时书源规则可能变了，自动识别结果要跟着更新；
+            // `backfill` 只补没有记录的，`refreshDetected` 负责重算已有的（保留手动覆盖）。
+            BookSourceContentKindStore.shared.backfill(sources)
+            if outcome.replaced > 0 {
+                BookSourceContentKindStore.shared.refreshDetected(for: plan.duplicates.compactMap { item in
+                    sources.first { $0.dedupeKey == item.dedupeKey }
+                })
+            }
         }
         return outcome
     }

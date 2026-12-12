@@ -249,6 +249,22 @@ enum LegadoRuleEngine {
                     output = current.compactMap { $0.attribute(s) }
                     break
                 }
+                // 末步是纯属性规则（`@href` / `@src`）但当前节点没有该属性：
+                // 在后代里找第一个带该属性的节点。
+                //
+                // 这条分支是必需的：目录 JS 常返回 `<a href="...">名称</a>` 这样的
+                // HTML 片段，`convertFragments` 会把它解析成 `#document` 根节点，
+                // 根节点本身没有 href。若直接退回 `textContent`，
+                // `@href` 就会返回章节名（松子漫画的章节地址变成「详情页 + 章节名」，
+                // 打开正文时拿到详情页，报「没有取到任何图片」）。
+                if isLast,
+                   !consumedNodeStep,
+                   s.hasPrefix("@") || ["href", "src", "data-src", "data-original", "content"]
+                       .contains(s),
+                   let descendantValue = firstDescendantAttribute(s, in: current) {
+                    output = [descendantValue]
+                    break
+                }
                 // 首步就是终止符（`@href`、`@src`、`text`）：直接作用于当前节点。
                 if !consumedNodeStep, let extractor = HTMLDocument.extractor(for: s), !current.isEmpty {
                     output = extractor(current).map { $0.textContent }
@@ -682,6 +698,28 @@ enum LegadoRuleEngine {
             return (selector, pattern.isEmpty ? nil : pattern, replacement)
         }
         return (rule, nil, nil)
+    }
+
+    /// 在后代里找第一个带指定属性的节点，返回该属性值。
+    ///
+    /// 用于「末步是纯属性规则（`@href` / `@src`）但当前节点本身没有该属性」的场景：
+    /// 目录 JS 返回的 HTML 片段会被解析成 `#document` 根节点，`<a href>` 是它的
+    /// 后代。此时必须往下找，不能退回文本 —— 否则 `@href` 会返回章节名。
+    ///
+    /// 按文档顺序做广度优先，保证「第一个」语义稳定（多个 `<a>` 时取最靠前的）。
+    private static func firstDescendantAttribute(_ name: String,
+                                                 in nodes: [HTMLNode]) -> String? {
+        var queue = nodes
+        var index = 0
+        while index < queue.count {
+            let node = queue[index]
+            index += 1
+            if let value = node.attribute(name), !value.isEmpty { return value }
+            queue.append(contentsOf: node.children)
+            // 极端深树保护：漫画站目录可达数百章，这里给一个上限避免异常页面拖死。
+            if queue.count > 20_000 { break }
+        }
+        return nil
     }
 
     static func applyRegex(_ text: String, pattern: String, replacement: String?) -> String {

@@ -50,6 +50,28 @@ enum RemoteShelfService {
         if changed { try? context.save() }
     }
 
+    /// 书源类型变更后，同步书架里已有书籍的 `isComic` 标记。
+    ///
+    /// 场景：用户把某书源手动改成漫画（或改回小说）后，之前入架的书还带着
+    /// 旧的 `isComic`，打开时会进错阅读器。这里按新类型重写标记。
+    ///
+    /// 只动 `isComic`，不碰书籍地址、目录、进度、缓存 —— 类型变了不代表内容变了。
+    static func syncComicFlag(for source: BookSource, kind: BookContentKind, context: ModelContext) {
+        let descriptor = FetchDescriptor<Book>(predicate: #Predicate { $0.originRaw == "remote" })
+        let all = (try? context.fetch(descriptor)) ?? []
+        let expected = kind == .comic
+        var changed = false
+        for book in all {
+            guard var link = book.remoteLink,
+                  link.sourceID == source.id || link.sourceURL == source.sourceURL else { continue }
+            guard link.isComic != expected else { continue }
+            link.isComic = expected
+            book.remoteLinkData = link.encoded()
+            changed = true
+        }
+        if changed { try? context.save() }
+    }
+
     @discardableResult
     static func add(book: RemoteBook,
                     detail: RemoteBookDetail?,

@@ -20,6 +20,22 @@ struct SwiftReadApp: App {
             Logger(subsystem: "com.swiftread.app", category: "Library")
                 .info("purged \(removed, privacy: .public) book(s) with missing files")
         }
+        // 书源内容类型补全：给升级前导入、还没有类型记录的书源跑一次识别。
+        // 可重复执行（已有记录一律跳过，手动覆盖保留），不会产生重复数据。
+        //
+        // App.init 在主线程执行但不在 MainActor 隔离域内，而类型存储是
+        // @MainActor 的；用 assumeIsolated 显式声明「确实在主线程」，
+        // 既避免编译错误，也不需要为一次同步补全额外起 Task 打乱启动顺序。
+        MainActor.assumeIsolated {
+            let sources = BookSourceStore.shared.sources
+            let kindStore = BookSourceContentKindStore.shared
+            let added = kindStore.backfill(sources)
+            kindStore.prune(keeping: sources)
+            if added > 0 {
+                Logger(subsystem: "com.swiftread.app", category: "BookSource")
+                    .info("backfilled content kind for \(added, privacy: .public) source(s)")
+            }
+        }
     }
 
     var body: some Scene {

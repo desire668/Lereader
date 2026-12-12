@@ -37,10 +37,16 @@ struct BookSource: Identifiable, Codable, Hashable, Sendable {
 
     /// 是否属于「可在发现 / 搜索 / 阅读链路使用」的类型。
     ///
-    /// 文本源（0）与漫画源（2）都支持；音频（1）与视频（4）当前没有播放链路。
-    /// 这条规则只定义一次，书源仓库与发现页过滤都引用它，
-    /// 避免两处各写一份 `type == 0 || type == 2` 再次走偏。
-    var supportsDiscovery: Bool { type == 0 || type == 2 }
+    /// 按**识别后的业务类型**判断，而不是原始 `bookSourceType`：
+    /// 松子漫画声明为 0 但业务上是漫画源，按原始字段会被误当作文本源。
+    /// 音频（1）与视频（4）仍然排除 —— 它们没有阅读链路。
+    ///
+    /// 这里用纯静态识别（无副作用、可在任意线程调用）；
+    /// 用户手动覆盖的场景由调用方改用 `BookSourceContentKindStore`。
+    var supportsDiscovery: Bool {
+        let kind = BookContentKindDetector.detect(self).kind
+        return kind == .novel || kind == .comic
+    }
 
     /// 书源是否真的提供了「发现」入口（`exploreUrl` 非空）。
     ///
