@@ -79,6 +79,8 @@ struct RemoteBookDetail {
     var tocIssue: TocIssue? = nil
     /// 目录请求本身的错误（若有），用于把 403 / 超时 / 证书 分开归因。
     var tocFailure: Error? = nil
+    /// 目录分页过程（抓了几页、为什么停、哪些页失败）。单页目录为 nil。
+    var tocPagination: TocPaginationReport? = nil
 }
 
 /// 一章正文（纯文本）。
@@ -388,6 +390,8 @@ final class BookSourceService {
         var tocDocument = document
         var tocBase = response.finalURL
         var tocJSON = jsonRoot
+        // 目录页原始文本：接口型目录（JSON 响应）的 JS 分页规则要读它。
+        var tocText: String? = jsonRoot == nil ? nil : response.text
         var tocIssue: TocIssue?
         var tocFailure: Error?
 
@@ -411,6 +415,7 @@ final class BookSourceService {
                         tocDocument = HTMLDocument.parse(tocResponse.text)
                         tocBase = tocResponse.finalURL
                         tocJSON = Self.jsonValue(from: tocResponse.text)
+                        tocText = tocResponse.text
                     } catch {
                         // 目录页失败时退回本页解析，避免整条详情链断掉；
                         // 但失败原因必须留下，不能记成「规则不匹配」。
@@ -423,71 +428,50 @@ final class BookSourceService {
             }
         }
 
+        let tocRule = source.ruleDictionary("ruleToc")
+        let tocListRule = (tocRule["chapterList"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // `-` 前缀表示倒序目录。多页时必须「整本」倒序：逐页倒序再拼接会乱序，
+        // 因此先按页序解析、抓完所有页后统一 reverse 一次。
+        let descendingTOC = tocListRule.hasPrefix("-")
+
         var parsed = try await parseChapters(document: tocDocument,
                                              json: tocJSON,
                                              base: tocBase,
                                              source: source,
-                                             book: book)
+                                             book: book,
+                                             applyOrder: !descendingTOC)
         var chapters = parsed.chapters
         if chapters.isEmpty, let issue = parsed.issue {
             tocIssue = issue
         }
 
-        // 多页目录：`ruleToc.nextTocUrl` 可能给出单个地址、地址数组、对象数组或 JSON 路径，
-        // 用队列逐页跟进，URL 去重防循环，总页数封顶避免失控抓取。
-        let tocRule = source.ruleDictionary("ruleToc")
+        // 多页目录：规则形态可能是地址、地址数组、对象数组、JSON 路径或 JS，
+        // 统一交给 `paginateTableOfContents`（队列 + 已访问去重 + 终止原因记录）。
+        var pagination: TocPaginationReport?
         if let nextRule = tocRule["nextTocUrl"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !nextRule.isEmpty {
-            let ruleContext = LegadoRuleContext(source: source, baseURL: tocBase,
-                                                book: ["name": book.name, "bookUrl": book.bookURL])
-            var queue = nextTocRequests(rule: nextRule,
-                                        document: tocDocument,
-                                        json: tocJSON,
-                                        context: ruleContext,
-                                        base: tocBase,
-                                        source: source,
-                                        limit: 20)
-            var visited = Set([tocBase.absoluteString])
-            var seenChapter = Set(chapters.map(\.id))
-            var pages = 0
-            while !queue.isEmpty && pages < 20 {
-                let next = queue.removeFirst()
-                guard visited.insert(next.url).inserted else { continue }
-                pages += 1
-                guard let response = try? await fetchPage(url: next.url,
-                                                          method: next.method,
-                                                          body: next.body,
-                                                          charset: next.charset,
-                                                          extraHeaders: next.headers,
-                                                          source: source,
-                                                          referer: book.bookURL,
-                                                          timeout: BookSourceRuntime.shared.catalogTimeout) else { continue }
-                let document = HTMLDocument.parse(response.text)
-                let more = try await parseChapters(document: document,
-                                                   json: Self.jsonValue(from: response.text),
-                                                   base: response.finalURL,
-                                                   source: source,
-                                                   book: book)
-                let fresh = more.chapters.filter { !seenChapter.contains($0.id) }
-                fresh.forEach { seenChapter.insert($0.id) }
-                chapters.append(contentsOf: fresh)
-                let nextContext = LegadoRuleContext(source: source, baseURL: response.finalURL,
-                                                    book: ["name": book.name, "bookUrl": book.bookURL])
-                queue.append(contentsOf: nextTocRequests(rule: nextRule,
-                                                         document: document,
-                                                         json: Self.jsonValue(from: response.text),
-                                                         context: nextContext,
-                                                         base: response.finalURL,
-                                                         source: source,
-                                                         limit: 20 - pages))
-            }
+            let outcome = await paginateTableOfContents(seed: chapters,
+                                                        rule: nextRule,
+                                                        document: tocDocument,
+                                                        json: tocJSON,
+                                                        base: tocBase,
+                                                        source: source,
+                                                        book: book,
+                                                        applyOrder: !descendingTOC,
+                                                        responseText: tocText)
+            chapters = outcome.chapters
+            pagination = outcome.report
         }
+        // 倒序目录在「全部页合并完之后」一次性倒转，保证跨页顺序正确。
+        chapters = TocMerger.finalOrder(chapters, descending: descendingTOC)
+
         return RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
                                 coverURL: resolve(coverRaw, base: response.finalURL),
                                 lastChapter: lastChapter,
                                 chapters: chapters,
                                 tocIssue: chapters.isEmpty ? tocIssue : nil,
-                                tocFailure: chapters.isEmpty ? tocFailure : nil)
+                                tocFailure: chapters.isEmpty ? tocFailure : nil,
+                                tocPagination: pagination)
     }
 
     func chapters(for book: RemoteBook, source: BookSource) async throws -> [RemoteChapter] {
@@ -768,19 +752,22 @@ final class BookSourceService {
                   source: BookSource,
                   book: RemoteBook,
                   base: URL,
-                  json: Any? = nil) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
+                  json: Any? = nil,
+                  applyOrder: Bool = true) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
         try await parseChapters(document: HTMLDocument.parse(html),
                                 json: json,
                                 base: base,
                                 source: source,
-                                book: book)
+                                book: book,
+                                applyOrder: applyOrder)
     }
 
     private func parseChapters(document: HTMLDocument,
                                json: Any?,
                                base: URL,
                                source: BookSource,
-                               book: RemoteBook) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
+                               book: RemoteBook,
+                               applyOrder: Bool = true) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
         let rule = source.ruleDictionary("ruleToc")
         var listRule = (rule["chapterList"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !listRule.isEmpty else { return ([], .noRule) }
@@ -790,8 +777,12 @@ final class BookSourceService {
             reversedOrder = true
             listRule = String(listRule.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        // 多页目录必须按「整本」倒序，而不是每页各倒一次：页 1 [100..91] + 页 2 [90..81]
+        // 逐页倒序再拼接会得到 91..100,81..90 这种乱序。分页调用方传 applyOrder: false，
+        // 抓完全部页后整体 reverse 一次。
         func ordered(_ chapters: [RemoteChapter]) -> [RemoteChapter] {
-            reversedOrder ? chapters.reversed() : chapters
+            guard applyOrder else { return chapters }
+            return reversedOrder ? chapters.reversed() : chapters
         }
         let nameRule = rule["chapterName"] ?? "text"
         let urlRule = rule["chapterUrl"] ?? "href"
@@ -1009,13 +1000,195 @@ final class BookSourceService {
     }
 
     /// 下一页目录请求：JSON 路径直接给出地址数组，其余交给 pageRequests。
+    /// 目录分页的抓取产物提供者（生产走真实网络，测试注入桩）。
+    typealias TocPageFetcher = (LegadoRequestSpec, String) async throws -> TocFetchedPage
+
+    /// 通用目录分页执行器。
+    ///
+    /// 只做四件事：按 `nextTocUrl` 规则排队 → 逐页抓取 → 交给 `TocMerger` 合并 → 记录终止原因。
+    /// 小说与漫画共用同一条链路，不含任何站点判断。
+    ///
+    /// 终止条件（缺一不可）：
+    /// - 队列为空（没有更多下一页）；
+    /// - 下一页地址与已访问页重复（规则打转 / 站点忽略分页参数）；
+    /// - 连续 `emptyPageTolerance` 页没有新增章节（数据没变，继续抓没有意义）；
+    /// - 页数上限（`pageLimit`，同时把 `hasMore` 标出来）；
+    /// - 调用方取消。
+    func paginateTableOfContents(seed: [RemoteChapter],
+                                 rule: String,
+                                 document: HTMLDocument,
+                                 json: Any?,
+                                 base: URL,
+                                 source: BookSource,
+                                 book: RemoteBook,
+                                 applyOrder: Bool,
+                                 responseText: String? = nil,
+                                 pageLimit: Int = TocPaginationLimits.maxPages,
+                                 pageRetries: Int = TocPaginationLimits.pageRetries,
+                                 fetch: TocPageFetcher? = nil)
+        async -> (chapters: [RemoteChapter], report: TocPaginationReport) {
+        var merger = TocMerger(seed: seed)
+        var report = TocPaginationReport()
+        guard pageLimit > 0 else {
+            report.stop = .pageLimit
+            report.hasMore = true
+            return (merger.chapters, report)
+        }
+
+        let scopeBook = ["name": book.name, "bookUrl": book.bookURL]
+        func makeContext(baseURL: URL, page: Int) -> LegadoRuleContext {
+            LegadoRuleContext(source: source, baseURL: baseURL, book: scopeBook, page: page)
+        }
+
+        // 首页已是第 1 页：第一批「下一页」按第 2 页求值，`{{page}}` 类模板才有意义。
+        var queue = nextTocRequests(rule: rule,
+                                    document: document,
+                                    json: json,
+                                    context: makeContext(baseURL: base, page: 2),
+                                    base: base,
+                                    source: source,
+                                    limit: pageLimit,
+                                    responseText: responseText)
+        var visited: Set<String> = [TocMerger.normalizedURL(base.absoluteString)]
+        var pageNumber = 1
+        var emptyStreak = 0
+        let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
+        let loadPage: TocPageFetcher = fetch ?? { spec, referer in
+            try await self.fetchTocPage(spec, referer: referer, source: source)
+        }
+
+        while !queue.isEmpty {
+            if Task.isCancelled {
+                report.stop = .cancelled
+                break
+            }
+            if report.additionalPages >= pageLimit {
+                report.stop = .pageLimit
+                report.hasMore = true
+                break
+            }
+
+            let next = queue.removeFirst()
+            let key = TocMerger.normalizedURL(next.url)
+            guard visited.insert(key).inserted else {
+                // 与当前页 / 已抓页相同：跳过，避免在同一个地址上打转。
+                report.skippedPages.append(next.url)
+                continue
+            }
+
+            pageNumber += 1
+            // 单页失败先重试一次（超时 / 传输 / 5xx）；403、404 这类换个时间也一样的错误不重试。
+            var fetched: TocFetchedPage?
+            var failure: Error?
+            var usedRetry = false
+            for attempt in 0...max(0, pageRetries) {
+                do {
+                    fetched = try await loadPage(next, referer)
+                    failure = nil
+                    if attempt > 0 { usedRetry = true }
+                    break
+                } catch is CancellationError {
+                    failure = CancellationError()
+                    break
+                } catch {
+                    failure = error
+                    if attempt < pageRetries, Self.isRetryableTOCFailure(error) { continue }
+                    break
+                }
+            }
+            if Task.isCancelled {
+                report.stop = .cancelled
+                break
+            }
+            guard let page = fetched else {
+                report.failedPages.append(next.url)
+                if failure is CancellationError {
+                    report.stop = .cancelled
+                    break
+                }
+                continue
+            }
+            report.additionalPages += 1
+            if usedRetry { report.retriedPages += 1 }
+            do {
+                let pageDocument = HTMLDocument.parse(page.text)
+                let pageJSON = page.json ?? Self.jsonValue(from: page.text)
+                let parsed = try await parseChapters(document: pageDocument,
+                                                     json: pageJSON,
+                                                     base: page.finalURL,
+                                                     source: source,
+                                                     book: book,
+                                                     applyOrder: applyOrder)
+                let added = merger.append(parsed.chapters)
+                emptyStreak = added == 0 ? emptyStreak + 1 : 0
+                if emptyStreak >= TocPaginationLimits.emptyPageTolerance {
+                    report.stop = .noProgress
+                    break
+                }
+                // 下一页可能要在新页面上重新求值（页内「下一页」链接 / 相对地址）。
+                queue.append(contentsOf: nextTocRequests(rule: rule,
+                                                         document: pageDocument,
+                                                         json: pageJSON,
+                                                         context: makeContext(baseURL: page.finalURL,
+                                                                              page: pageNumber + 1),
+                                                         base: page.finalURL,
+                                                         source: source,
+                                                         // 用完整上限求值：若下一页真的存在，
+                                                         // 顶部检查会给出 `.pageLimit` + hasMore，
+                                                         // 而不是把「还有更多」误报成「已取全」。
+                                                         limit: max(pageLimit, 1),
+                                                         responseText: page.text))
+            } catch is CancellationError {
+                report.stop = .cancelled
+                break
+            } catch {
+                // 解析失败同样不丢弃已取到的章节：记录地址后继续处理队列里其它页。
+                report.failedPages.append(next.url)
+            }
+        }
+        return (merger.chapters, report)
+    }
+
+    /// 目录页失败是否值得重试：超时 / 传输错误 / 5xx / 429 视为瞬时失败，
+    /// 403 / 404 / 地址非法重试也没有意义。
+    static func isRetryableTOCFailure(_ error: Error) -> Bool {
+        guard let network = error as? BookSourceNetworkError else { return true }
+        switch network {
+        case .timeout, .transport, .emptyResponse:
+            return true
+        case .invalidURL, .decodingFailed:
+            return false
+        case .httpStatus(let code):
+            return code >= 500 || code == 408 || code == 429
+        }
+    }
+
+    /// 抓取一页目录（生产实现）。
+    private func fetchTocPage(_ spec: LegadoRequestSpec,
+                              referer: String?,
+                              source: BookSource) async throws -> TocFetchedPage {
+        let response = try await fetchPage(url: spec.url,
+                                           method: spec.method,
+                                           body: spec.body,
+                                           charset: spec.charset,
+                                           extraHeaders: spec.headers,
+                                           source: source,
+                                           referer: referer,
+                                           timeout: BookSourceRuntime.shared.catalogTimeout)
+        return TocFetchedPage(text: response.text,
+                              finalURL: response.finalURL,
+                              statusCode: response.statusCode,
+                              json: Self.jsonValue(from: response.text))
+    }
+
     private func nextTocRequests(rule: String,
                                  document: HTMLDocument,
                                  json: Any?,
                                  context: LegadoRuleContext,
                                  base: URL,
                                  source: BookSource,
-                                 limit: Int) -> [LegadoRequestSpec] {
+                                 limit: Int,
+                                 responseText: String? = nil) -> [LegadoRequestSpec] {
         guard limit > 0 else { return [] }
         if rule.hasPrefix("$"), let json {
             var output: [LegadoRequestSpec] = []
@@ -1032,7 +1205,8 @@ final class BookSourceService {
             return output
         }
         return pageRequests(rule: rule, document: document, context: context,
-                            base: base, source: source, limit: limit)
+                            base: base, source: source, limit: limit,
+                            responseText: responseText)
     }
 
     // MARK: - 正文
@@ -1279,12 +1453,25 @@ final class BookSourceService {
                               context: LegadoRuleContext,
                               base: URL,
                               source: BookSource,
-                              limit: Int) -> [LegadoRequestSpec] {
+                              limit: Int,
+                              responseText: String? = nil) -> [LegadoRequestSpec] {
         guard limit > 0 else { return [] }
         var output: [LegadoRequestSpec] = []
         var seen = Set<String>()
 
-        for raw in LegadoRuleEngine.values(rule, in: document, context: context) {
+        // 整条规则就是地址时直接构造请求：模板展开后不再送进选择器
+        //（`/toc/{{page}}.html` 当选择器求值会命中 0 个节点）。
+        let expandedRule = LegadoRuleEngine.expandTemplates(rule, item: nil,
+                                                            document: document,
+                                                            context: context) ?? rule
+        // 接口型目录（响应是 JSON）的 `<js>` / `@js:` 分页规则读的是**原始响应**：
+        // `result.match(/"totalPage":(\d+)/)` 在 HTML 包装后的文本上匹配不到。
+        // 只对 JS 形态传原始文本——选择器规则传了会退化成「把整页当下一页地址」。
+        let scriptText = LegadoRuleEngine.jsBody(rule) != nil ? responseText : nil
+        let values = LegadoRuleEngine.looksLikeRequestRule(expandedRule)
+            ? [expandedRule]
+            : LegadoRuleEngine.values(rule, in: document, context: context, text: scriptText)
+        for raw in values {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             var candidates: [LegadoRequestSpec] = []
@@ -1293,14 +1480,21 @@ final class BookSourceService {
             } else if let spec = LegadoRequestSpec.objectSpec(from: trimmed) {
                 candidates = [spec]
             } else {
-                candidates = [LegadoRequestSpec(url: trimmed)]
+                // `地址,{method:POST,body:...,headers:{...}}` 这类请求描述必须解析出
+                // method / body / 头，不能只留下地址（否则分页请求全变成裸 GET）。
+                candidates = [LegadoRequestSpec.parse(trimmed)]
             }
-            for var spec in candidates {
-                guard let resolved = prepareRequest(spec.url, source: source, base: spec),
-                      let absolute = URL(string: resolved.url, relativeTo: base)?.absoluteString else { continue }
+            for spec in candidates {
+                // 用 prepareRequest 展开后的完整描述，而不是原始候选：
+                // 它会补全 method / body / headers，并把地址补成绝对地址。
+                guard let resolved = prepareRequest(spec.url, source: source,
+                                                    page: context.page, base: spec),
+                      URL(string: resolved.url) != nil else { continue }
+                let absolute = resolved.url
                 guard seen.insert(absolute).inserted else { continue }
-                spec.url = absolute
-                output.append(spec)
+                var final = resolved
+                final.url = absolute
+                output.append(final)
                 if output.count >= limit { return output }
             }
         }

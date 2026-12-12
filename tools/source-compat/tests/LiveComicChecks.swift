@@ -88,6 +88,17 @@ struct LiveComicChecks {
                       "\(detail.chapters.count) 章，封面=\(detail.coverURL.isEmpty ? "空" : "有")"
                       + (detail.tocIssue.map { "，原因=\($0.rawValue)" } ?? "")
                       + (detail.tocFailure.map { "，错误=\($0.localizedDescription)" } ?? ""))
+                let uniqueKeys = Set(detail.chapters.map { TocMerger.identity($0) }).count
+                check("目录无重复章节", uniqueKeys == detail.chapters.count,
+                      "唯一 \(uniqueKeys) / 共 \(detail.chapters.count)")
+                if let pages = detail.tocPagination {
+                    print("    目录分页：首页 1 + 追加 \(pages.additionalPages) 页，终止=\(pages.stop.rawValue)"
+                          + (pages.hasMore ? "（还有更多）" : "")
+                          + (pages.failedPages.isEmpty ? "" : "，失败 \(pages.failedPages.count) 页")
+                          + (pages.skippedPages.isEmpty ? "" : "，跳过重复 \(pages.skippedPages.count) 页"))
+                } else {
+                    print("    目录分页：规则未配置 nextTocUrl（单页目录）")
+                }
                 guard let chapter = detail.chapters.first else { continue }
                 print("    首章：\(chapter.name) / \(chapter.url)")
 

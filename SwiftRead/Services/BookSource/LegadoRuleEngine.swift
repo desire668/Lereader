@@ -636,6 +636,21 @@ enum LegadoRuleEngine {
         return nil
     }
 
+    /// 规则整体是否就是一个地址 / 请求描述，而不是选择器。
+    ///
+    /// `nextTocUrl` / `nextContentUrl` 常见写法是 `/toc/{{page}}.html`、`?page=2`、
+    /// 甚至整段 `url,{method:POST,body:...}`。这类规则必须直接当请求构造，
+    /// 送进选择器求值只会命中 0 个节点（表现为「没有下一页」）。
+    static func looksLikeRequestRule(_ rule: String) -> Bool {
+        let text = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        if text.hasPrefix("http://") || text.hasPrefix("https://") { return true }
+        if text.hasPrefix("//") || text.hasPrefix("/") { return true }
+        // 对象形式的请求描述（`{"url":...}`）与 JSON 数组（多页地址）。
+        if text.hasPrefix("{") || text.hasPrefix("[") { return true }
+        return false
+    }
+
     /// 列表级 `@js:` 后缀：`选择器@js:脚本`。
     ///
     /// 返回 (选择器, 脚本)；规则本身以 `@js:` 开头时返回 nil——那是「整个响应当输入」的

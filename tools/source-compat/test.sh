@@ -47,7 +47,7 @@ cp "$ROOT/SwiftRead/Services/BookSource/WebJSExecutionService.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/DeviceVisitorIdentity.swift" "$WORK/"
 # 漫画源适配：图片正文解析与源类型识别（不依赖 UIKit，可离线编译）。
 cp "$ROOT/SwiftRead/Models/ComicChapterContent.swift" "$WORK/"
-cp "$ROOT/SwiftRead/Services/BookSource/"{ComicSourceKind,ComicImageListExtractor,ComicImageRequestPolicy}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{ComicSourceKind,ComicImageListExtractor,ComicImageRequestPolicy,TocPagination}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/ComicContentService.swift" "$WORK/"
 cp "$ROOT/tools/source-compat/tests/BookFileStoreTestStub.swift" "$WORK/"
 cp "$ROOT/tools/source-compat/tests/UnitTests.swift" "$WORK/"
