@@ -40,10 +40,11 @@ final class WebContextPool {
     func session(for sourceKey: String,
                  policy: WebContextSecurityPolicy = .standard) -> WebContextSession {
         let key = Self.normalizedKey(sourceKey)
-        if let existing = sessions[key] {
+        if let existing = sessions[key], !existing.isClosed {
             existing.touch()
             return existing
         }
+        sessions.removeValue(forKey: key)
         let created = WebContextSession(sourceKey: key, policy: policy)
         created.onIdleRelease = { [weak self] in
             guard let self else { return }
@@ -61,7 +62,7 @@ final class WebContextPool {
     /// 在某个书源的上下文内独占执行一段工作。
     func withSession<T>(for sourceKey: String,
                         policy: WebContextSecurityPolicy = .standard,
-                        _ body: (WebContextSession) async throws -> T) async rethrows -> T {
+                        _ body: (WebContextSession) async throws -> T) async throws -> T {
         let session = session(for: sourceKey, policy: policy)
         defer { session.scheduleIdleTeardown(after: idleInterval) }
         return try await session.withExclusive { try await body(session) }

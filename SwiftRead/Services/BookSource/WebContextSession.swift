@@ -40,6 +40,7 @@ final class WebContextSession {
     private var idleTask: Task<Void, Never>?
 
     private var locked = false
+    private var closed = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     init(sourceKey: String, policy: WebContextSecurityPolicy = .standard) {
@@ -49,20 +50,26 @@ final class WebContextSession {
 
     /// 是否空闲（没有正在执行的规则）。
     var isIdle: Bool { !locked }
+    /// 是否已释放（释放后不可再用，池应重建）。
+    var isClosed: Bool { closed }
     /// 是否已经创建过 WebView（池化判据）。
     var hasWebView: Bool { webView != nil }
 
     // MARK: - 互斥
 
     /// 独占使用本会话。同一书源的并发请求在这里排队，避免互相打断。
-    func withExclusive<T>(_ body: () async throws -> T) async rethrows -> T {
-        await acquire()
+    ///
+    /// 上下文在排队期间被释放（进后台 / 内存告警）时抛出明确错误，
+    /// 不让调用方永久等待——重试会由池重建一个干净的上下文。
+    func withExclusive<T>(_ body: () async throws -> T) async throws -> T {
+        try await acquire()
         defer { release() }
         return try await body()
     }
 
-    private func acquire() async {
+    private func acquire() async throws {
         cancelIdleTeardown()
+        if closed { throw WebJSError.scriptFailed("网页上下文已释放，请重试") }
         lastUsedAt = Date()
         if !locked {
             locked = true
@@ -70,6 +77,10 @@ final class WebContextSession {
         }
         await withCheckedContinuation { waiters.append($0) }
         // 醒来时锁由 release() 直接移交，保持 locked = true。
+        if closed {
+            release()
+            throw WebJSError.scriptFailed("网页上下文已释放，请重试")
+        }
     }
 
     private func release() {
@@ -185,9 +196,16 @@ final class WebContextSession {
     }
 
     /// 释放 WebView。Cookie 在 `WKWebsiteDataStore.default()` 里，不会因释放而丢失。
+    ///
+    /// 释放后唤醒所有排队者：它们会拿到「上下文已释放」并立即返回，
+    /// 而不是永远卡在互斥队列里。
     func tearDown() {
         cancelIdleTeardown()
+        closed = true
         dropWebView()
+        while !waiters.isEmpty {
+            waiters.removeFirst().resume()
+        }
     }
 
     // MARK: - 内部
