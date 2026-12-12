@@ -1456,8 +1456,11 @@ final class BookSourceService {
                               source: BookSource,
                               rule: [String: String]) async throws -> RemoteChapterContent {
         guard !chapter.url.isEmpty else { throw BookSourceServiceError.ruleFailed("章节地址为空") }
-        // 页面选择交给统一规则：章节页 → 详情页 → 书源首页。
-        guard let pageURL = WebContextPage.resolve(chapterURL: resolve(chapter.url, base: URL(string: source.sourceURL)),
+        // 章节地址可能是 POST 模板：先按书源规则展开成真实地址（不联网），
+        // 再交给统一页面选择：章节页 → 详情页 → 书源首页。
+        let chapterURL = prepareRequest(chapter.url, source: source, base: chapter.requestSpec)?.url
+            ?? resolve(chapter.url, base: URL(string: source.sourceURL))
+        guard let pageURL = WebContextPage.resolve(chapterURL: chapterURL,
                                                    bookURL: book.bookURL,
                                                    sourceURL: source.sourceURL) else {
             throw BookSourceServiceError.ruleFailed("章节地址无法建立网页上下文")

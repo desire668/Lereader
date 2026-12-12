@@ -159,9 +159,16 @@ struct ComicContentService {
                                    chapter: RemoteChapter,
                                    book: RemoteBook,
                                    source: BookSource) async -> ComicContentResult {
-        let chapterURL = chapter.url.isEmpty
-            ? book.bookURL
-            : service.resolve(chapter.url, base: URL(string: source.sourceURL))
+        // 章节地址可能是 POST 模板（`地址,{method,body}`）：先按书源规则展开成真实地址，
+        // 再交给网页上下文；展开失败时退回书籍页 / 书源首页。
+        let chapterURL: String
+        if chapter.url.isEmpty {
+            chapterURL = ""
+        } else if let spec = service.prepareRequest(chapter.url, source: source, base: chapter.requestSpec) {
+            chapterURL = spec.url
+        } else {
+            chapterURL = ""
+        }
         guard let pageURL = WebContextPage.resolve(chapterURL: chapterURL,
                                                    bookURL: book.bookURL,
                                                    sourceURL: source.sourceURL) else {
