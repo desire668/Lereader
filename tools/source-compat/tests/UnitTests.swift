@@ -4138,6 +4138,8 @@ struct UnitTests {
             check("默认预缓存开关", String(d.preloadEnabled), "true")
             check("默认预缓存数量", String(d.preloadCount), "3")
             check("默认预缓存并发", String(d.preloadConcurrency), "1")
+            check("默认漫画预缓存张数", String(d.comicPrefetchCount), "2")
+            check("默认预取下一话", String(d.comicPrefetchNextChapter), "true")
 
             let suite = UserDefaults(suiteName: "reader.perf.tests")!
             suite.removePersistentDomain(forName: "reader.perf.tests")
@@ -4153,6 +4155,25 @@ struct UnitTests {
             check("正文超时越界钳制", String(reloaded.contentTimeout), "120")
             check("预缓存 0 章保留", String(reloaded.preloadCount), "0")
             check("预缓存开关落盘", String(reloaded.preloadEnabled), "false")
+
+            // 漫画预缓存：落盘、钳制、关闭语义
+            var c = store.settings
+            c.comicPrefetchCount = 3
+            c.comicPrefetchNextChapter = false
+            store.settings = c
+            let comicReloaded = store.settings
+            check("漫画预缓存张数落盘", String(comicReloaded.comicPrefetchCount), "3")
+            check("漫画预取下一话落盘", String(comicReloaded.comicPrefetchNextChapter), "false")
+
+            var over = store.settings
+            over.comicPrefetchCount = 99     // 超上限
+            store.settings = over
+            check("漫画预缓存张数越界钳制", String(store.settings.comicPrefetchCount), "5")
+
+            var zero = store.settings
+            zero.comicPrefetchCount = 0      // 0 = 关闭，必须保留而不是回退默认
+            store.settings = zero
+            check("漫画预缓存 0 张保留（关闭）", String(store.settings.comicPrefetchCount), "0")
 
             // 损坏数据：键存在但值为 0 → 回退默认。
             suite.set(0, forKey: "reader.perf.searchConcurrency")
@@ -6660,6 +6681,61 @@ struct UnitTests {
         }
 
         // MARK: - M19 书源内容类型识别（小说 / 漫画 / 未识别）
+
+        // MARK: - 漫画图片预取窗口
+
+        print("\n—— 漫画图片预取窗口 ——")
+
+        // 常规：当前第 0 页、共 10 页、预取 2 张 → 取第 1、2 页
+        do {
+            let w = ComicPrefetchWindow.sameChapter(currentImage: 0, total: 10, count: 2)
+            check("预取窗口从下一页开始", "\(w.lowerBound)", "1")
+            check("预取窗口长度 2", "\(w.count)", "2")
+        }
+        // 中间页
+        do {
+            let w = ComicPrefetchWindow.sameChapter(currentImage: 5, total: 10, count: 2)
+            check("中间页预取窗口", "\(w.lowerBound)-\(w.upperBound)", "6-8")
+        }
+        // 章尾截断：当前第 9 页（最后一张）→ 空窗口
+        do {
+            let w = ComicPrefetchWindow.sameChapter(currentImage: 9, total: 10, count: 2)
+            check("最后一页无预取", "\(w.isEmpty)", "true")
+        }
+        // 倒数第二页：只剩 1 张可预取
+        do {
+            let w = ComicPrefetchWindow.sameChapter(currentImage: 8, total: 10, count: 2)
+            check("章尾截断不越界", "\(w.lowerBound)-\(w.upperBound)", "9-10")
+        }
+        // count 超过剩余张数
+        do {
+            let w = ComicPrefetchWindow.sameChapter(currentImage: 0, total: 3, count: 10)
+            check("预取张数超长时截断", "\(w.count)", "2")
+        }
+        // count = 0（用户关闭）
+        do {
+            let w = ComicPrefetchWindow.sameChapter(currentImage: 0, total: 10, count: 0)
+            check("关闭时窗口为空", "\(w.isEmpty)", "true")
+        }
+        // 空章节
+        do {
+            let w = ComicPrefetchWindow.sameChapter(currentImage: 0, total: 0, count: 2)
+            check("空章节窗口为空", "\(w.isEmpty)", "true")
+        }
+        // 越界保护：currentImage 超过 total
+        do {
+            let w = ComicPrefetchWindow.sameChapter(currentImage: 99, total: 10, count: 2)
+            check("当前页越界时窗口为空", "\(w.isEmpty)", "true")
+        }
+
+        // 下一话张数
+        check("下一话取 2 张", "\(ComicPrefetchWindow.nextChapter(total: 80, count: 2))", "2")
+        check("下一话不足时取全部",
+              "\(ComicPrefetchWindow.nextChapter(total: 1, count: 2))", "1")
+        check("下一话空章节取 0",
+              "\(ComicPrefetchWindow.nextChapter(total: 0, count: 2))", "0")
+        check("下一话关闭取 0",
+              "\(ComicPrefetchWindow.nextChapter(total: 80, count: 0))", "0")
 
         print("\n—— M19 内容类型识别 ——")
 

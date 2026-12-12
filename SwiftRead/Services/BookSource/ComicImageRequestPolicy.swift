@@ -1,5 +1,33 @@
 import Foundation
 
+/// 漫画图片预取窗口计算。
+///
+/// 与请求策略放在一起是因为两者都是「纯函数、无 UI 依赖」，
+/// 便于离线断言。窗口边界（最后一页、count 超长、count 为 0）最容易出错，
+/// 而这些错误在 UI 上表现为「偶发不预取」，很难复现，必须有单测锁住。
+enum ComicPrefetchWindow {
+    /// 本章预取区间：当前页之后 `count` 张。
+    ///
+    /// - 从当前页的**下一张**开始（当前页正在看，不需要预取）；
+    /// - 到章尾截断，不越界；
+    /// - 已到最后一页、或 `count == 0` 时返回空区间。
+    static func sameChapter(currentImage: Int,
+                            total: Int,
+                            count: Int) -> Range<Int> {
+        guard count > 0, total > 0 else { return 0..<0 }
+        let start = min(max(currentImage, 0) + 1, total)
+        let end = min(start + count, total)
+        guard start < end else { return 0..<0 }
+        return start..<end
+    }
+
+    /// 下一话预取张数：`count` 张，但不超过实际图片数。
+    static func nextChapter(total: Int, count: Int) -> Int {
+        guard count > 0, total > 0 else { return 0 }
+        return min(count, total)
+    }
+}
+
 /// 漫画图片请求的请求头与重试策略。
 ///
 /// 图片和章节页往往不是同一套请求配置：图床可能跨域、只认 `Referer`、

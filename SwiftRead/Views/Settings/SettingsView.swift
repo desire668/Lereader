@@ -85,6 +85,10 @@ struct SettingsView: View {
                         entryRow(icon: "gearshape.2",
                                  title: "高级设置")
                     }
+                    #if DEBUG
+                    // 免点击调试入口：直接推入高级设置页，用于截图验证漫画预取选项。
+                    .background(debugOpenAdvancedLink)
+                    #endif
                 }
 
                 Section {
@@ -161,6 +165,17 @@ struct SettingsView: View {
             NavigationLink("", isActive: .constant(true)) {
                 BookSourceManagementView()
                     .environmentObject(appSettings)
+            }
+            .hidden()
+        }
+    }
+
+    /// 免点击调试入口：开启 `debugOpenAdvanced` 时自动进入高级设置页。
+    @ViewBuilder
+    private var debugOpenAdvancedLink: some View {
+        if UserDefaults.standard.bool(forKey: "debugOpenAdvanced") {
+            NavigationLink("", isActive: .constant(true)) {
+                AdvancedSettingsView()
             }
             .hidden()
         }

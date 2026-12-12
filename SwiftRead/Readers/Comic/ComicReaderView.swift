@@ -80,6 +80,8 @@ struct ComicReaderView: View {
             .onDisappear {
                 hideTask?.cancel()
                 vm.flushProgress()
+                // 关书时停掉预取：否则退出阅读器后还在后台下图片。
+                vm.stopPrefetch()
                 UIApplication.shared.isIdleTimerDisabled = false
             }
             .onChange(of: showChrome) { _, visible in

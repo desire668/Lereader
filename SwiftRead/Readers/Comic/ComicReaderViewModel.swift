@@ -128,6 +128,92 @@ final class ComicReaderViewModel: ObservableObject {
     var hasPreviousChapter: Bool { currentChapter > 0 }
     var hasNextChapter: Bool { currentChapter < chapters.count - 1 }
 
+    // MARK: - 图片预缓存
+
+    /// 预缓存任务：切章时取消，避免旧章节继续占带宽。
+    private var prefetchTask: Task<Void, Never>?
+    /// 上次预取覆盖到的图片下标上界。
+    ///
+    /// 用来做节流：每翻一张就重启预取会把任务反复取消又重建，
+    /// 反而拖慢。只有当前页越过上次窗口才重新算。
+    private var prefetchCoveredUntil = 0
+
+    /// 预取图片：本章当前页之后 N 张 + 下一话前 N 张。
+    ///
+    /// 为什么按「张」而不是按「章」：漫画一章动辄几十张、几 MB，
+    /// 整章预取既费流量又可能抢掉用户正在看的那张的带宽。
+    /// 只取几张就够覆盖「翻页 / 自动续话」的等待。
+    ///
+    /// 张数来自高级设置（`comicPrefetchCount`，默认 2，0 关闭）。
+    /// 任何网络都预取：这是用户在设置里明确选的行为。
+    func startPrefetch(force: Bool = false) {
+        let count = ReaderPerformanceStore.shared.settings.comicPrefetchCount
+        guard count > 0, !isLocked, !imageURLs.isEmpty else {
+            ComicImageLoader.shared.cancelPrefetch()
+            return
+        }
+        // 节流：当前页还没走出上次的预取窗口就不重算。
+        if !force, currentImage < prefetchCoveredUntil { return }
+
+        // 取消上一批：切章或翻页后旧的那批已经没意义。
+        prefetchTask?.cancel()
+        ComicImageLoader.shared.cancelPrefetch()
+        let prefetchNext = ReaderPerformanceStore.shared.settings.comicPrefetchNextChapter
+        let key = chapterCacheKey
+        let sourceID = link.sourceID
+        let referer = link.bookURL.isEmpty ? link.sourceURL : link.bookURL
+
+        // 本章：当前页之后的几张（往前翻过的不用预取，已经缓存了）。
+        let window = ComicPrefetchWindow.sameChapter(currentImage: currentImage,
+                                                     total: imageURLs.count,
+                                                     count: count)
+        let sameChapter = window.isEmpty ? [] : Array(imageURLs[window])
+        prefetchCoveredUntil = window.upperBound
+
+        ComicImageLoader.shared.prefetch(urls: sameChapter,
+                                         chapterKey: key,
+                                         sourceID: sourceID,
+                                         referer: referer)
+
+        guard prefetchNext, hasNextChapter else { return }
+        let nextIndex = currentChapter + 1
+        let nextChapter = chapters[nextIndex]
+        let nextKey = nextChapterCacheKey(at: nextIndex)
+
+        prefetchTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            // 先取下一话的图片地址（一次正文请求），再预取前 N 张。
+            let result = await self.contentService.content(for: nextChapter,
+                                                           book: self.link.remoteBook,
+                                                           source: self.source)
+            guard !Task.isCancelled else { return }
+            guard let content = result.content, !content.imageURLs.isEmpty else { return }
+            let take = ComicPrefetchWindow.nextChapter(total: content.imageURLs.count, count: count)
+            guard take > 0 else { return }
+            let head = Array(content.imageURLs.prefix(take))
+            ComicImageLoader.shared.prefetch(urls: head,
+                                             chapterKey: nextKey,
+                                             sourceID: sourceID,
+                                             referer: referer)
+        }
+    }
+
+    /// 指定章节的缓存键（预取下一话时要用，不能直接用 `chapterCacheKey`）。
+    private func nextChapterCacheKey(at index: Int) -> String {
+        let comicKey = ComicSourceKind.stableComicKey(bookURL: link.bookURL)
+        let chapterKey = chapters.indices.contains(index)
+            ? ComicSourceKind.stableChapterKey(chapters[index])
+            : ""
+        return "\(link.sourceURL)|\(comicKey)|\(chapterKey)"
+    }
+
+    /// 停止预取（关书 / 切章 / 进后台时调用）。
+    func stopPrefetch() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        ComicImageLoader.shared.cancelPrefetch()
+    }
+
     /// 当前章阅读进度（0...1）：章内按图片序号，整本按章节比例。
     var chapterProgress: Double {
         guard !imageURLs.isEmpty else { return 0 }
@@ -245,6 +331,10 @@ final class ComicReaderViewModel: ObservableObject {
             }
             currentImage = min(max(restoreImageIndex, 0), max(content.imageURLs.count - 1, 0))
             saveProgress(immediate: true)
+            // 图片地址拿到就预取：本章前几张 + 下一话前几张。
+            // 切章要重置节流窗口，否则新章会因为「上次已覆盖」而跳过预取。
+            prefetchCoveredUntil = 0
+            startPrefetch(force: true)
             return
         }
 
@@ -383,6 +473,9 @@ final class ComicReaderViewModel: ObservableObject {
         scrollRatio = min(max(ratio, 0), 1)
         // 图片变化才写进度，滚动中不频繁落盘。
         saveProgress(immediate: false, forceWrite: changedImage)
+        // 滚动推进到新的图片时，把预取窗口跟着往后挪，
+        // 否则预取的永远是进章时那几张，翻到后面照样要等。
+        if changedImage { startPrefetch() }
     }
 
     /// 直接跳到某张图（缩略图 / 进度条用）。

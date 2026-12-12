@@ -95,6 +95,11 @@ actor ComicImageLoader {
     private var inflight: [String: Task<Outcome, Never>] = [:]
     private var activeCount = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    /// 预取代际号。每次取消 +1，正在跑的预取循环发现代数变了就退出。
+    ///
+    /// 不用 `Task` 句柄：预取由 `nonisolated` 方法起独立任务，
+    /// 句柄拿不到 actor 内；用代数做「取消信号」更简单也更可靠。
+    private var prefetchGeneration = 0
 
     /// 图片专用会话：**不读系统 Cookie 库**。
     ///
@@ -398,6 +403,70 @@ actor ComicImageLoader {
         debugLock.unlock()
         print("[ComicCache] \(name) → memory=\(snapshot["memory"] ?? 0) disk=\(snapshot["disk"] ?? 0) network=\(snapshot["network"] ?? 0)")
         #endif
+    }
+
+    // MARK: - 预取
+
+    /// 预取一批图片到缓存。
+    ///
+    /// 与 `image(for:)` 的区别：**不等待、不报错、不占用前台并发额度**。
+    /// 预取是「锦上添花」：失败就当作没预取，用户真正翻到那张时
+    /// `image(for:)` 会照常走一次网络，不会因为预取失败而白屏。
+    ///
+    /// `nonisolated`：调用方在 MainActor 上（视图 / ViewModel），
+    /// 不能为了发一个后台预取就 `await` 到 actor 上，那样会让调用点变成异步。
+    /// 这里直接起独立任务，真正的取图仍在 actor 内串行执行。
+    nonisolated func prefetch(urls: [String],
+                              chapterKey: String,
+                              sourceID: UUID?,
+                              referer: String?) {
+        guard !urls.isEmpty else { return }
+        Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            // 已在内存 / 磁盘的直接跳过，不浪费流量。
+            var pending: [String] = []
+            for url in urls where !url.isEmpty {
+                if await self.hasCached(url: url, chapterKey: chapterKey) { continue }
+                if pending.contains(url) { continue }
+                pending.append(url)
+            }
+            guard !pending.isEmpty else { return }
+            await self.runPrefetch(urls: pending,
+                                   chapterKey: chapterKey,
+                                   sourceID: sourceID,
+                                   referer: referer)
+        }
+    }
+
+    /// 取消进行中的预取（切章 / 关书时调用，避免旧章节继续占带宽）。
+    nonisolated func cancelPrefetch() {
+        Task { await self.bumpPrefetchGeneration() }
+    }
+
+    private func bumpPrefetchGeneration() {
+        prefetchGeneration &+= 1
+    }
+
+    /// 是否已有缓存（内存或磁盘）。
+    private func hasCached(url: String, chapterKey: String) async -> Bool {
+        let key = Self.memoryKey(chapterKey: chapterKey, url: url)
+        if memory.image(forKey: key) != nil { return true }
+        return readDisk(chapterKey: chapterKey, url: url) != nil
+    }
+
+    /// 顺序预取。串行而不是并发：预取不该和当前页抢带宽。
+    private func runPrefetch(urls: [String],
+                             chapterKey: String,
+                             sourceID: UUID?,
+                             referer: String?) async {
+        let generation = prefetchGeneration
+        for url in urls {
+            if Task.isCancelled { return }
+            // 期间发生过取消（切章 / 关书）：立刻停，别再占带宽。
+            if prefetchGeneration != generation { return }
+            _ = await image(for: url, chapterKey: chapterKey,
+                            sourceID: sourceID, referer: referer)
+        }
     }
 }
 

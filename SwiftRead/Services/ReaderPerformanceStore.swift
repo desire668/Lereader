@@ -21,6 +21,8 @@ final class ReaderPerformanceStore {
         static let preloadEnabled = "reader.perf.preloadEnabled"
         static let preloadCount = "reader.perf.preloadCount"
         static let preloadConcurrency = "reader.perf.preloadConcurrency"
+        static let comicPrefetchCount = "reader.perf.comicPrefetchCount"
+        static let comicPrefetchNextChapter = "reader.perf.comicPrefetchNextChapter"
         // 旧版 BookSourceRuntime 的键：未设置新键时作为回退，升级不丢用户配置。
         static let legacyThreads = "booksource.runtime.threads"
         static let legacyTimeout = "booksource.runtime.timeout"
@@ -95,6 +97,12 @@ final class ReaderPerformanceStore {
             s.preloadConcurrency = read(Key.preloadConcurrency,
                                         range: ReaderPerformanceSettings.preloadConcurrencyRange,
                                         fallback: s.preloadConcurrency)
+            s.comicPrefetchCount = read(Key.comicPrefetchCount,
+                                        range: 0...5,
+                                        fallback: s.comicPrefetchCount)
+            if defaults.object(forKey: Key.comicPrefetchNextChapter) != nil {
+                s.comicPrefetchNextChapter = defaults.bool(forKey: Key.comicPrefetchNextChapter)
+            }
             return s
         }
         set {
@@ -107,6 +115,8 @@ final class ReaderPerformanceStore {
             defaults.set(newValue.preloadEnabled, forKey: Key.preloadEnabled)
             defaults.set(newValue.preloadCount, forKey: Key.preloadCount)
             defaults.set(newValue.preloadConcurrency, forKey: Key.preloadConcurrency)
+            defaults.set(newValue.comicPrefetchCount, forKey: Key.comicPrefetchCount)
+            defaults.set(newValue.comicPrefetchNextChapter, forKey: Key.comicPrefetchNextChapter)
         }
     }
 

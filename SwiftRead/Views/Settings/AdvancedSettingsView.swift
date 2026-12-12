@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// 高级设置：请求性能（搜索 / 目录 / 正文并发与超时）、章节预缓存、恢复默认。
+/// 高级设置：请求性能（搜索 / 目录 / 正文并发与超时）、章节预缓存、
+/// 漫画图片预缓存、恢复默认。
 struct AdvancedSettingsView: View {
     @State private var settings: ReaderPerformanceSettings = ReaderPerformanceStore.shared.settings
     @State private var showResetConfirm = false
@@ -9,6 +10,7 @@ struct AdvancedSettingsView: View {
         List {
             performanceSection
             preloadSection
+            comicPrefetchSection
             resetSection
         }
         .listStyle(.insetGrouped)
@@ -74,6 +76,33 @@ struct AdvancedSettingsView: View {
             }
         } header: {
             Text("章节预缓存")
+        } footer: {
+            Text("提前取回当前章之后若干章的正文，翻章时无需等待。仅对小说生效。")
+                .font(.system(size: 11))
+        }
+    }
+
+    // MARK: - 漫画图片预缓存
+
+    private var comicPrefetchSection: some View {
+        Section {
+            Picker("预缓存张数", selection: $settings.comicPrefetchCount) {
+                ForEach(ReaderPerformanceSettings.comicPrefetchCountOptions, id: \.self) { count in
+                    Text(count == 0 ? "关闭" : "\(count) 张").tag(count)
+                }
+            }
+            if settings.comicPrefetchCount > 0 {
+                Toggle("预取下一话", isOn: $settings.comicPrefetchNextChapter)
+            }
+        } header: {
+            Text("漫画图片预缓存")
+        } footer: {
+            Text("阅读时提前下载本章后 \(settings.comicPrefetchCount) 张图片"
+                 + (settings.comicPrefetchNextChapter && settings.comicPrefetchCount > 0
+                    ? "，并在章末预取下一话开头 \(settings.comicPrefetchCount) 张"
+                    : "")
+                 + "，翻页与自动续话无需等待。任何网络下都会预取。")
+                .font(.system(size: 11))
         }
     }
 
