@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/platform-iOS%2017.0%2B-lightgrey" alt="iOS 17.0+">
   <img src="https://img.shields.io/badge/Swift-5.0-orange" alt="Swift 5.0">
   <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20TextKit%202-blue" alt="SwiftUI + TextKit 2">
-  <img src="https://img.shields.io/badge/version-1.1.1-green" alt="1.1.1">
+  <img src="https://img.shields.io/badge/version-1.1.2-green" alt="1.1.2">
   <img src="https://github.com/desire668/Lereader/actions/workflows/release.yml/badge.svg" alt="Build Unsigned IPA">
 </p>
 
@@ -138,15 +138,24 @@ xcodebuild -project SwiftRead.xcodeproj -scheme SwiftRead \
 仓库内置 GitHub Actions 工作流（`.github/workflows/release.yml`）：推送 `v*` 形式的 tag 时，会在 macOS runner 上以 `CODE_SIGNING_ALLOWED=NO` 编译 Release 版本，把 `.app` 打成未签名 `.ipa` 并作为 Release 附件发布；也可以在 Actions 页面手动触发，仅下载构建产物。
 
 ```bash
-git tag v1.1.1
-git push origin v1.1.1
+git tag v1.1.2
+git push origin v1.1.2
 ```
 
-产物名为 `Lereader-1.1.1-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
+产物名为 `Lereader-1.1.2-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
 
 ## 版本
 
-当前版本 **1.1.1**（`MARKETING_VERSION = 1.1.1`，`CURRENT_PROJECT_VERSION = 13`）。
+当前版本 **1.1.2**（`MARKETING_VERSION = 1.1.2`，`CURRENT_PROJECT_VERSION = 14`）。
+
+v1.1.2：
+
+- 小说源 / 漫画源通用识别：`bookSourceType` 写成 0 的漫画源不再被当成小说，「声明优先、强漫画证据可推翻」；识别结果单独存放，无迁移风险
+- 详情页「显示为」兜底：书源级手动指定小说 / 漫画，切换后同步书架已有书籍
+- 漫画自动续话：条漫滚到底自动进下一话，单页模式加哨兵页
+- 漫画图片预缓存：章内与章末各预取 N 张（默认 2），高级设置可调
+- 缓存管理重构：漫画图片缓存纳入统计与清理，建立过期策略（漫画 30 天 / 章节 7 天）与容量上限，自动清理在启动与回前台触发
+- 修复：清理 Web 缓存会删掉书源登录 Cookie；类型识别挂在渲染路径导致切页卡顿（4.2 秒 → 23 毫秒）
 
 v1.1.1：
 
