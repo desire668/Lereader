@@ -119,6 +119,18 @@ struct RemoteBookLink: Codable, Hashable {
         guard let source = source(in: sources) else { return false }
         return BookSourceContentKindStore.shared.kind(of: source) == .comic
     }
+
+    /// 书架渲染专用的快速版本：走 `BookSourceStore` 的 URL 索引，O(1) 找源。
+    ///
+    /// 书架每行都会调用它（`BookListRow` / 网格角标），原来每行都线性扫
+    /// 200 个书源，切页重建时是主要卡顿来源之一。绝大多数书入架时已记了
+    /// `isComic`，连索引都不用查；只有升级前的老书才需要回退找源。
+    @MainActor
+    func resolvedIsComic(store: BookSourceStore) -> Bool {
+        if let isComic { return isComic }
+        guard let source = store.source(url: sourceURL) else { return false }
+        return BookSourceContentKindStore.shared.kind(of: source) == .comic
+    }
 }
 
 /// 章节定位：目录刷新后优先按稳定 ID 找回上次读的那一章。

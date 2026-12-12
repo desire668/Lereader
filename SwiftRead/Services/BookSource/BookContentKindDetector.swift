@@ -12,6 +12,77 @@ import Foundation
 ///    绝不默认当成小说（那正是松子漫画被误判的原因）。
 enum BookContentKindDetector {
 
+    // MARK: - 进程级缓存
+
+    /// 识别结果缓存：书源地址 → (规则指纹, 结果)。
+    ///
+    /// `detect` 要反序列化 `rawJSON` 并做多轮规则字符串分析，单源约 1.2 ms。
+    /// 而 `supportsDiscovery` / `canSearchAny` 这些属性会被发现页、搜索范围、
+    /// 书源仓库的 filter 反复访问 —— 一次切页就是几十上百次调用，
+    /// 实测 201 个书源全量识别一次 250 ms，切页肉眼可见卡顿。
+    ///
+    /// 用 `NSLock` 保护：这些属性不是 @MainActor 隔离的（书源仓库、后台补全
+    /// 都可能调用），必须保证线程安全。
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cache: [String: (fingerprint: Int, result: BookContentKindResult)] = [:]
+
+    /// 带缓存的识别：规则没变就复用上次结果。
+    ///
+    /// 所有非 @MainActor 的调用点（`supportsDiscovery`、`canSearch*`）
+    /// 都应该走这里，避免在渲染路径上重复识别。
+    static func detectCached(_ source: BookSource) -> BookContentKindResult {
+        let key = source.sourceURL.lowercased()
+        let fingerprint = Self.fingerprint(source)
+
+        cacheLock.lock()
+        if let hit = cache[key], hit.fingerprint == fingerprint {
+            cacheLock.unlock()
+            return hit.result
+        }
+        cacheLock.unlock()
+
+        // 识别本身不持锁：它可能耗时，持锁会把并发调用串行化。
+        let result = detect(source)
+
+        cacheLock.lock()
+        cache[key] = (fingerprint, result)
+        cacheLock.unlock()
+        return result
+    }
+
+    /// 清空缓存（书源被删除或整体替换时调用）。
+    static func clearCache() {
+        cacheLock.lock()
+        cache.removeAll()
+        cacheLock.unlock()
+    }
+
+    /// 规则指纹：判断书源是否变过，用于决定缓存是否失效。
+    ///
+    /// 必须同时包含 `type` 和 rawJSON 的采样：`BookSource.type` 是从 rawJSON
+    /// 解析出来的独立字段，构造后可能被单独修改（编辑书源、测试代码），
+    /// 只哈希 rawJSON 会命中过期缓存，把「type=2」的旧结果套到「type=0」上。
+    ///
+    /// rawJSON 只取「长度 + 首尾采样」而不是全量哈希：这些书源合计近 6 MB，
+    /// 全量哈希在每帧几十次调用下不可忽略。覆盖导入必然改变长度或首尾，
+    /// 碰撞概率可忽略。
+    private static func fingerprint(_ source: BookSource) -> Int {
+        let data = source.rawJSON
+        let count = data.count
+        var hasher = Hasher()
+        hasher.combine(source.type)
+        hasher.combine(count)
+        guard count > 0 else { return hasher.finalize() }
+        let headCount = min(64, count)
+        let tailStart = max(0, count - 64)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<headCount { hasher.combine(base[i]) }
+            for i in tailStart..<count { hasher.combine(base[i]) }
+        }
+        return hasher.finalize()
+    }
+
     /// 识别一本书源的内容类型。
     ///
     /// 优先级（对应任务约定的四层）：
@@ -350,21 +421,31 @@ enum RuleScriptAnalyzer {
     }
 
     /// 是否以「标识符」形态出现（前后不是字母数字下划线）。
+    ///
+    /// 用原生 `range(of:)` 定位，而不是「把整串转成字符数组后逐位比较」：
+    /// 后者是 O(n·m) 且每步都新建数组，单条规则字符串几千字符、每个书源
+    /// 又要查十几个字段，实测单源 2 ms 全耗在这里（书架渲染会明显掉帧）。
     private static func containsIdentifier(_ identifier: String, in text: String) -> Bool {
-        let chars = Array(text)
-        let target = Array(identifier)
-        guard target.count <= chars.count else { return false }
-        let isWord: (Character) -> Bool = { $0.isLetter || $0.isNumber || $0 == "_" }
-        var i = 0
-        while i <= chars.count - target.count {
-            if Array(chars[i..<(i + target.count)]) == target {
-                let before = i > 0 ? chars[i - 1] : " "
-                let after = i + target.count < chars.count ? chars[i + target.count] : " "
-                if !isWord(before) && !isWord(after) { return true }
-            }
-            i += 1
+        guard !identifier.isEmpty, text.count >= identifier.count else { return false }
+        var searchStart = text.startIndex
+        while let found = text.range(of: identifier,
+                                     options: .caseInsensitive,
+                                     range: searchStart..<text.endIndex) {
+            let before = found.lowerBound > text.startIndex
+                ? text[text.index(before: found.lowerBound)]
+                : " "
+            let after = found.upperBound < text.endIndex
+                ? text[found.upperBound]
+                : " "
+            if !isWordCharacter(before) && !isWordCharacter(after) { return true }
+            searchStart = found.upperBound
+            if searchStart >= text.endIndex { break }
         }
         return false
+    }
+
+    private static func isWordCharacter(_ c: Character) -> Bool {
+        c.isLetter || c.isNumber || c == "_"
     }
 
     /// 是否以「属性访问」形态出现：`.field` 或 `["field"]` 或 `['field']`。

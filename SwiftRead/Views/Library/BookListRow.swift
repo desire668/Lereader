@@ -21,13 +21,13 @@ struct BookListRow: View {
     /// 远程书籍的来源书源是否已被删除（或地址已不匹配）。
     private var remoteSourceMissing: Bool {
         guard book.isRemote, let link = book.remoteLink else { return false }
-        return link.source(in: BookSourceStore.shared.sources) == nil
+        return BookSourceStore.shared.source(url: link.sourceURL) == nil
     }
 
     /// 是否漫画书（用于标题旁的标识与「话」单位）。
     private var isComic: Bool {
         guard book.isRemote, let link = book.remoteLink else { return false }
-        return link.resolvedIsComic(sources: BookSourceStore.shared.sources)
+        return link.resolvedIsComic(store: BookSourceStore.shared)
     }
 
     private var percentText: String {

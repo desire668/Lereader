@@ -71,25 +71,28 @@ final class BookSourceContentKindStore: ObservableObject {
     }
 
     /// 取完整记录（含依据与信号），没有则当场识别。
+    ///
+    /// 性能要点：这是**渲染路径上的高频调用**（书架每行、搜索范围、发现页）。
+    /// 识别本身走 `BookContentKindDetector.detectCached`（进程级缓存，
+    /// 规则没变就零解析返回），这里只做字典查找，不再自己维护一份缓存 ——
+    /// 两层缓存会让「规则变了要失效」的时机变得难以推理。
     func record(for source: BookSource) -> Record {
         let key = Self.key(for: source)
-        if let existing = records[key] {
-            // 书源规则可能被更新过（重新导入同一地址），自动识别结果需要跟着刷新；
-            // 但手动覆盖必须保留。这里只在「没有手动覆盖」时重算。
-            if existing.override == .auto {
-                let fresh = BookContentKindDetector.detect(source)
-                if fresh != existing.detected {
-                    var updated = existing
-                    updated.detected = fresh
-                    updated.updatedAt = Date()
-                    records[key] = updated
-                    persist()
-                    return updated
-                }
+
+        // 已有记录：识别结果已由 detector 缓存保证「规则变了会更新」，
+        // 但记录里存的可能是旧值，需要与最新识别结果对齐（手动覆盖保留）。
+        if var existing = records[key] {
+            let latest = BookContentKindDetector.detectCached(source)
+            if existing.detected != latest {
+                existing.detected = latest
+                existing.updatedAt = Date()
+                records[key] = existing
+                persist()
             }
             return existing
         }
-        let detected = BookContentKindDetector.detect(source)
+
+        let detected = BookContentKindDetector.detectCached(source)
         let record = Record(detected: detected, override: .auto, updatedAt: Date())
         records[key] = record
         persist()
@@ -106,13 +109,13 @@ final class BookSourceContentKindStore: ObservableObject {
     /// 用户手动指定类型。传 `.auto` 表示恢复自动识别（立即重算）。
     func setOverride(_ override: BookContentKindOverride, for source: BookSource) {
         let key = Self.key(for: source)
-        var record = records[key] ?? Record(detected: BookContentKindDetector.detect(source),
+        var record = records[key] ?? Record(detected: BookContentKindDetector.detectCached(source),
                                             override: .auto,
                                             updatedAt: Date())
         record.override = override
         // 恢复自动识别时立刻重算，避免沿用旧的识别结果。
         if override == .auto {
-            record.detected = BookContentKindDetector.detect(source)
+            record.detected = BookContentKindDetector.detectCached(source)
         }
         record.updatedAt = Date()
         records[key] = record
@@ -127,7 +130,7 @@ final class BookSourceContentKindStore: ObservableObject {
         var changed = false
         for source in sources {
             let key = Self.key(for: source)
-            let detected = BookContentKindDetector.detect(source)
+            let detected = BookContentKindDetector.detectCached(source)
             if var existing = records[key] {
                 guard existing.detected != detected else { continue }
                 existing.detected = detected
@@ -153,13 +156,47 @@ final class BookSourceContentKindStore: ObservableObject {
         for source in sources {
             let key = Self.key(for: source)
             if records[key] != nil { continue }
-            let detected = BookContentKindDetector.detect(source)
+            let detected = BookContentKindDetector.detectCached(source)
             records[key] = Record(detected: detected, override: .auto, updatedAt: Date())
             added += 1
             changed = true
         }
         if changed { persist() }
         return added
+    }
+
+    /// 后台补全：识别在后台线程算，主线程只写结果。
+    ///
+    /// 启动时用这个而不是 `backfill`：全量识别 200+ 书源约 250 ms，
+    /// 即使放在 `Task { @MainActor }` 里也还是占主线程，冷启动会顿一下。
+    /// 识别本身是纯计算（不碰 UI、不碰文件），完全可以脱离主线程。
+    func backfillInBackground(_ sources: [BookSource]) {
+        // 先挑出真正缺记录的书源，避免把「已有记录」也丢进后台白算一遍。
+        let pending = sources.filter { records[Self.key(for: $0)] == nil }
+        guard !pending.isEmpty else {
+            // 没有待补的，仍要清理已删书源，避免记录文件无限增长。
+            prune(keeping: sources)
+            return
+        }
+        Task.detached(priority: .utility) {
+            // 后台只做识别，不碰 `records`（@MainActor 隔离）。
+            var detected: [(String, BookContentKindResult)] = []
+            detected.reserveCapacity(pending.count)
+            for source in pending {
+                detected.append((Self.key(for: source),
+                                 BookContentKindDetector.detectCached(source)))
+            }
+            await MainActor.run {
+                let store = BookSourceContentKindStore.shared
+                var changed = false
+                for (key, result) in detected where store.records[key] == nil {
+                    store.records[key] = Record(detected: result, override: .auto, updatedAt: Date())
+                    changed = true
+                }
+                if changed { store.persist() }
+                store.prune(keeping: BookSourceStore.shared.sources)
+            }
+        }
     }
 
     /// 删除已不存在的书源记录，避免文件无限增长。
@@ -179,7 +216,9 @@ final class BookSourceContentKindStore: ObservableObject {
     ///
     /// 与 `BookSource.dedupeKey` 保持同样的归一化思路，但不复用它 ——
     /// 那边是「去重」语义，这里是「类型记录」语义，两者将来可能分叉。
-    static func key(for source: BookSource) -> String {
+    ///
+    /// `nonisolated`：后台补全要在非主线程算键，纯字符串处理不涉及状态。
+    nonisolated static func key(for source: BookSource) -> String {
         let url = source.sourceURL
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()

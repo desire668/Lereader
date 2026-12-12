@@ -40,7 +40,7 @@ enum SearchSourceKind: String, Codable, CaseIterable, Identifiable, Sendable {
     /// 按识别后的业务类型映射，而不是原始 `bookSourceType`：
     /// 松子漫画声明为 0，按原始字段会被归到「小说」分组。
     static func kind(of source: BookSource) -> SearchSourceKind? {
-        switch BookContentKindDetector.detect(source).kind {
+        switch BookContentKindDetector.detectCached(source).kind {
         case .novel: return .text
         case .comic: return .comic
         case .unknown: return nil

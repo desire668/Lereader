@@ -6739,6 +6739,47 @@ struct UnitTests {
         check("松子漫画原始 type 仍为 0", "\(songzi.type)", "0")
         check("松子漫画保留识别信号", "\(songziResult.signals.isEmpty)", "false")
 
+        // 缓存正确性：同一地址但 type 变了，缓存必须失效。
+        //
+        // 这是真实存在的坑：`BookSource.type` 是解析出来的独立字段，
+        // 构造后可能被单独修改（编辑书源、覆盖导入）。若指纹只看 rawJSON，
+        // 会把「type=2 → comic」的旧结果套到「type=0」上。
+        do {
+            BookContentKindDetector.clearCache()
+            var mutable = songzi
+            let beforeComic = BookContentKindDetector.detectCached(mutable).kind.rawValue
+            mutable.type = 1   // 同一 rawJSON、同一地址，只改 type
+            let afterAudio = BookContentKindDetector.detectCached(mutable).kind.rawValue
+            check("缓存：type 变化后结果更新（原 comic）", beforeComic, "comic")
+            check("缓存：type 改 1 后变 unknown", afterAudio, "unknown")
+
+            // 同一对象重复调用应命中缓存，结果稳定
+            let again = BookContentKindDetector.detectCached(mutable).kind.rawValue
+            check("缓存：重复调用结果一致", again, "unknown")
+        }
+
+        // 缓存正确性：rawJSON 变了（规则被覆盖导入）也要失效。
+        do {
+            BookContentKindDetector.clearCache()
+            let comicRule = m19Source("规则变更", content: ["content": """
+            <js>var imgs = j.images; var out=[]; for (var i=0;i<imgs.length;i++){out.push('<img src="'+imgs[i]+'"/>');} out.join("\\n")</js>
+            """])
+            let first = BookContentKindDetector.detectCached(comicRule).kind.rawValue
+            var changed = comicRule
+            // 换成一个纯文本规则（不同 rawJSON）
+            changed.rawJSON = (try? JSONSerialization.data(withJSONObject: [
+                "bookSourceName": "规则变更",
+                "bookSourceUrl": comicRule.sourceURL,
+                "bookSourceType": 0,
+                "enabled": true,
+                "ruleContent": ["content": "#content@text"]
+            ])) ?? Data()
+            let second = BookContentKindDetector.detectCached(changed).kind.rawValue
+            check("缓存：rawJSON 变化后重新识别（原 comic）", first, "comic")
+            check("缓存：改成文本规则后变 novel", second, "novel")
+            BookContentKindDetector.clearCache()
+        }
+
         // 矩阵：普通 TXT 小说源（纯文本选择器）
         let txtNovel = m19Source("TXT小说", search: ["bookList": ".book-item", "name": "h3@text"],
                                  content: ["content": "#content@text"])

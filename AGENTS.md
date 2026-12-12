@@ -19,7 +19,7 @@
 ## 其他约定
 
 - 构建：`xcodebuild -project SwiftRead.xcodeproj -scheme SwiftRead -destination 'platform=iOS Simulator,name=iPhone 17 Pro' OTHER_SWIFT_FLAGS='-disable-sandbox'`（`-disable-sandbox` 规避本机 Xcode 26.5 宏插件沙箱问题）。
-- 离线单测：`tools/source-compat/test.sh`（1567 项检查）。
+- 离线单测：`tools/source-compat/test.sh`（1572 项检查）。
 - 远程正文链路约定：标题去重只在 `RemoteChapterMapper`（远程层）做；TXT / EPUB 不受影响。
 - 发现页范围只由 `BookSourceStore.discoverableSources` 定义：`enabled` + 文本(0)/漫画(2) + `exploreUrl` 非空；
   书源管理页的「可浏览发现」标签与发现页共用 `BookSource.hasExploreEntry`，不要各写一套判定。
@@ -32,3 +32,9 @@
   `bookSourceType` 原始值必须原样保留，识别结果单独存在
   `BookSourceContentKind.json`，不改书源 JSON。
   漫画链路真实验证：`tools/source-compat/kindverify.sh`。
+- 类型判定的高频路径（`supportsDiscovery` / `canSearch*` / `SearchSourceKind.kind`）
+  必须走 `BookContentKindDetector.detectCached`（进程级 NSLock 缓存，
+  指纹含 `type` + rawJSON 首尾采样）。**不要在渲染路径直接调 `detect`**：
+  单源 1.2 ms × 200 源，一次切页就是几百毫秒。
+  书架按 URL 找书源用 `BookSourceStore.source(url:)`（O(1) 索引），
+  不要 `sources.first { ... }` 线性扫。

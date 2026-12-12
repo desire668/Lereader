@@ -50,11 +50,61 @@ final class BookSourceStore: ObservableObject {
     /// - `exploreUrl` 为空的书源（如只有搜索规则的站点）根本无法浏览发现，
     ///   列进去点开就是错误页。
     /// 后两类仍算「已启用」，会出现在书源管理页并计入 `enabledCount`。
+    ///
+    /// 结果缓存到 `sources` 下次变更：这是发现页 / 搜索页 body 里的高频属性，
+    /// 每次重新 filter 200 个书源 + 逐个判类型会让切页掉帧。
+    private var discoverableCache: [BookSource]?
     var discoverableSources: [BookSource] {
-        sources.filter { $0.enabled && $0.supportsDiscovery && $0.hasExploreEntry }
+        if let discoverableCache { return discoverableCache }
+        let result = sources.filter { $0.enabled && $0.supportsDiscovery && $0.hasExploreEntry }
+        discoverableCache = result
+        return result
     }
 
     var discoverableCount: Int { discoverableSources.count }
+
+    /// 书源索引：`sourceURL` → 书源，用于书架渲染时的 O(1) 查找。
+    ///
+    /// 书架每行都要按 `sourceURL` 找回来源书源（判断是否漫画、是否已删除），
+    /// 原来每行都 `sources.first { ... }` 线性扫全部书源 —— 200 个书源 × 50 行
+    /// 就是上万次比较，切页时肉眼可见卡顿。这里建一次索引复用。
+    ///
+    /// 索引在 `sources` 变化时失效重建；用版本号避免每次读取都重算。
+    private var indexCache: [String: BookSource]?
+    private var indexVersion = -1
+    private var currentVersion = 0
+
+    /// 按地址找书源（O(1)）。
+    func source(url: String) -> BookSource? {
+        rebuildIndexIfNeeded()
+        return indexCache?[url.lowercased()]
+    }
+
+    /// 地址 → 书源 的只读索引快照。
+    var sourcesByURL: [String: BookSource] {
+        rebuildIndexIfNeeded()
+        return indexCache ?? [:]
+    }
+
+    private func rebuildIndexIfNeeded() {
+        guard indexVersion != currentVersion else { return }
+        var map: [String: BookSource] = [:]
+        map.reserveCapacity(sources.count)
+        for source in sources {
+            let key = source.sourceURL.lowercased()
+            // 同地址只留第一条：与 `source(in:)` 的「先命中先返回」语义一致。
+            if map[key] == nil { map[key] = source }
+        }
+        indexCache = map
+        indexVersion = currentVersion
+    }
+
+    /// 让索引失效。`sources` 的任何写入都要调用。
+    private func invalidateIndex() {
+        currentVersion &+= 1
+        // 派生缓存一并失效：索引与 discoverable 都依赖 sources 内容。
+        discoverableCache = nil
+    }
 
     func source(id: UUID) -> BookSource? {
         sources.first { $0.id == id }
@@ -199,6 +249,9 @@ final class BookSourceStore: ObservableObject {
     }
 
     private func persist() {
+        // 所有对 sources 的写入最终都会走到这里，索引在此统一失效，
+        // 避免逐个写入点漏调（漏一处就会读到过期的书源快照）。
+        invalidateIndex()
         let snapshot = sources
         let url = fileURL
         let encoder = JSONEncoder()

@@ -142,7 +142,7 @@ struct LibraryView: View {
                 if UserDefaults.standard.bool(forKey: "debugOpenFirstComic"),
                    let comic = books.first(where: {
                        $0.isRemote && ($0.remoteLink?.resolvedIsComic(
-                           sources: BookSourceStore.shared.sources) ?? false)
+                           store: BookSourceStore.shared) ?? false)
                    }) {
                     selectedBook = comic
                 }
@@ -238,13 +238,13 @@ struct LibraryView: View {
     /// 远程书籍的来源书源是否已被删除。删除书源不删书，但要让用户看到原因。
     private func remoteSourceMissing(_ book: Book) -> Bool {
         guard book.isRemote, let link = book.remoteLink else { return false }
-        return link.source(in: BookSourceStore.shared.sources) == nil
+        return BookSourceStore.shared.source(url: link.sourceURL) == nil
     }
 
     /// 是否漫画书（书架网格给一个角标，不改变布局）。
     private func isComicBook(_ book: Book) -> Bool {
         guard book.isRemote, let link = book.remoteLink else { return false }
-        return link.resolvedIsComic(sources: BookSourceStore.shared.sources)
+        return link.resolvedIsComic(store: BookSourceStore.shared)
     }
 
     private func gridCell(_ book: Book) -> some View {        let selected = selection.isSelected(book)

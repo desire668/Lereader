@@ -41,10 +41,10 @@ struct BookSource: Identifiable, Codable, Hashable, Sendable {
     /// 松子漫画声明为 0 但业务上是漫画源，按原始字段会被误当作文本源。
     /// 音频（1）与视频（4）仍然排除 —— 它们没有阅读链路。
     ///
-    /// 这里用纯静态识别（无副作用、可在任意线程调用）；
-    /// 用户手动覆盖的场景由调用方改用 `BookSourceContentKindStore`。
+    /// 走 `BookContentKindDetector` 的**进程级缓存**：这个属性会被发现页、
+    /// 搜索范围、书源仓库的 filter 反复访问，每次全量识别一次会让切页明显掉帧。
     var supportsDiscovery: Bool {
-        let kind = BookContentKindDetector.detect(self).kind
+        let kind = BookContentKindDetector.detectCached(self).kind
         return kind == .novel || kind == .comic
     }
 

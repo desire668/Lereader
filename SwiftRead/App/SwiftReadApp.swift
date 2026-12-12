@@ -23,18 +23,16 @@ struct SwiftReadApp: App {
         // 书源内容类型补全：给升级前导入、还没有类型记录的书源跑一次识别。
         // 可重复执行（已有记录一律跳过，手动覆盖保留），不会产生重复数据。
         //
-        // App.init 在主线程执行但不在 MainActor 隔离域内，而类型存储是
-        // @MainActor 的；用 assumeIsolated 显式声明「确实在主线程」，
-        // 既避免编译错误，也不需要为一次同步补全额外起 Task 打乱启动顺序。
+        // 识别放到后台线程做（全量 200+ 书源约 250 ms），主线程只写结果：
+        // 在 App.init 里同步跑会直接把冷启动拖慢，用户看到的是「点了图标没反应」。
+        // 渲染路径上的类型判定走 `detectCached`（进程级缓存），
+        // 即使补全还没跑完也不会重复识别。
+        // App.init 在主线程执行但不在 MainActor 隔离域内，取 @MainActor 的
+        // store 需要显式声明；`backfillInBackground` 内部自己起后台任务，
+        // 这里只做一次轻量的「挑待补列表 + 派发」，不会阻塞启动。
         MainActor.assumeIsolated {
-            let sources = BookSourceStore.shared.sources
-            let kindStore = BookSourceContentKindStore.shared
-            let added = kindStore.backfill(sources)
-            kindStore.prune(keeping: sources)
-            if added > 0 {
-                Logger(subsystem: "com.swiftread.app", category: "BookSource")
-                    .info("backfilled content kind for \(added, privacy: .public) source(s)")
-            }
+            BookSourceContentKindStore.shared
+                .backfillInBackground(BookSourceStore.shared.sources)
         }
     }
 

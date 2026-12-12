@@ -214,7 +214,7 @@ enum BookSourceMaintenance {
     /// 类型判定走 `BookContentKindDetector`（纯静态、无副作用），
     /// 因此可以在任何线程调用；用户手动覆盖由 `canSearch(_:kind:)` 覆盖。
     static func canSearch(_ source: BookSource) -> Bool {
-        source.enabled && BookContentKindDetector.detect(source).kind == .novel
+        source.enabled && BookContentKindDetector.detectCached(source).kind == .novel
             && capabilities(of: source).canSearch
     }
 
@@ -225,7 +225,7 @@ enum BookSourceMaintenance {
 
     /// 漫画源是否可搜索（漫画发现页 / 漫画搜索用）。
     static func canSearchComic(_ source: BookSource) -> Bool {
-        source.enabled && BookContentKindDetector.detect(source).kind == .comic
+        source.enabled && BookContentKindDetector.detectCached(source).kind == .comic
             && capabilities(of: source).canSearch
     }
 
@@ -239,7 +239,7 @@ enum BookSourceMaintenance {
     /// `unknown` 不参与：类型没确定就贸然参与搜索，只会得到无法渲染的结果。
     static func canSearchAny(_ source: BookSource) -> Bool {
         guard source.enabled, capabilities(of: source).canSearch else { return false }
-        let kind = BookContentKindDetector.detect(source).kind
+        let kind = BookContentKindDetector.detectCached(source).kind
         return kind == .novel || kind == .comic
     }
 
