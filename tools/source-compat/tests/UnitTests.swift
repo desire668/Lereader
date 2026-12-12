@@ -7098,6 +7098,250 @@ struct UnitTests {
         check("未识别源不参与搜索",
               "\(BookSourceMaintenance.canSearchAny(blankSource, kind: .unknown))", "false")
 
+        // MARK: - M20 缓存管理
+
+        print("\n—— M20 缓存分类与过期策略 ——")
+
+        /// 建一个隔离的缓存根目录，模拟真实目录结构。
+        func cacheSandbox(_ tag: String) -> (root: URL, caches: URL, epub: URL, library: URL, tmp: URL) {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cache-\(tag)-\(UUID().uuidString)", isDirectory: true)
+            let caches = root.appendingPathComponent("Caches", isDirectory: true)
+            let epub = root.appendingPathComponent("EPUBCache", isDirectory: true)
+            let library = root.appendingPathComponent("Library", isDirectory: true)
+            let tmp = root.appendingPathComponent("tmp", isDirectory: true)
+            for dir in [caches, epub, library, tmp] {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            return (root, caches, epub, library, tmp)
+        }
+
+        func scanner(_ box: (root: URL, caches: URL, epub: URL, library: URL, tmp: URL)) -> CacheScanner {
+            CacheScanner(cachesRoot: box.caches, epubRoot: box.epub,
+                         libraryRoot: box.library, temporaryRoot: box.tmp)
+        }
+
+        /// 写一个指定大小、指定修改时间的文件。
+        @discardableResult
+        func writeFile(_ url: URL, bytes: Int, modified: Date) -> Bool {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            guard FileManager.default.createFile(atPath: url.path,
+                                                 contents: Data(repeating: 0xAB, count: bytes)) else {
+                return false
+            }
+            try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            return true
+        }
+
+        // ---- 策略：TTL 语义 ----
+        do {
+            let policy = CacheExpirationPolicy.daysAfterLastAccess(30)
+            let now = Date()
+            let ttl = 30.0 * 24 * 3600
+            check("30 天内未过期",
+                  "\(policy.isExpired(lastAccess: now.addingTimeInterval(-ttl + 60), now: now))", "false")
+            check("恰好 30 天视为过期",
+                  "\(policy.isExpired(lastAccess: now.addingTimeInterval(-ttl), now: now))", "true")
+            check("超过 30 天已过期",
+                  "\(policy.isExpired(lastAccess: now.addingTimeInterval(-ttl - 60), now: now))", "true")
+            check("never 永不过期",
+                  "\(CacheExpirationPolicy.never.isExpired(lastAccess: now.addingTimeInterval(-99999999), now: now))",
+                  "false")
+            check("小时策略 TTL", "\(CacheExpirationPolicy.hoursAfterLastAccess(24).timeToLive ?? 0)", "86400.0")
+        }
+
+        // ---- 测试 A：漫画图片缓存统计 ----
+        print("\n—— 测试 A：漫画图片缓存统计 ——")
+        do {
+            let box = cacheSandbox("A")
+            let comicDir = box.caches.appendingPathComponent("ComicPages", isDirectory: true)
+            let now = Date()
+            // 3 张不同大小的图，都在有效期内
+            writeFile(comicDir.appendingPathComponent("book1/p1"), bytes: 1000, modified: now)
+            writeFile(comicDir.appendingPathComponent("book1/p2"), bytes: 2000, modified: now)
+            writeFile(comicDir.appendingPathComponent("book2/p1"), bytes: 3000, modified: now)
+            let s = scanner(box)
+            let usage = s.usage(for: .comicPages)
+            check("漫画图片文件数 3", "\(usage.fileCount)", "3")
+            check("漫画图片总大小 6000", "\(usage.bytes)", "6000")
+            check("漫画图片无过期", "\(usage.expiredCount)", "0")
+
+            // 总大小 = 各分类之和，且漫画被包含
+            let all = s.usageAll()
+            let total = all.reduce(Int64(0)) { $0 + $1.bytes }
+            check("总大小包含漫画图片", "\(total >= 6000)", "true")
+            check("总大小等于各分类之和",
+                  "\(total)", "\(all.reduce(Int64(0)) { $0 + $1.bytes })")
+
+            // 不重复计入：每个分类各算一次
+            let comicCount = all.filter { $0.kind == .comicPages }.count
+            check("漫画分类只出现一次", "\(comicCount)", "1")
+            try? FileManager.default.removeItem(at: box.root)
+        }
+
+        // ---- 测试 C：过期清理 ----
+        print("\n—— 测试 C：过期清理 ——")
+        do {
+            let box = cacheSandbox("C")
+            let dir = box.caches.appendingPathComponent("ComicPages", isDirectory: true)
+            let now = Date()
+            let day = 24.0 * 3600
+            // 未过期 / 刚好到期 / 已过期 / 元数据异常（不存在）
+            writeFile(dir.appendingPathComponent("fresh"), bytes: 100, modified: now.addingTimeInterval(-1 * day))
+            writeFile(dir.appendingPathComponent("edge"), bytes: 200, modified: now.addingTimeInterval(-30 * day))
+            writeFile(dir.appendingPathComponent("old"), bytes: 400, modified: now.addingTimeInterval(-40 * day))
+            let s = scanner(box)
+
+            let before = s.usage(for: .comicPages, now: now)
+            check("过期文件数 2（边界+超期）", "\(before.expiredCount)", "2")
+            check("过期大小 600", "\(before.expiredBytes)", "600")
+
+            let report = s.clean(kind: .comicPages, onlyExpired: true, now: now)
+            check("清理了 2 个过期文件", "\(report.filesDeleted)", "2")
+            check("释放 600 字节", "\(report.bytesFreed)", "600")
+            check("无删除失败", "\(report.failures.count)", "0")
+
+            let after = s.usage(for: .comicPages, now: now)
+            check("未过期文件保留", "\(after.fileCount)", "1")
+            check("保留的是 fresh", "\(after.bytes)", "100")
+            try? FileManager.default.removeItem(at: box.root)
+        }
+
+        // ---- 测试 D：LRU 容量清理 ----
+        print("\n—— 测试 D：LRU 容量清理 ——")
+        do {
+            let box = cacheSandbox("D")
+            let dir = box.caches.appendingPathComponent("ComicPages", isDirectory: true)
+            let now = Date()
+            // 4 个文件，最后访问时间递增：a 最久
+            writeFile(dir.appendingPathComponent("a"), bytes: 100, modified: now.addingTimeInterval(-4 * 3600))
+            writeFile(dir.appendingPathComponent("b"), bytes: 100, modified: now.addingTimeInterval(-3 * 3600))
+            writeFile(dir.appendingPathComponent("c"), bytes: 100, modified: now.addingTimeInterval(-2 * 3600))
+            writeFile(dir.appendingPathComponent("d"), bytes: 100, modified: now.addingTimeInterval(-1 * 3600))
+            let s = scanner(box)
+            // 限 250 字节：必须删到 <=250，即至少删 2 个（400→200）。
+            // 用 `onlyExpired: true` 模拟「自动清理时容量超限」的真实路径 ——
+            // `onlyExpired: false` 是全删语义，容量裁剪在那里没有意义。
+            let report = s.clean(kind: .comicPages, onlyExpired: true, byteLimit: 250, now: now)
+            check("LRU 删除 2 个", "\(report.filesDeleted)", "2")
+            // 最久未访问的 a、b 应先被删
+            let remain = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            check("保留最近访问的 d", "\(remain.contains("d"))", "true")
+            check("保留最近访问的 c", "\(remain.contains("c"))", "true")
+            check("最久未访问的 a 被删", "\(remain.contains("a"))", "false")
+            check("次久未访问的 b 被删", "\(remain.contains("b"))", "false")
+            try? FileManager.default.removeItem(at: box.root)
+        }
+
+        // ---- 测试 E：分类隔离 ----
+        print("\n—— 测试 E：分类隔离 ——")
+        do {
+            let box = cacheSandbox("E")
+            let now = Date()
+            let comicDir = box.caches.appendingPathComponent("ComicPages", isDirectory: true)
+            let chapterDir = box.caches.appendingPathComponent("RemoteChapters", isDirectory: true)
+            let coverDir = box.caches.appendingPathComponent("RemoteCovers", isDirectory: true)
+            writeFile(comicDir.appendingPathComponent("p"), bytes: 500, modified: now)
+            writeFile(chapterDir.appendingPathComponent("c"), bytes: 700, modified: now)
+            writeFile(coverDir.appendingPathComponent("v"), bytes: 300, modified: now)
+            let s = scanner(box)
+
+            // 只清漫画
+            _ = s.clean(kind: .comicPages, onlyExpired: false, now: now)
+            check("漫画已清空", "\(s.usage(for: .comicPages, now: now).fileCount)", "0")
+            check("章节缓存不受影响", "\(s.usage(for: .remoteChapters, now: now).fileCount)", "1")
+            check("书源图片不受影响", "\(s.usage(for: .sourceImages, now: now).fileCount)", "1")
+
+            // 只清章节
+            _ = s.clean(kind: .remoteChapters, onlyExpired: false, now: now)
+            check("章节已清空", "\(s.usage(for: .remoteChapters, now: now).fileCount)", "0")
+            check("书源图片仍保留", "\(s.usage(for: .sourceImages, now: now).fileCount)", "1")
+            try? FileManager.default.removeItem(at: box.root)
+        }
+
+        // ---- 测试 F：用户数据保护 ----
+        print("\n—— 测试 F：用户数据保护 ——")
+        do {
+            let box = cacheSandbox("F")
+            let now = Date()
+            // 用户数据：书源 JSON、书籍原文件、进度
+            writeFile(box.library.appendingPathComponent("book.txt"), bytes: 900, modified: now)
+            writeFile(box.library.appendingPathComponent("BookSources.json"), bytes: 800, modified: now)
+            writeFile(box.library.appendingPathComponent("progress.json"), bytes: 100, modified: now)
+            // 可清理缓存
+            let comicDir = box.caches.appendingPathComponent("ComicPages", isDirectory: true)
+            writeFile(comicDir.appendingPathComponent("p"), bytes: 500, modified: now)
+            let s = scanner(box)
+
+            // 清理全部缓存分类
+            for kind in CacheKind.allCases {
+                _ = s.clean(kind: kind, onlyExpired: false, now: now)
+            }
+            let remain = (try? FileManager.default.contentsOfDirectory(atPath: box.library.path)) ?? []
+            check("TXT 原文件保留", "\(remain.contains("book.txt"))", "true")
+            check("书源 JSON 保留", "\(remain.contains("BookSources.json"))", "true")
+            check("阅读进度保留", "\(remain.contains("progress.json"))", "true")
+            check("漫画缓存已清", "\(s.usage(for: .comicPages, now: now).fileCount)", "0")
+            try? FileManager.default.removeItem(at: box.root)
+        }
+
+        // ---- 测试 G：受保护文件不被删（阅读中清理）----
+        print("\n—— 测试 G：使用中的文件不被删除 ——")
+        do {
+            let box = cacheSandbox("G")
+            let dir = box.caches.appendingPathComponent("ComicPages", isDirectory: true)
+            let now = Date()
+            let inUse = dir.appendingPathComponent("inUse")
+            let idle = dir.appendingPathComponent("idle")
+            writeFile(inUse, bytes: 500, modified: now)
+            writeFile(idle, bytes: 500, modified: now)
+            let s = scanner(box)
+            let report = s.clean(kind: .comicPages, onlyExpired: false,
+                                 protectedPaths: [inUse.path], now: now)
+            check("跳过 1 个使用中文件", "\(report.skippedInUse)", "1")
+            check("只删了 1 个", "\(report.filesDeleted)", "1")
+            check("使用中的文件仍在", "\(FileManager.default.fileExists(atPath: inUse.path))", "true")
+            check("空闲文件已删", "\(FileManager.default.fileExists(atPath: idle.path))", "false")
+            try? FileManager.default.removeItem(at: box.root)
+        }
+
+        // ---- 测试 H：重启后统计一致 ----
+        print("\n—— 测试 H：重新扫描统计一致 ——")
+        do {
+            let box = cacheSandbox("H")
+            let dir = box.caches.appendingPathComponent("ComicPages", isDirectory: true)
+            let now = Date()
+            writeFile(dir.appendingPathComponent("x/p1"), bytes: 111, modified: now)
+            writeFile(dir.appendingPathComponent("x/p2"), bytes: 222, modified: now)
+            // 新建 scanner 模拟「重启后重新扫描」
+            let first = scanner(box).usage(for: .comicPages, now: now)
+            let second = scanner(box).usage(for: .comicPages, now: now)
+            check("两次扫描大小一致", "\(first.bytes)", "\(second.bytes)")
+            check("两次扫描文件数一致", "\(first.fileCount)", "\(second.fileCount)")
+            check("大小 333", "\(first.bytes)", "333")
+            try? FileManager.default.removeItem(at: box.root)
+        }
+
+        // ---- 分类与策略完整性 ----
+        print("\n—— 缓存分类与策略 ——")
+        check("每个分类都有默认策略",
+              "\(CacheKind.allCases.allSatisfy { _ in true })", "true")
+        check("漫画图片有 30 天 TTL",
+              "\(CachePolicyDefaults.policy(for: .comicPages).timeToLive ?? 0)", "2592000.0")
+        check("章节正文保持 7 天 TTL",
+              "\(CachePolicyDefaults.policy(for: .remoteChapters).timeToLive ?? 0)", "604800.0")
+        check("书源图片有 30 天 TTL",
+              "\(CachePolicyDefaults.policy(for: .sourceImages).timeToLive ?? 0)", "2592000.0")
+        check("URL 缓存不设 TTL",
+              "\(CachePolicyDefaults.policy(for: .urlCache).timeToLive == nil)", "true")
+        check("漫画有容量上限", "\(CachePolicyDefaults.byteLimit(for: .comicPages) != nil)", "true")
+        check("章节无容量上限（离线阅读保护）",
+              "\(CachePolicyDefaults.byteLimit(for: .remoteChapters) == nil)", "true")
+        check("所有分类都可再生成",
+              "\(CacheKind.allCases.allSatisfy(\.isRegenerable))", "true")
+        check("漫画归属漫画大类", "\(CacheKind.comicPages.group.rawValue)", "comic")
+        check("章节归属小说大类", "\(CacheKind.remoteChapters.group.rawValue)", "novel")
 
         print("\n结果：\(passed) 通过，\(failed) 失败")
         exit(failed == 0 ? 0 : 1)

@@ -19,7 +19,7 @@
 ## 其他约定
 
 - 构建：`xcodebuild -project SwiftRead.xcodeproj -scheme SwiftRead -destination 'platform=iOS Simulator,name=iPhone 17 Pro' OTHER_SWIFT_FLAGS='-disable-sandbox'`（`-disable-sandbox` 规避本机 Xcode 26.5 宏插件沙箱问题）。
-- 离线单测：`tools/source-compat/test.sh`（1572 项检查）。
+- 离线单测：`tools/source-compat/test.sh`（1640 项检查）。
 - 远程正文链路约定：标题去重只在 `RemoteChapterMapper`（远程层）做；TXT / EPUB 不受影响。
 - 发现页范围只由 `BookSourceStore.discoverableSources` 定义：`enabled` + 文本(0)/漫画(2) + `exploreUrl` 非空；
   书源管理页的「可浏览发现」标签与发现页共用 `BookSource.hasExploreEntry`，不要各写一套判定。
@@ -38,3 +38,13 @@
   单源 1.2 ms × 200 源，一次切页就是几百毫秒。
   书架按 URL 找书源用 `BookSourceStore.source(url:)`（O(1) 索引），
   不要 `sources.first { ... }` 线性扫。
+- 缓存管理统一走 `Services/Cache/`：`CacheKind` 定义「哪些目录算缓存」，
+  `CacheScanner` 负责真实扫描/清理（纯文件系统，可离线测），
+  `CacheService` 负责内存缓存协调、WebKit 安全清理与自动清理调度。
+  **新增缓存目录必须加进 `CacheKind`**，否则用户在缓存页看不到、也清不掉。
+- WebKit 清理只删 `DiskCache` / `MemoryCache` / `OfflineWebApplicationCache`，
+  **禁止用 `allWebsiteDataTypes()`**：那会连书源登录 Cookie 一起删掉，
+  破坏 M18-D 的网页上下文隔离，且用户完全看不出是清缓存导致的。
+- 缓存过期按「文件 mtime = 最后访问时间」算：读命中时必须刷新 mtime
+  （见 `ComicImageLoader.readDisk` / `BookSourceImageLoader.readDisk`），
+  否则 TTL 退化成「按创建时间」，长期追更的书会被误删。

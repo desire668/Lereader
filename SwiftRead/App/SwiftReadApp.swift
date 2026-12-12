@@ -34,6 +34,12 @@ struct SwiftReadApp: App {
             BookSourceContentKindStore.shared
                 .backfillInBackground(BookSourceStore.shared.sources)
         }
+        // 启动后延迟清理过期缓存：让首帧先渲染完再扫磁盘，
+        // 避免冷启动时和书架加载抢 IO。间隔节流由 service 内部负责。
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await CacheService.shared.autoCleanIfNeeded()
+        }
     }
 
     var body: some Scene {
@@ -49,6 +55,12 @@ struct SwiftReadApp: App {
                     // 避免「刚导入 13 个、切走就杀进程」丢掉最后一批书源。
                     if phase == .background {
                         BookSourceStore.shared.flush()
+                    }
+                    // 回前台时按策略清理过期缓存。
+                    // 内部有 6 小时间隔节流，不会每次切前台都全量扫描；
+                    // 清理本身在后台线程跑，不阻塞界面。
+                    if phase == .active {
+                        Task { await CacheService.shared.autoCleanIfNeeded() }
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(

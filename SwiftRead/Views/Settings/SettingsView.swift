@@ -78,6 +78,10 @@ struct SettingsView: View {
                         entryRow(icon: "internaldrive",
                                  title: "缓存管理")
                     }
+                    #if DEBUG
+                    // 免点击调试入口：直接推入缓存管理页，用于截图验证统计与清理。
+                    .background(debugOpenCacheLink)
+                    #endif
 
                     NavigationLink {
                         AdvancedSettingsView()
@@ -176,6 +180,18 @@ struct SettingsView: View {
         if UserDefaults.standard.bool(forKey: "debugOpenAdvanced") {
             NavigationLink("", isActive: .constant(true)) {
                 AdvancedSettingsView()
+            }
+            .hidden()
+        }
+    }
+
+    /// 免点击调试入口：开启 `debugOpenCache` 时自动进入缓存管理页。
+    @ViewBuilder
+    private var debugOpenCacheLink: some View {
+        if UserDefaults.standard.bool(forKey: "debugOpenCache") {
+            NavigationLink("", isActive: .constant(true)) {
+                CacheManagementView()
+                    .environmentObject(appSettings)
             }
             .hidden()
         }

@@ -364,6 +364,13 @@ actor ComicImageLoader {
     private nonisolated func readDisk(chapterKey: String, url: String) -> UIImage? {
         let file = diskURL(chapterKey: chapterKey, url: url)
         guard let data = try? Data(contentsOf: file) else { return nil }
+        // 刷新「最后访问时间」，让缓存过期按**最后访问**而不是创建时间算。
+        //
+        // 不刷新的话，连载追更的书三个月前建的文件会被当成过期删掉 ——
+        // 用户明明每周都在读。只更新 mtime，不重写内容，开销可忽略。
+        // 失败忽略：访问时间刷新不了不影响读图，最坏只是提前过期。
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()], ofItemAtPath: file.path)
         return UIImage(data: data)
     }
 

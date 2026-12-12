@@ -186,7 +186,11 @@ final class BookSourceImageLoader {
     }
 
     private func readDisk(key: String) -> UIImage? {
-        guard let data = try? Data(contentsOf: diskURL(for: key)) else { return nil }
+        let url = diskURL(for: key)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        // 刷新最后访问时间：缓存过期按最后访问算，避免常看的封面被误删。
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()], ofItemAtPath: url.path)
         return UIImage(data: data)
     }
 
