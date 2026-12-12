@@ -392,6 +392,25 @@ final class ComicReaderViewModel: ObservableObject {
         saveProgress(immediate: true)
     }
 
+    /// 纵向模式滚到章末时自动进入下一话。
+    ///
+    /// 条漫是连续往下读的，滚到底再让用户去找「下一话」按钮是多余的打断。
+    /// 用 `isAutoAdvancing` 挡住重入：滚动到底会连续触发多次 onAppear，
+    /// 不设闸门会一次性跳好几话。
+    func autoAdvanceToNextChapterIfNeeded() async {
+        guard hasNextChapter, !isAutoAdvancing else { return }
+        isAutoAdvancing = true
+        defer { isAutoAdvancing = false }
+        await goToNextChapter()
+    }
+
+    /// 自动续章进行中（防止重复触发）。
+    ///
+    /// 用 `@Published` 而不是普通属性：视图的 `onChange(of: vm.currentImage)`
+    /// 里要读它来决定「这次归零是自动续章导致的，不要 scrollTo」，
+    /// 普通属性变更不会触发视图更新，可能读到过期值。
+    @Published private(set) var isAutoAdvancing = false
+
     /// 分页容器翻到某张图（TabView 选中项变化时调用）。
     ///
     /// 与 `turnPage` 的区别：这里已经是目标页，只负责记录与落盘；

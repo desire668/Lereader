@@ -165,7 +165,58 @@ struct RemoteShelfDetailView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
             }
+
+            // 类型兜底：自动识别不准时，用户可在此把这本书按小说 / 漫画打开。
+            // 直接跟着简介放在同一张卡里，避免为一个小开关再开一张卡片。
+            Divider().opacity(0.5)
+            displayKindRow
         }
+    }
+
+    /// 手动指定这本书按文本还是漫画显示。
+    ///
+    /// 兜底入口：识别算法判错时用户能自己纠正，且改动会写回书源级覆盖
+    /// （同一书源的其他书一起生效），不必逐本设置。
+    private var displayKindRow: some View {
+        HStack(spacing: 10) {
+            Text("显示为")
+                .font(.system(size: 13))
+
+            Spacer(minLength: 8)
+
+            Picker("", selection: displayKindBinding) {
+                ForEach(BookContentKindOverride.allCases, id: \.self) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 210)
+        }
+    }
+
+    /// 读写书源级的手动覆盖。
+    ///
+    /// 书源已被删除时退化为「只读」：没有书源对象就无处落库，
+    /// 此时显示当前判定结果并禁用选择器，避免用户以为设置成功了。
+    private var displayKindBinding: Binding<BookContentKindOverride> {
+        Binding(
+            get: {
+                guard let source = currentSource else { return .auto }
+                return BookSourceContentKindStore.shared.record(for: source).override
+            },
+            set: { newValue in
+                guard let source = currentSource else { return }
+                BookSourceContentKindStore.shared.setOverride(newValue, for: source)
+                // 类型变了要同步书架里这本书的 isComic，否则打开时还走旧阅读器。
+                let kind = BookSourceContentKindStore.shared.kind(of: source)
+                RemoteShelfService.syncComicFlag(for: source, kind: kind, context: context)
+            }
+        )
+    }
+
+    /// 这本书当前对应的书源对象。
+    private var currentSource: BookSource? {
+        link?.source(in: BookSourceStore.shared.sources)
     }
 
     private var intro: String? {

@@ -146,6 +146,11 @@ struct LibraryView: View {
                    }) {
                     selectedBook = comic
                 }
+                // 免点击调试入口：打开第一本远程书的详情页，用于验证类型兜底控件。
+                if UserDefaults.standard.bool(forKey: "debugOpenRemoteDetail"),
+                   let remote = books.first(where: { $0.isRemote }) {
+                    detailBook = remote
+                }
                 #endif
             }
             .onChange(of: openCenter.pending.count) { _, _ in

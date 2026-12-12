@@ -293,6 +293,14 @@ struct ComicVerticalReader: View {
                             }
                     }
                     chapterFooter
+                        .onAppear {
+                            // 条漫滚到章末即自动进入下一话，不用再点按钮。
+                            // 只在「已经滚到过本章最后一张图」时触发：
+                            // LazyVStack 首次布局时 footer 可能先于图片出现，
+                            // 不加这个条件会一进章就跳到下一话。
+                            guard visibleIndex >= vm.imageURLs.count - 1 else { return }
+                            Task { await vm.autoAdvanceToNextChapterIfNeeded() }
+                        }
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -319,6 +327,10 @@ struct ComicVerticalReader: View {
                 // 不能无条件 scrollTo：用户自己滚动时 `updateVerticalProgress`
                 // 会回写 currentImage，此时 visibleIndex 已同步更新，两者相等，
                 // 这里直接 return，避免「滚动 → 回写 → 再滚回去」的抖动。
+                //
+                // 自动续章期间也要跳过：切章会把 currentImage 归零，
+                // 此时若 scrollTo(0) 会与「切章回章首」的滚动互相打断。
+                guard !vm.isAutoAdvancing else { return }
                 guard newValue != visibleIndex else { return }
                 visibleIndex = newValue
                 DispatchQueue.main.async {
@@ -334,21 +346,18 @@ struct ComicVerticalReader: View {
         return Double(index) / Double(vm.imageURLs.count - 1)
     }
 
-    /// 章末：直接给「下一章」入口，读完长图不用再叫出工具栏。
+    /// 章末：有下一话时自动续章，这里只显示加载状态；没有下一话才给结束提示。
+    ///
+    /// 原来是「下一话」按钮，但条漫滚到底会自动续章，按钮已无意义，
+    /// 留着反而让用户以为要手动点。
     private var chapterFooter: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             if vm.hasNextChapter {
-                Button {
-                    Task { await vm.goToNextChapter() }
-                } label: {
-                    Text("下一话")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 28)
-                        .padding(.vertical, 11)
-                        .background(.white.opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.plain)
+                ProgressView()
+                    .tint(.white.opacity(0.7))
+                Text("正在加载下一话…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.55))
             } else {
                 Text("已经是最后一话")
                     .font(.system(size: 12))
@@ -397,7 +406,14 @@ struct ComicPagedReader: View {
         .scrollPosition(id: $scrolledID)
         .scrollIndicators(.hidden)
         .onChange(of: scrolledID) { _, newValue in
-            guard let newValue, newValue != vm.currentImage else { return }
+            guard let newValue else { return }
+            // 尾部哨兵页（索引 == 图片数）：用户滑过最后一张，自动进下一话。
+            if newValue >= vm.imageURLs.count {
+                scrolledID = vm.currentImage
+                Task { await vm.autoAdvanceToNextChapterIfNeeded() }
+                return
+            }
+            guard newValue != vm.currentImage else { return }
             Task { await vm.setImage(newValue) }
         }
         .onChange(of: vm.currentImage) { _, newValue in
@@ -422,6 +438,20 @@ struct ComicPagedReader: View {
                 // 每页必须占满一个视口，paging 才会一次停一页。
                 .frame(width: size.width, height: size.height)
                 .id(index)
+        }
+
+        // 尾部哨兵：让「滑过最后一张」成为一个可停靠的页位，
+        // 停上去即触发自动续章。没有它，paging 到最后一张就停住，
+        // 用户必须再点一次按钮才能继续。
+        if vm.hasNextChapter {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在加载下一话…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            .frame(width: size.width, height: size.height)
+            .id(vm.imageURLs.count)
         }
     }
 }
