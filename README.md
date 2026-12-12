@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/platform-iOS%2017.0%2B-lightgrey" alt="iOS 17.0+">
   <img src="https://img.shields.io/badge/Swift-5.0-orange" alt="Swift 5.0">
   <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20TextKit%202-blue" alt="SwiftUI + TextKit 2">
-  <img src="https://img.shields.io/badge/version-1.0.8-green" alt="1.0.8">
+  <img src="https://img.shields.io/badge/version-1.1.1-green" alt="1.1.1">
   <img src="https://github.com/desire668/Lereader/actions/workflows/release.yml/badge.svg" alt="Build Unsigned IPA">
 </p>
 
@@ -49,8 +49,18 @@
 **在线书源**
 
 - 导入阅读 3.0（Legado）规则书源，逐源搜索、换源阅读
+- 搜索页：固定顶部搜索框、搜索历史（最近优先、去重、上限 50 条）、半屏搜索设置（搜索全部书源 / 置顶站点类型 / 精确搜索），设置改完即记忆
+- 发现页只列出「已启用 + 有阅读链路 + 配置了 `exploreUrl`」的书源；书源管理页展示全部已导入书源与真实启用状态
+- 网页上下文 `@webjs:`：按书源隔离的 WKWebView 池，页面内可用 `java.ajax` 等兼容接口
+- 通用目录分页：`nextTocUrl` 的地址 / 模板 / JS / POST 形态，跨页合并去重保序
 - 章节正文两级缓存（磁盘 + 内存），预缓存后续章节并预热排版，翻章即时显示
 - 高级设置：搜索 / 目录 / 正文请求并发数与超时时间、章节预缓存数量与并发，全部即时生效
+
+**漫画**
+
+- 漫画书源（`bookSourceType = 2`）：搜索、详情、目录、图片正文与漫画阅读器
+- 阅读器支持左右翻页 / 上下滚动、单击显隐工具栏、图片单击预览，右上角封面展开设置面板
+- 图片请求走独立会话，不会把书源 Cookie 带到图片 CDN
 
 **排版**
 
@@ -128,29 +138,34 @@ xcodebuild -project SwiftRead.xcodeproj -scheme SwiftRead \
 仓库内置 GitHub Actions 工作流（`.github/workflows/release.yml`）：推送 `v*` 形式的 tag 时，会在 macOS runner 上以 `CODE_SIGNING_ALLOWED=NO` 编译 Release 版本，把 `.app` 打成未签名 `.ipa` 并作为 Release 附件发布；也可以在 Actions 页面手动触发，仅下载构建产物。
 
 ```bash
-git tag v1.0.8
-git push origin v1.0.8
+git tag v1.1.1
+git push origin v1.1.1
 ```
 
-产物名为 `Lereader-1.0.8-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
+产物名为 `Lereader-1.1.1-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
 
 ## 版本
 
-当前版本 **1.0.8**（`MARKETING_VERSION = 1.0.8`，`CURRENT_PROJECT_VERSION = 9`）。
+当前版本 **1.1.1**（`MARKETING_VERSION = 1.1.1`，`CURRENT_PROJECT_VERSION = 13`）。
 
-v1.0.8：
+v1.1.1：
 
-- 仿真翻页升级为系统 `UIPageViewController.pageCurl`：真实纸张卷曲、动态光影、正反面，手指拖动实时跟手，松手按距离与速度完成或回弹
-- 单击翻页播放完整卷曲动画，页码以阅读状态为唯一事实源；手势翻页完成后原子提交，取消翻页不改页码与进度
-- 关闭 pageCurl 内置的「点按半屏翻页」识别器，九宫格翻页区域配置完全生效（左中设成下一页即翻下一页）
-- 正文交互优先级：插图点击只开预览不翻页，长按选文、复制菜单、工具栏按钮互不干扰
-- 兼容 TXT / EPUB / 远程书籍与全部排版设置，其他翻页模式不受影响
+- 漫画书源：`bookSourceType = 2` 的搜索、详情、目录、图片正文与漫画阅读器（左右翻页 / 上下滚动、图片预览、封面展开设置面板）
+- `@webjs:` 网页上下文：WKWebView 池化、页面 `java.*` 垫片、`java.ajax` 同步回放、Cookie 只在书源主域内同步，小说与漫画共用
+- 通用目录分页：地址 / 模板 / JS / POST 分页，跨页去重保序、倒序目录、空页终止与取消
+- 规则引擎补齐：`{{...}}` 内联模板、逐项 `@js` 的 result 语义、CSS `:not()` 与 `~`
+- 搜索页重构：搜索历史、固定顶部搜索框、半屏搜索设置（全部书源 / 置顶站点类型 / 精确搜索）
+- 书源管理「已启用」按真实状态统计；发现页只列真正配置了 `exploreUrl` 的书源
 
-主要更新（v1.0.2 → v1.0.7）：
+v1.1.0：
+
+- 书源正文链路修复：整站 429、卷标题被当成章节、提示文案被当成正文、旧失败缓存挡住重试、发现页封面溢出
+
+主要更新（v1.0.2 → v1.1.0）：
 
 - 在线书源：书源导入与搜索、换源阅读、章节预缓存与排版预热
 - 高级设置：搜索 / 目录 / 正文并发与超时、章节预缓存策略
-- 全屏九宫格点击翻页区域（阅读设置 → 交互 → 翻页区域）
+- 仿真翻页（`UIPageViewController.pageCurl`）与全屏九宫格点击翻页区域
 - 阅读页目录按正文缓存状态灰显
 - 替换净化性能优化与缓存管理增强
 
