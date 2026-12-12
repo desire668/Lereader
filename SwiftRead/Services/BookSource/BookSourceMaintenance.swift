@@ -187,9 +187,9 @@ enum BookSourceMaintenance {
             return hit.value
         }
         var result = BookSourceCapabilities()
-        let exploreRule = source.ruleDictionary("ruleExplore")
-        result.hasExplore = !source.exploreURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !(exploreRule["bookList"] ?? "").isEmpty
+        // 与管理页「可浏览发现」标签、发现页过滤共用同一判定：
+        // 没有发现地址就无法浏览发现，`ruleExplore.bookList` 不能单独构成入口。
+        result.hasExplore = source.hasExploreEntry
         let searchRule = source.ruleDictionary("ruleSearch")
         result.hasSearch = !source.searchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !(searchRule["bookList"] ?? "").isEmpty

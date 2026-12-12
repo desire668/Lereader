@@ -42,6 +42,16 @@ struct BookSource: Identifiable, Codable, Hashable, Sendable {
     /// 避免两处各写一份 `type == 0 || type == 2` 再次走偏。
     var supportsDiscovery: Bool { type == 0 || type == 2 }
 
+    /// 书源是否真的提供了「发现」入口（`exploreUrl` 非空）。
+    ///
+    /// 只认地址：阅读 3.0 的发现地址来自 `exploreUrl`，`ruleExplore` 里的
+    /// `bookList` 只是列表解析规则，没有地址就无法发起发现请求。
+    /// 仅按类型放行会把不具备发现能力的书源塞进发现页，点进去必然失败，
+    /// 所以发现页与管理页标签共用这一处判定。
+    var hasExploreEntry: Bool {
+        !exploreURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var displayGroup: String {
         let g = group.trimmingCharacters(in: .whitespacesAndNewlines)
         return g.isEmpty ? "未分组" : g

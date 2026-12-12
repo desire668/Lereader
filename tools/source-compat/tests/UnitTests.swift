@@ -712,9 +712,11 @@ struct UnitTests {
             return (try? JSONSerialization.data(withJSONObject: dict)) ?? Data()
         }
 
-        func sampleSource(name: String, url: String, enabled: Bool = true) -> BookSource {
+        func sampleSource(name: String, url: String, enabled: Bool = true,
+                          exploreURL: String? = nil) -> BookSource {
             BookSource(id: UUID(), name: name, group: "测试组", sourceURL: url, type: 0,
-                       enabled: enabled, enabledExplore: true, exploreURL: "",
+                       enabled: enabled, enabledExplore: true,
+                       exploreURL: exploreURL ?? (url + "/explore"),
                        searchURL: "https://demo.example/search?q={{key}}", header: "",
                        comment: "", weight: 0, lastUpdateTime: 0, importedAt: Date(),
                        collectionName: nil, rawJSON: sampleRaw(name: name, url: url))
@@ -2433,9 +2435,10 @@ struct UnitTests {
 
         func discoverSource(_ name: String, url: String, group: String = "",
                             comment: String = "", enabled: Bool = true,
-                            type: Int = 0) -> BookSource {
+                            type: Int = 0, exploreURL: String? = nil) -> BookSource {
             BookSource(id: UUID(), name: name, group: group, sourceURL: url, type: type,
-                       enabled: enabled, enabledExplore: true, exploreURL: "",
+                       enabled: enabled, enabledExplore: true,
+                       exploreURL: exploreURL ?? (url + "/explore"),
                        searchURL: "https://demo.example/search?q={{key}}", header: "",
                        comment: comment, weight: 0, lastUpdateTime: 0,
                        importedAt: Date(), collectionName: nil,
@@ -6248,12 +6251,19 @@ struct UnitTests {
         // 复现用户数据形态：13 个书源，4 个文本源 + 9 个漫画源。
         // 全部走真实链路：JSON 解析 → 导入落库 → 磁盘文件 → 重新加载。
         func m19JSON(_ specs: [(name: String, url: String, type: Int, enabled: Bool?)],
-                     collection: String? = nil) -> Data {
+                     collection: String? = nil,
+                     missingExplore: Set<String> = []) -> Data {
             var array: [[String: Any]] = []
             for spec in specs {
                 var dict: [String: Any] = ["bookSourceName": spec.name,
                                            "bookSourceUrl": spec.url,
-                                           "bookSourceType": spec.type]
+                                           "bookSourceType": spec.type,
+                                           "searchUrl": spec.url + "/search?q={{key}}"]
+                // 阅读 3.0 的发现入口是 exploreUrl：没有它的书源（如「七七漫画」
+                // 「tibiu 漫画」）只有搜索能力，发现页不显示。
+                if !missingExplore.contains(spec.name) {
+                    dict["exploreUrl"] = spec.url + "/explore"
+                }
                 if let enabled = spec.enabled { dict["enabled"] = enabled }
                 array.append(dict)
             }
@@ -6305,6 +6315,48 @@ struct UnitTests {
             check("重启后仍为 13 个", result.count > 4 ? result[4] : "", "13")
             check("重启后已启用仍为 13", result.count > 5 ? result[5] : "", "13")
             check("13 个标识互不重复", result.count > 6 ? result[6] : "", "13")
+        }
+
+        // 28a2. 只有搜索能力、没有发现地址的书源（真实数据里的「七七漫画」「tibiu 漫画」）：
+        //       仍算已导入 / 已启用、仍可搜索，但发现页不显示，能力标签也不标「可浏览发现」。
+        do {
+            let dir = m19Directory("a2")
+            let missing: Set<String> = ["漫画源7", "漫画源8"]
+            let data = m19JSON(m19Specs(textCount: 4, comicCount: 9), missingExplore: missing)
+            let values = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let importer = BookSourceImporter(store: store)
+                guard let preview = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                    return ["parse-failed"]
+                }
+                _ = importer.commit(preview: preview,
+                                    selected: Set(preview.sources.map(\.id)),
+                                    policy: .skip)
+                let catalog = DiscoverSourceCatalog.visibleSources(all: store.discoverableSources,
+                                                                   query: "",
+                                                                   pinnedKeys: [])
+                let hidden = store.sources.filter { missing.contains($0.name) }
+                let hiddenInCatalog = catalog.contains { visible in
+                    hidden.contains { $0.id == visible.id }
+                }
+                // 漫画源走 canSearchAny（canSearch 是文本源专用）。
+                let hiddenSearchable = hidden.allSatisfy { BookSourceMaintenance.canSearchAny($0) }
+                let hiddenNotDiscoverable = hidden.allSatisfy {
+                    !BookSourceMaintenance.capabilities(of: $0).hasExplore
+                }
+                return ["\(store.sources.count)", "\(store.enabledCount)",
+                        "\(store.discoverableSources.count)", "\(catalog.count)",
+                        "\(hiddenInCatalog)", "\(hidden.count)",
+                        "\(hiddenSearchable)", "\(hiddenNotDiscoverable)"]
+            }
+            check("无发现地址：管理页仍 13 个", values.count > 0 ? values[0] : "", "13")
+            check("无发现地址：仍计入已启用", values.count > 1 ? values[1] : "", "13")
+            check("无发现地址：发现页 11 个", values.count > 2 ? values[2] : "", "11")
+            check("无发现地址：发现目录 11 个", values.count > 3 ? values[3] : "", "11")
+            check("无发现地址：不出现在发现列表", values.count > 4 ? values[4] : "", "false")
+            check("无发现地址：两个源都在管理页", values.count > 5 ? values[5] : "", "2")
+            check("无发现地址：仍可搜索", values.count > 6 ? values[6] : "", "true")
+            check("无发现地址：能力标签不标可发现", values.count > 7 ? values[7] : "", "true")
         }
 
         // 28b. 启用状态混合：管理页始终 13，发现页只跟启用数一致

@@ -42,13 +42,16 @@ final class BookSourceStore: ObservableObject {
     /// （历史上音频源、漫画源都因为这里多做了一次类型过滤而踩过同一个坑）。
     var enabledCount: Int { sources.lazy.filter(\.enabled).count }
 
-    /// 可用于「发现 / 搜索 / 阅读」的已启用书源（= 发现页数据源）。
+    /// 发现页数据源：**已启用 + 类型可读 + 真的有发现地址**。
     ///
-    /// 只排除两类：未启用的，以及没有阅读链路的类型（音频 1 / 视频 4）。
-    /// 它们仍然是「已启用」，会出现在书源管理页并计入 `enabledCount`，
-    /// 只是不进入发现页。
+    /// 三个条件缺一不可，且与管理页每条书源的「可浏览发现」标签同源：
+    /// - 未启用的不出现（产品规则：发现页只看启用）；
+    /// - 音频 1 / 视频 4 没有播放链路；
+    /// - `exploreUrl` 为空的书源（如只有搜索规则的站点）根本无法浏览发现，
+    ///   列进去点开就是错误页。
+    /// 后两类仍算「已启用」，会出现在书源管理页并计入 `enabledCount`。
     var discoverableSources: [BookSource] {
-        sources.filter { $0.enabled && $0.supportsDiscovery }
+        sources.filter { $0.enabled && $0.supportsDiscovery && $0.hasExploreEntry }
     }
 
     var discoverableCount: Int { discoverableSources.count }
