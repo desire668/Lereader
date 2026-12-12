@@ -5,8 +5,9 @@ import SwiftUI
 /// 这里只负责「选哪个书源」：搜索过滤、置顶排序、长按菜单。
 /// 书源内部的分类与书籍在 `SourceBrowseView`，两者状态互不影响。
 ///
-/// 展示范围严格限定为 `BookSourceStore.enabledSources`：禁用的、非文本的书源
-/// 在入口就被排除，搜索、菜单、分类页、单源搜索都不会再看到它们。
+/// 展示范围严格限定为 `BookSourceStore.discoverableSources`：禁用的、没有阅读链路的
+/// 书源在入口就被排除，搜索、菜单、分类页、单源搜索都不会再看到它们。
+/// 发现页与书源管理页读同一份持久化数据，启用状态一变就立即生效。
 struct DiscoverView: View {
     @EnvironmentObject private var appSettings: AppSettings
     @StateObject private var store = BookSourceStore.shared
@@ -18,10 +19,11 @@ struct DiscoverView: View {
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
 
-    private var enabledSources: [BookSource] { store.enabledSources }
+    /// 发现页数据源：与 `BookSourceStore` 同一份持久化数据派生，不使用快照或独立缓存。
+    private var discoverableSources: [BookSource] { store.discoverableSources }
 
     private var visibleSources: [BookSource] {
-        DiscoverSourceCatalog.visibleSources(all: store.sources,
+        DiscoverSourceCatalog.visibleSources(all: discoverableSources,
                                              query: query,
                                              pinnedKeys: pinnedKeys)
     }
@@ -33,7 +35,7 @@ struct DiscoverView: View {
 
                 VStack(spacing: 0) {
                     searchField
-                    if enabledSources.isEmpty {
+                    if discoverableSources.isEmpty {
                         noSourceState
                     } else if visibleSources.isEmpty {
                         noMatchState

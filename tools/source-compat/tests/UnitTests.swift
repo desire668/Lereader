@@ -780,12 +780,12 @@ struct UnitTests {
 
             // 启用状态需要真正影响候选集合。
             store.setEnabled(false, for: originalID)
-            check("停用后不在启用集合", "\(store.enabledSources.contains { $0.id == originalID })", "false")
+            check("停用后不在启用集合", "\(store.discoverableSources.contains { $0.id == originalID })", "false")
             let disabledSource = store.source(id: originalID)
             check("停用源不进搜索候选",
                   "\(disabledSource.map { BookSourceMaintenance.canSearch($0) } ?? true)", "false")
             store.setEnabled(true, for: originalID)
-            check("重新启用回到候选", "\(store.enabledSources.contains { $0.id == originalID })", "true")
+            check("重新启用回到候选", "\(store.discoverableSources.contains { $0.id == originalID })", "true")
 
             // 编辑校验：重名地址必须拒绝，纯校验不能改动数据。
             let beforeJSON = store.source(id: originalID)?.rawJSON
@@ -6242,6 +6242,331 @@ struct UnitTests {
             check("重复释放不崩溃", tornDown, "false-true")
         }
         #endif
+
+
+        // ===== 28. 书源数量 / 启用状态 / 发现页一致性（M19）=====
+        // 复现用户数据形态：13 个书源，4 个文本源 + 9 个漫画源。
+        // 全部走真实链路：JSON 解析 → 导入落库 → 磁盘文件 → 重新加载。
+        func m19JSON(_ specs: [(name: String, url: String, type: Int, enabled: Bool?)],
+                     collection: String? = nil) -> Data {
+            var array: [[String: Any]] = []
+            for spec in specs {
+                var dict: [String: Any] = ["bookSourceName": spec.name,
+                                           "bookSourceUrl": spec.url,
+                                           "bookSourceType": spec.type]
+                if let enabled = spec.enabled { dict["enabled"] = enabled }
+                array.append(dict)
+            }
+            let root: Any = collection.map { ["name": $0, "sources": array] } ?? array
+            return (try? JSONSerialization.data(withJSONObject: root)) ?? Data()
+        }
+        func m19Specs(textCount: Int, comicCount: Int, enabled: Bool? = nil) -> [(name: String, url: String, type: Int, enabled: Bool?)] {
+            var specs: [(name: String, url: String, type: Int, enabled: Bool?)] = []
+            for index in 0..<textCount {
+                specs.append((name: "文本源\(index)", url: "https://m19-text-\(index).example", type: 0, enabled: enabled))
+            }
+            for index in 0..<comicCount {
+                specs.append((name: "漫画源\(index)", url: "https://m19-comic-\(index).example", type: 2, enabled: enabled))
+            }
+            return specs
+        }
+        func m19Directory(_ tag: String) -> URL {
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("bs-m19-\(tag)-\(UUID().uuidString)", isDirectory: true)
+        }
+
+        // 28a. 导入 13 个（4 文本 + 9 漫画）：持久化、管理页、发现页必须都是 13
+        do {
+            let dir = m19Directory("a")
+            let data = m19JSON(m19Specs(textCount: 4, comicCount: 9))
+            let result = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let importer = BookSourceImporter(store: store)
+                guard let preview = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                    return ["parse-failed"]
+                }
+                let outcome = importer.commit(preview: preview,
+                                              selected: Set(preview.sources.map(\.id)),
+                                              policy: .skip)
+                store.flush()
+                let reloaded = BookSourceStore(directory: dir)
+                return ["\(outcome.added)",
+                        "\(store.sources.count)",
+                        "\(store.enabledCount)",
+                        "\(store.discoverableSources.count)",
+                        "\(reloaded.sources.count)",
+                        "\(reloaded.enabledCount)",
+                        "\(Set(store.sources.map(\.id)).count)"]
+            }
+            check("13 个全部新增", result.first ?? "", "13")
+            check("管理页数据源 13 个", result.count > 1 ? result[1] : "", "13")
+            check("已启用统计 13", result.count > 2 ? result[2] : "", "13")
+            check("发现页数据源 13", result.count > 3 ? result[3] : "", "13")
+            check("重启后仍为 13 个", result.count > 4 ? result[4] : "", "13")
+            check("重启后已启用仍为 13", result.count > 5 ? result[5] : "", "13")
+            check("13 个标识互不重复", result.count > 6 ? result[6] : "", "13")
+        }
+
+        // 28b. 启用状态混合：管理页始终 13，发现页只跟启用数一致
+        do {
+            func m19Scenario(_ tag: String, enabledCount target: Int) async -> [String] {
+                let dir = m19Directory(tag)
+                let data = m19JSON(m19Specs(textCount: 4, comicCount: 9))
+                return await MainActor.run { () -> [String] in
+                    let store = BookSourceStore(directory: dir)
+                    let importer = BookSourceImporter(store: store)
+                    guard let preview = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                        return ["parse-failed"]
+                    }
+                    importer.commit(preview: preview,
+                                    selected: Set(preview.sources.map(\.id)),
+                                    policy: .skip)
+                    if target != 13 {
+                        let keep = Set(store.sources.prefix(target).map(\.id))
+                        let drop = Set(store.sources.map(\.id)).subtracting(keep)
+                        store.setEnabled(false, for: drop)
+                        store.setEnabled(true, for: keep)
+                    }
+                    let catalog = DiscoverSourceCatalog.visibleSources(all: store.sources,
+                                                                       query: "",
+                                                                       pinnedKeys: [])
+                    return ["\(store.sources.count)", "\(store.enabledCount)", "\(store.discoverableSources.count)",
+                            "\(catalog.count)"]
+                }
+            }
+            let allOn = await m19Scenario("b13", enabledCount: 13)
+            check("全部启用：管理页 13", allOn.count > 0 ? allOn[0] : "", "13")
+            check("全部启用：已启用 13", allOn.count > 1 ? allOn[1] : "", "13")
+            check("全部启用：发现页 13", allOn.count > 3 ? allOn[3] : "", "13")
+
+            let allOff = await m19Scenario("b0", enabledCount: 0)
+            check("全部禁用：管理页仍 13", allOff.count > 0 ? allOff[0] : "", "13")
+            check("全部禁用：已启用 0", allOff.count > 1 ? allOff[1] : "", "0")
+            check("全部禁用：发现页 0", allOff.count > 3 ? allOff[3] : "", "0")
+
+            let fourOn = await m19Scenario("b4", enabledCount: 4)
+            check("启用 4 个：管理页仍 13", fourOn.count > 0 ? fourOn[0] : "", "13")
+            check("启用 4 个：已启用 4", fourOn.count > 1 ? fourOn[1] : "", "4")
+            check("启用 4 个：发现页 4", fourOn.count > 3 ? fourOn[3] : "", "4")
+
+            let nineOn = await m19Scenario("b9", enabledCount: 9)
+            check("启用 9 个：管理页仍 13", nineOn.count > 0 ? nineOn[0] : "", "13")
+            check("启用 9 个：已启用 9", nineOn.count > 1 ? nineOn[1] : "", "9")
+            check("启用 9 个：发现页 9", nineOn.count > 3 ? nineOn[3] : "", "9")
+        }
+
+        // 28c. 动态切换：开关一变，统计与发现页同时变化（无需重启）
+        do {
+            let dir = m19Directory("c")
+            let data = m19JSON(m19Specs(textCount: 4, comicCount: 9))
+            let result = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let importer = BookSourceImporter(store: store)
+                guard let preview = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                    return ["parse-failed"]
+                }
+                importer.commit(preview: preview,
+                                selected: Set(preview.sources.map(\.id)),
+                                policy: .skip)
+                let keep = Set(store.sources.prefix(4).map(\.id))
+                store.setEnabled(false, for: Set(store.sources.map(\.id)).subtracting(keep))
+
+                var states: [String] = []
+                states.append("\(store.enabledCount)-\(store.discoverableSources.count)")
+
+                guard let disabled = store.sources.first(where: { !$0.enabled }) else { return states }
+                store.setEnabled(true, for: disabled.id)
+                states.append("\(store.enabledCount)-\(store.discoverableSources.count)")
+                states.append("\(store.discoverableSources.contains { $0.id == disabled.id })")
+
+                store.setEnabled(false, for: disabled.id)
+                states.append("\(store.enabledCount)-\(store.discoverableSources.count)")
+                states.append("\(store.discoverableSources.contains { $0.id == disabled.id })")
+                return states
+            }
+            check("切换前 4/4", result.count > 0 ? result[0] : "", "4-4")
+            check("启用一个后 5/5", result.count > 1 ? result[1] : "", "5-5")
+            check("启用后立即出现在发现页", result.count > 2 ? result[2] : "", "true")
+            check("禁用一个后回到 4/4", result.count > 3 ? result[3] : "", "4-4")
+            check("禁用后立即从发现页移除", result.count > 4 ? result[4] : "", "false")
+        }
+
+        // 28d. 持久化：改状态 → 写盘 → 重新加载，数量与每个开关都不变
+        do {
+            let dir = m19Directory("d")
+            let data = m19JSON(m19Specs(textCount: 4, comicCount: 9))
+            let result = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let importer = BookSourceImporter(store: store)
+                guard let preview = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                    return ["parse-failed"]
+                }
+                importer.commit(preview: preview,
+                                selected: Set(preview.sources.map(\.id)),
+                                policy: .skip)
+                let enableIDs = Set(store.sources.prefix(9).map(\.id))
+                store.setEnabled(false, for: Set(store.sources.map(\.id)).subtracting(enableIDs))
+                store.flush()
+
+                let reloaded = BookSourceStore(directory: dir)
+                let sameEnabled = Set(reloaded.sources.filter(\.enabled).map(\.dedupeKey))
+                    == Set(store.sources.filter(\.enabled).map(\.dedupeKey))
+                return ["\(reloaded.sources.count)", "\(reloaded.enabledCount)", "\(sameEnabled)"]
+            }
+            check("重启后数量不变", result.count > 0 ? result[0] : "", "13")
+            check("重启后启用数不变", result.count > 1 ? result[1] : "", "9")
+            check("重启后逐个开关状态不变", result.count > 2 ? result[2] : "", "true")
+        }
+
+        // 28e. 重复导入：不重复生成、不误删、不重置启用状态
+        do {
+            let dir = m19Directory("e")
+            let data = m19JSON(m19Specs(textCount: 4, comicCount: 9))
+            let result = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let importer = BookSourceImporter(store: store)
+                guard let preview = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                    return ["parse-failed"]
+                }
+                importer.commit(preview: preview,
+                                selected: Set(preview.sources.map(\.id)),
+                                policy: .skip)
+                guard let target = store.sources.first else { return ["no-source"] }
+                store.setEnabled(false, for: target.id)
+                let targetKey = target.dedupeKey
+                let targetID = target.id
+
+                guard let again = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                    return ["parse-failed"]
+                }
+                let skipOutcome = importer.commit(preview: again,
+                                                  selected: Set(again.sources.map(\.id)),
+                                                  policy: .skip)
+
+                guard let third = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                    return ["parse-failed"]
+                }
+                let overwriteOutcome = importer.commit(preview: third,
+                                                       selected: Set(third.sources.map(\.id)),
+                                                       policy: .overwrite)
+                let after = store.sources.first { $0.dedupeKey == targetKey }
+                return ["\(store.sources.count)",
+                        "\(skipOutcome.added)",
+                        "\(overwriteOutcome.replaced)",
+                        "\(after?.enabled ?? true)",
+                        "\(after?.id == targetID)"]
+            }
+            check("重复导入不增加数量", result.count > 0 ? result[0] : "", "13")
+            check("重复导入全部跳过", result.count > 1 ? result[1] : "", "0")
+            check("覆盖导入命中 13 条", result.count > 2 ? result[2] : "", "13")
+            check("覆盖不重置启用状态", result.count > 3 ? result[3] : "", "false")
+            check("覆盖保留书源标识", result.count > 4 ? result[4] : "", "true")
+        }
+
+        // 28f. 集合导入：内部书源全部展开保存，不同集合互不覆盖
+        do {
+            let dir = m19Directory("f")
+            let first = m19JSON([(name: "甲-1", url: "https://m19-a1.example", type: 0, enabled: nil),
+                                 (name: "甲-2", url: "https://m19-a2.example", type: 2, enabled: nil)],
+                                collection: "合辑甲")
+            let second = m19JSON([(name: "乙-1", url: "https://m19-b1.example", type: 0, enabled: nil)],
+                                 collection: "合辑乙")
+            let result = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let importer = BookSourceImporter(store: store)
+                guard let previewA = try? BookSourceParser.parse(data: first, origin: "甲.json"),
+                      let previewB = try? BookSourceParser.parse(data: second, origin: "乙.json") else {
+                    return ["parse-failed"]
+                }
+                let kindA = previewA.kind == .collection ? "collection" : "single"
+                let nameA = previewA.collectionName ?? ""
+                importer.commit(preview: previewA, selected: Set(previewA.sources.map(\.id)), policy: .skip)
+                importer.commit(preview: previewB, selected: Set(previewB.sources.map(\.id)), policy: .skip)
+
+                guard let previewA2 = try? BookSourceParser.parse(data: first, origin: "甲.json") else {
+                    return ["parse-failed"]
+                }
+                let again = importer.commit(preview: previewA2,
+                                            selected: Set(previewA2.sources.map(\.id)),
+                                            policy: .skip)
+                let collections = Set(store.sources.compactMap(\.collectionName)).sorted().joined(separator: ",")
+                return ["\(store.sources.count)", kindA, nameA, "\(again.added)", collections]
+            }
+            check("两个集合共 3 个书源全部展开保存", result.count > 0 ? result[0] : "", "3")
+            check("集合类型识别", result.count > 1 ? result[1] : "", "collection")
+            check("集合名保存", result.count > 2 ? result[2] : "", "合辑甲")
+            check("重复导入集合不重复创建", result.count > 3 ? result[3] : "", "0")
+            check("不同集合互不覆盖", result.count > 4 ? result[4] : "", "合辑乙,合辑甲")
+        }
+
+        // 28g. 无阅读链路的类型：计入「已启用」，但不进发现页
+        do {
+            let dir = m19Directory("g")
+            var specs = m19Specs(textCount: 11, comicCount: 2)
+            specs.append((name: "音频源", url: "https://m19-audio.example", type: 1, enabled: nil))
+            specs.append((name: "视频源", url: "https://m19-video.example", type: 4, enabled: nil))
+            let data = m19JSON(specs)
+            let result = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let importer = BookSourceImporter(store: store)
+                guard let preview = try? BookSourceParser.parse(data: data, origin: "15.json") else {
+                    return ["parse-failed"]
+                }
+                importer.commit(preview: preview, selected: Set(preview.sources.map(\.id)), policy: .skip)
+                let catalog = DiscoverSourceCatalog.visibleSources(all: store.sources, query: "", pinnedKeys: [])
+                return ["\(store.sources.count)", "\(store.enabledCount)", "\(store.discoverableCount)", "\(catalog.count)"]
+            }
+            check("15 个书源全部保存", result.count > 0 ? result[0] : "", "15")
+            check("已启用统计包含音频/视频", result.count > 1 ? result[1] : "", "15")
+            check("发现页只含文本与漫画", result.count > 2 ? result[2] : "", "13")
+            check("发现页过滤与仓库一致", result.count > 3 ? result[3] : "", "13")
+        }
+
+        // 28h. 搜索只过滤显示，不改变真实数量
+        do {
+            let dir = m19Directory("h")
+            let data = m19JSON(m19Specs(textCount: 4, comicCount: 9))
+            let result = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let importer = BookSourceImporter(store: store)
+                guard let preview = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                    return ["parse-failed"]
+                }
+                importer.commit(preview: preview, selected: Set(preview.sources.map(\.id)), policy: .skip)
+                let hit = DiscoverSourceCatalog.visibleSources(all: store.discoverableSources,
+                                                               query: "文本源1",
+                                                               pinnedKeys: [])
+                let miss = DiscoverSourceCatalog.visibleSources(all: store.discoverableSources,
+                                                                query: "不存在的关键词",
+                                                                pinnedKeys: [])
+                return ["\(hit.count)", "\(miss.count)", "\(store.sources.count)", "\(store.enabledCount)"]
+            }
+            check("搜索命中只影响显示", result.count > 0 ? result[0] : "", "1")
+            check("搜索无命中不删数据", result.count > 1 ? result[1] : "", "0")
+            check("搜索后总数不变", result.count > 2 ? result[2] : "", "13")
+            check("搜索后启用数不变", result.count > 3 ? result[3] : "", "13")
+        }
+
+        // 28i. 置顶不改变启用集合与数量
+        do {
+            let dir = m19Directory("i")
+            let data = m19JSON(m19Specs(textCount: 4, comicCount: 9))
+            let result = await MainActor.run { () -> [String] in
+                let store = BookSourceStore(directory: dir)
+                let importer = BookSourceImporter(store: store)
+                guard let preview = try? BookSourceParser.parse(data: data, origin: "13.json") else {
+                    return ["parse-failed"]
+                }
+                importer.commit(preview: preview, selected: Set(preview.sources.map(\.id)), policy: .skip)
+                guard let last = store.discoverableSources.last else { return ["no-source"] }
+                let ordered = DiscoverSourceCatalog.visibleSources(all: store.discoverableSources,
+                                                                   query: "",
+                                                                   pinnedKeys: [last.dedupeKey])
+                return ["\(ordered.count)", ordered.first?.id == last.id ? "true" : "false"]
+            }
+            check("置顶不改变书源数量", result.count > 0 ? result[0] : "", "13")
+            check("置顶项排第一位", result.count > 1 ? result[1] : "", "true")
+        }
 
         print("\n结果：\(passed) 通过，\(failed) 失败")
         exit(failed == 0 ? 0 : 1)

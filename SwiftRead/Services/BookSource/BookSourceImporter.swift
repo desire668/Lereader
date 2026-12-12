@@ -19,7 +19,12 @@ final class BookSourceImporter: ObservableObject {
         let message: String
     }
 
-    private init() {}
+    /// 落库目标。默认共享仓库；单测可注入临时目录的仓库，验证真实的导入→落盘链路。
+    private let store: BookSourceStore
+
+    init(store: BookSourceStore = .shared) {
+        self.store = store
+    }
 
     // MARK: - 入口
 
@@ -118,7 +123,7 @@ final class BookSourceImporter: ObservableObject {
             return
         }
         var duplicateNames: [String] = []
-        let existing = BookSourceStore.shared.existingKeys()
+        let existing = store.existingKeys()
         for item in parsed.sources where item.isUsable {
             let key = BookSourceMaintenance.key(url: item.sourceURL, name: item.name)
             if existing.contains(key) { duplicateNames.append(item.name) }
@@ -162,9 +167,9 @@ final class BookSourceImporter: ObservableObject {
                        collectionName: preview.kind == .collection ? preview.collectionName : nil,
                        rawJSON: item.rawJSON)
         }
-        let outcome = BookSourceStore.shared.apply(candidates: models,
-                                                   policy: policy,
-                                                   invalidCount: invalid)
+        let outcome = store.apply(candidates: models,
+                                  policy: policy,
+                                  invalidCount: invalid)
         self.preview = nil
         var message = outcome.summary
         if outcome.replaced > 0 {

@@ -35,21 +35,23 @@ final class BookSourceStore: ObservableObject {
 
     // MARK: - 查询
 
-    /// 可用于「发现 / 搜索 / 阅读」的已启用书源。
+    /// 管理页 / 设置页统计用：**所有** `enabled == true` 的独立书源数量。
     ///
-    /// 包含文本源（0）与漫画源（2）：漫画源的发现、搜索、目录、图片阅读链路
-    /// 与文本源完全独立，但入口必须出现在发现页，否则用户根本点不进去。
-    /// 音频源（1）暂不支持播放，仍然排除。
-    var enabledSources: [BookSource] {
-        sources.filter { $0.enabled && ($0.type == 0 || $0.type == 2) }
+    /// 刻意不按类型过滤。开关打开就该计入——否则会出现
+    /// 「列表里 13 个开关都开着，标题却写已启用 4」这种自相矛盾的界面
+    /// （历史上音频源、漫画源都因为这里多做了一次类型过滤而踩过同一个坑）。
+    var enabledCount: Int { sources.lazy.filter(\.enabled).count }
+
+    /// 可用于「发现 / 搜索 / 阅读」的已启用书源（= 发现页数据源）。
+    ///
+    /// 只排除两类：未启用的，以及没有阅读链路的类型（音频 1 / 视频 4）。
+    /// 它们仍然是「已启用」，会出现在书源管理页并计入 `enabledCount`，
+    /// 只是不进入发现页。
+    var discoverableSources: [BookSource] {
+        sources.filter { $0.enabled && $0.supportsDiscovery }
     }
 
-    /// 已启用的文本书源（小说链路专用，漫画源不参与）。
-    var enabledTextSources: [BookSource] {
-        sources.filter { $0.enabled && $0.type == 0 }
-    }
-
-    var enabledCount: Int { enabledSources.count }
+    var discoverableCount: Int { discoverableSources.count }
 
     func source(id: UUID) -> BookSource? {
         sources.first { $0.id == id }

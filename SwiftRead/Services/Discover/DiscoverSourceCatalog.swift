@@ -24,7 +24,7 @@ enum DiscoverSourceCatalog {
                                query: String,
                                pinnedKeys: [String]) -> [BookSource] {
         let filtered = sources
-            .filter { $0.enabled && ($0.type == 0 || $0.type == 2) }
+            .filter { $0.enabled && $0.supportsDiscovery }
             .filter { matches($0, query: query) }
         return order(filtered, pinnedKeys: pinnedKeys)
     }

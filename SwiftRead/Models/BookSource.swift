@@ -35,6 +35,13 @@ struct BookSource: Identifiable, Codable, Hashable, Sendable {
         return "name:" + name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    /// 是否属于「可在发现 / 搜索 / 阅读链路使用」的类型。
+    ///
+    /// 文本源（0）与漫画源（2）都支持；音频（1）与视频（4）当前没有播放链路。
+    /// 这条规则只定义一次，书源仓库与发现页过滤都引用它，
+    /// 避免两处各写一份 `type == 0 || type == 2` 再次走偏。
+    var supportsDiscovery: Bool { type == 0 || type == 2 }
+
     var displayGroup: String {
         let g = group.trimmingCharacters(in: .whitespacesAndNewlines)
         return g.isEmpty ? "未分组" : g

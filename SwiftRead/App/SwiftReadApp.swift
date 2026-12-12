@@ -31,6 +31,11 @@ struct SwiftReadApp: App {
                 // 不影响阅读中的请求（凭证在 Cookie 存储里，重进页面会自动重建）。
                 .onChange(of: scenePhase) { _, phase in
                     WebContextService.shared.handleScenePhase(Self.webPhase(phase))
+                    // 书源仓库的写入是异步落盘的：进后台时确认写完，
+                    // 避免「刚导入 13 个、切走就杀进程」丢掉最后一批书源。
+                    if phase == .background {
+                        BookSourceStore.shared.flush()
+                    }
                 }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
