@@ -29,7 +29,7 @@ cp "$ROOT/SwiftRead/Views/Search/GlobalSearchViewModel.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{ComicSourceKind,ComicImageListExtractor,ComicImageRequestPolicy,ComicContentService,TocPagination}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{LegadoCompat,XPathEngine,JsoupBridge,BookSourceVariableStore,BookSourceRuntime,ContentQuality,HTMLEngine,LegadoRuleEngine,LegadoJavaScriptEngine,LegadoJavaRuntime,BookSourceNetwork,BookSourceService,BookSourceMaintenance,BookSourceParser,BookSourceStore,BookSourceDiagnosticReport,BookSourceBatchOperations}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/"{ReaderPerformanceSettings,ReaderPerformanceStore}.swift "$WORK/"
-cp "$ROOT/SwiftRead/Services/BookSource/"{WebJSExecutionService,DeviceVisitorIdentity}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{WebContextRule,WebContextSession,WebJavaScriptBridge,WebContextPool,WebContextCookieStore,WebContextSecurityPolicy,WebContextPrelude,WebBridgeProtocol,WebCookieJar,WebContextService,DeviceVisitorIdentity}.swift "$WORK/"
 cp "$ROOT/tools/source-compat/tests/LiveComicChecks.swift" "$WORK/"
 
 swiftc -O -disable-sandbox -o "$WORK/live" "$WORK"/*.swift

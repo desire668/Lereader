@@ -58,6 +58,15 @@ struct ComicContentService {
             return ComicContentResult(error: .emptyImageList)
         }
 
+        // `@webjs:` 正文规则：图片地址只能从页面上下文里拿（站点要求页面内凭证 / 签名）。
+        // 与小说正文走同一个 `WebContextService`，不另写一套网页执行逻辑。
+        if let webRule = WebContextRule.parse(contentRule) {
+            return await webContextContent(rule: webRule,
+                                           chapter: chapter,
+                                           book: book,
+                                           source: source)
+        }
+
         // 章节地址可能是 POST 模板（`地址,{method,body,headers}`），
         // 目录给出的 `requestSpec` 也必须一并复用，否则接口型漫画源只能拿到首页。
         guard !chapter.url.isEmpty,
@@ -137,6 +146,54 @@ struct ComicContentService {
     }
 
     // MARK: - 规则求值
+
+    /// 网页上下文正文（`@webjs:`）：在页面里跑脚本，把输出按图片列表解析。
+    ///
+    /// 这条链路与小说正文完全同源（同一个 `WebContextService`、同一套 Cookie 策略、
+    /// 同一套超时与回放），区别只在最后一步：漫画把输出抽成图片地址，
+    /// 小说把输出当正文文本。
+    ///
+    /// `nextContentUrl` 在 `@webjs:` 规则下不参与分页：脚本自己负责取全所有图片
+    ///（页面上下文里的分页规则普遍是脚本内循环，逐页再开网页既慢又容易错）。
+    private func webContextContent(rule: WebContextRule,
+                                   chapter: RemoteChapter,
+                                   book: RemoteBook,
+                                   source: BookSource) async -> ComicContentResult {
+        let chapterURL = chapter.url.isEmpty
+            ? book.bookURL
+            : service.resolve(chapter.url, base: URL(string: source.sourceURL))
+        guard let pageURL = WebContextPage.resolve(chapterURL: chapterURL,
+                                                   bookURL: book.bookURL,
+                                                   sourceURL: source.sourceURL) else {
+            return ComicContentResult(error: .requestFailed("章节地址为空或无法解析"))
+        }
+        let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
+        let context = WebContextRunContext(
+            pageURL: pageURL,
+            referer: referer,
+            source: source,
+            book: ["name": book.name,
+                   "author": book.author,
+                   "bookUrl": book.bookURL,
+                   "origin": book.bookURL],
+            chapter: ["title": chapter.name, "url": chapter.url],
+            pageTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout),
+            scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
+            totalTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout) + 20)
+
+        let output: String
+        do {
+            output = try await WebContextService.shared.execute(rule: rule, context: context).text
+        } catch {
+            return ComicContentResult(error: .requestFailed(error.localizedDescription))
+        }
+        return Self.parse(raw: output,
+                          chapter: chapter,
+                          comicID: ComicSourceKind.stableComicKey(bookURL: book.bookURL),
+                          chapterID: ComicSourceKind.stableChapterKey(chapter),
+                          siteURL: source.sourceURL,
+                          pageURL: pageURL)
+    }
 
     /// 一次章节页请求的结果（文档、规则上下文、最终地址）。
     struct Page {

@@ -1,0 +1,397 @@
+#if canImport(WebKit)
+import Foundation
+import WebKit
+
+/// 一个书源的网页上下文（一个隐藏的 WKWebView）。
+///
+/// 职责边界：
+/// - **只做机制**：加载页面、执行脚本、读写 Cookie 存储、回收资源；
+/// - 规则语义（页面选择、Cookie 同步策略、同步请求回放、输出归一化）在 `WebContextService`；
+/// - 页面侧 `java.*` 兼容接口在 `WebContextPrelude`；
+/// - 池化与按书源隔离在 `WebContextPool`。
+///
+/// 线程：整个类 `@MainActor`。WKWebView 的所有创建、加载、求值都必须在主线程，
+/// 但**不阻塞主线程**——加载与求值都是回调驱动的 async 方法，页面发起的原生请求
+/// 由 `WebContextService.perform` 在非主 actor 上执行网络。
+///
+/// 并发：同一书源可能同时有正文与预缓存两条链路，必须串行使用同一个 WebView
+/// （第二个 `evaluateJavaScript` 会打断第一个）。`withExclusive` 提供异步互斥，
+/// 等待者用续体排队，不占用线程。
+@MainActor
+final class WebContextSession {
+    /// 书源标识（书源 URL）。空串表示「无书源的匿名上下文」。
+    let sourceKey: String
+    let policy: WebContextSecurityPolicy
+
+    /// 页面发起的原生请求由服务层注入（含书源 header、charset、Cookie 策略）。
+    var bridgePerform: (@Sendable (WebBridgeRequest) async -> WebBridgeResponse)?
+
+    /// 空闲释放回调（由池设置，用于把本会话从池里摘掉）。
+    var onIdleRelease: (@MainActor () -> Void)?
+
+    private(set) var lastUsedAt = Date()
+
+    /// 记录一次使用（池据此刻算「最久未用」）。
+    func touch() { lastUsedAt = Date() }
+
+    private var webView: WKWebView?
+    private var bridge: WebJavaScriptBridge?
+    private var lastLoadedKey: String?
+    private var idleTask: Task<Void, Never>?
+
+    private var locked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(sourceKey: String, policy: WebContextSecurityPolicy = .standard) {
+        self.sourceKey = sourceKey
+        self.policy = policy
+    }
+
+    /// 是否空闲（没有正在执行的规则）。
+    var isIdle: Bool { !locked }
+    /// 是否已经创建过 WebView（池化判据）。
+    var hasWebView: Bool { webView != nil }
+
+    // MARK: - 互斥
+
+    /// 独占使用本会话。同一书源的并发请求在这里排队，避免互相打断。
+    func withExclusive<T>(_ body: () async throws -> T) async rethrows -> T {
+        await acquire()
+        defer { release() }
+        return try await body()
+    }
+
+    private func acquire() async {
+        cancelIdleTeardown()
+        lastUsedAt = Date()
+        if !locked {
+            locked = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+        // 醒来时锁由 release() 直接移交，保持 locked = true。
+    }
+
+    private func release() {
+        lastUsedAt = Date()
+        if waiters.isEmpty {
+            locked = false
+            return
+        }
+        let next = waiters.removeFirst()
+        next.resume()
+    }
+
+    // MARK: - 页面加载与执行
+
+    /// 确保页面已加载。同一页面（忽略 fragment）已在上下文里时不重复加载。
+    ///
+    /// 内容进程被系统回收（WKWebView 的常见故障）时重建 WebView 并重试一次：
+    /// 不重试的话用户会看到「取正文一直失败」，直到重启 App 才恢复。
+    func loadIfNeeded(urlString: String,
+                      referer: String?,
+                      timeout: TimeInterval = 30) async throws {
+        guard let url = URL(string: urlString) else { throw WebJSError.invalidURL(urlString) }
+        guard policy.allowsNavigation(to: url) else {
+            throw WebJSError.blockedURL(urlString)
+        }
+        if WebContextPage.shouldReuse(loaded: lastLoadedKey, requested: url.absoluteString),
+           let view = webView, view.url?.absoluteString == url.absoluteString, !view.isLoading {
+            return
+        }
+        do {
+            try await performLoad(url: url, referer: referer, timeout: timeout)
+        } catch WebJSError.processTerminated {
+            dropWebView()
+            try await performLoad(url: url, referer: referer, timeout: timeout)
+        }
+    }
+
+    /// 执行一段脚本，返回脚本原始结果（`WebContextScript` 的信封字典）。
+    func evaluate(script: String, timeout: TimeInterval = 20) async throws -> Any? {
+        guard let view = webView else { throw WebJSError.scriptFailed("网页上下文已释放") }
+        let limit = max(0.1, timeout)
+        let holder = AnyContinuationHolder()
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000))
+            holder.fail(WebJSError.timeout("脚本执行超时（\(Int(limit))s）"))
+        }
+        defer { timeoutTask.cancel() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Any?, Error>) in
+                holder.attach(continuation)
+                view.callAsyncJavaScript(script,
+                                         arguments: [:],
+                                         in: nil,
+                                         in: .page,
+                                         completionHandler: { result in
+                    switch result {
+                    case .success(let value):
+                        holder.succeed(value is NSNull ? nil : value)
+                    case .failure(let error):
+                        holder.fail(WebJSError.scriptFailed(error.localizedDescription))
+                    }
+                })
+            }
+        } onCancel: {
+            Task { @MainActor in holder.fail(CancellationError()) }
+        }
+    }
+
+    // MARK: - Cookie 存储
+
+    /// 读出 WebView Cookie 存储里的全部 Cookie（是否允许共享由 `WebContextCookieStore` 决定）。
+    func snapshotCookies() async -> [WebCookie] {
+        guard let store = webView?.configuration.websiteDataStore.httpCookieStore else { return [] }
+        let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            store.getAllCookies { continuation.resume(returning: $0) }
+        }
+        return cookies.map(WebCookieJar.cookie(from:))
+    }
+
+    /// 把 Cookie 灌进 WebView（登录态、书源 header 里拿到的凭证）。
+    func applyCookies(_ cookies: [WebCookie]) async {
+        guard let store = webView?.configuration.websiteDataStore.httpCookieStore else { return }
+        for cookie in cookies {
+            guard let http = WebCookieJar.httpCookie(from: cookie) else { continue }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                store.setCookie(http) { continuation.resume() }
+            }
+        }
+    }
+
+    // MARK: - 生命周期
+
+    /// 空闲回收：闲置一段时间后释放 WebView，并通知池摘掉本会话。
+    func scheduleIdleTeardown(after interval: TimeInterval) {
+        cancelIdleTeardown()
+        idleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(1, interval) * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            guard self.isIdle else {
+                // 有请求正在跑：推迟一轮，避免把正在用的上下文拆掉。
+                self.scheduleIdleTeardown(after: interval)
+                return
+            }
+            self.tearDown()
+            self.onIdleRelease?()
+        }
+    }
+
+    func cancelIdleTeardown() {
+        idleTask?.cancel()
+        idleTask = nil
+    }
+
+    /// 释放 WebView。Cookie 在 `WKWebsiteDataStore.default()` 里，不会因释放而丢失。
+    func tearDown() {
+        cancelIdleTeardown()
+        dropWebView()
+    }
+
+    // MARK: - 内部
+
+    private func dropWebView() {
+        if let view = webView {
+            view.stopLoading()
+            view.navigationDelegate = nil
+            view.configuration.userContentController
+                .removeScriptMessageHandler(forName: WebJavaScriptBridge.handlerName)
+        }
+        webView = nil
+        bridge = nil
+        lastLoadedKey = nil
+    }
+
+    private static let mobileUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+        + "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+    private func reusableWebView() -> WKWebView {
+        if let webView { return webView }
+        let config = WKWebViewConfiguration()
+        // 默认持久化 Cookie 存储：书源的阅读凭证存在 Cookie 里，后续章节与下次启动
+        // 都能复用。跨源污染由 `WebContextCookieStore` 在「读写两侧」过滤，
+        // 而不是靠给每个书源换一个空存储（那会丢掉持久登录态）。
+        config.websiteDataStore = .default()
+        // 关闭页面自身的脚本执行。
+        //
+        // 章节页常塞满广告 / 埋点脚本（含长轮询与重排循环），在 WKWebView 里跑完
+        // 会长时间占住 JS 线程，导致随后的脚本执行迟迟不返回（表现为「取正文一直转圈」）。
+        // 书源规则只需要 DOM / location / document.cookie / 同步 XHR 这些原生能力。
+        let preferences = WKWebpagePreferences()
+        preferences.allowsContentJavaScript = false
+        config.defaultWebpagePreferences = preferences
+        // 不允许页面通过 file:// 读取本地文件（默认即关闭，这里显式声明边界）。
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        let handler = WebJavaScriptBridge()
+        handler.perform = { [weak self] request in
+            guard let self else { return .failed }
+            guard let perform = await self.bridgePerform else { return .failed }
+            return await perform(request)
+        }
+        config.userContentController.addScriptMessageHandler(handler,
+                                                             contentWorld: .page,
+                                                             name: WebJavaScriptBridge.handlerName)
+        bridge = handler
+
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+                             configuration: config)
+        view.customUserAgent = Self.mobileUserAgent
+        view.isHidden = true
+        webView = view
+        return view
+    }
+
+    private func performLoad(url: URL, referer: String?, timeout: TimeInterval) async throws {
+        let view = reusableWebView()
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        if let referer, !referer.isEmpty {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+
+        let waiter = SessionNavigationWaiter(policy: policy)
+        view.navigationDelegate = waiter
+        view.load(request)
+
+        // 超时用独立计时器触发失败，避免与 WebKit 回调互相等待。
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
+            waiter.fail(WebJSError.timeout("页面加载超时（\(Int(timeout))s）"))
+        }
+        defer { timeoutTask.cancel() }
+        try await waiter.wait()
+        lastLoadedKey = WebContextPage.reuseKey(url.absoluteString)
+        lastUsedAt = Date()
+    }
+}
+
+/// 单次 await 的续体持有器：保证只 resume 一次（回调与超时竞争）。
+@MainActor
+private final class AnyContinuationHolder {
+    private var continuation: CheckedContinuation<Any?, Error>?
+    private var finished = false
+
+    func attach(_ continuation: CheckedContinuation<Any?, Error>) {
+        if finished {
+            continuation.resume(throwing: WebJSError.scriptFailed("已结束"))
+            return
+        }
+        self.continuation = continuation
+    }
+
+    func succeed(_ value: Any?) {
+        guard !finished else { return }
+        finished = true
+        continuation?.resume(returning: value)
+        continuation = nil
+    }
+
+    func fail(_ error: Error) {
+        guard !finished else { return }
+        finished = true
+        continuation?.resume(throwing: error)
+        continuation = nil
+    }
+}
+
+/// 页面导航策略与完成等待。
+///
+/// 安全边界在这里生效：主框架只允许 http(s)、且默认拒绝内网地址；
+/// 站内的第三方子资源不受影响（否则页面会加载不全）。
+@MainActor
+private final class SessionNavigationWaiter: NSObject, WKNavigationDelegate {
+    private let policy: WebContextSecurityPolicy
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var finished = false
+
+    init(policy: WebContextSecurityPolicy) {
+        self.policy = policy
+    }
+
+    func wait() async throws {
+        if finished { return }
+        try await withCheckedThrowingContinuation { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    func fail(_ error: Error) { complete(.failure(error)) }
+
+    private func complete(_ result: Result<Void, Error>) {
+        guard !finished else { return }
+        finished = true
+        let pending = continuation
+        continuation = nil
+        switch result {
+        case .success: pending?.resume()
+        case .failure(let error): pending?.resume(throwing: error)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            complete(.failure(WebJSError.invalidURL("空地址")))
+            return
+        }
+        // 只校验主框架导航：iframe / 图片 / 脚本等子资源保持默认策略，否则页面会残缺。
+        if navigationAction.targetFrame?.isMainFrame ?? true {
+            guard policy.allowsNavigation(to: url) else {
+                decisionHandler(.cancel)
+                complete(.failure(WebJSError.blockedURL(url.absoluteString)))
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        complete(.success(()))
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        complete(.failure(WebJSError.navigationFailed(error.localizedDescription)))
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        // -999 是「被新导航取消」，属于正常替换，不当失败。
+        let ns = error as NSError
+        if ns.code == NSURLErrorCancelled { return }
+        complete(.failure(WebJSError.navigationFailed(error.localizedDescription)))
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        complete(.failure(WebJSError.processTerminated))
+    }
+}
+
+enum WebJSError: LocalizedError {
+    case invalidURL(String)
+    case blockedURL(String)
+    case navigationFailed(String)
+    case scriptFailed(String)
+    case timeout(String)
+    /// 内容进程被系统回收（可重建重试）。
+    case processTerminated
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL(let url): return "网页上下文地址无效：\(url)"
+        case .blockedURL(let url): return "网页上下文拒绝访问该地址：\(url)"
+        case .navigationFailed(let message): return "网页加载失败：\(message)"
+        case .scriptFailed(let message): return "网页脚本执行失败：\(message)"
+        case .timeout(let message): return message
+        case .processTerminated: return "网页内容进程已终止"
+        }
+    }
+}
+#endif

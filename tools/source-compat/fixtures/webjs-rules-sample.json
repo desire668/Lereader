@@ -1,0 +1,39 @@
+[
+  {
+    "bookSourceName": "示例·正文需页面凭证",
+    "bookSourceUrl": "https://novel-webjs.example",
+    "bookSourceType": 0,
+    "searchUrl": "https://novel-webjs.example/search?q={{key}}",
+    "ruleToc": { "chapterList": "ul.list li a", "chapterName": "text", "chapterUrl": "href" },
+    "ruleContent": {
+      "content": "@webjs:(function(){var t=document.querySelector('#content').innerText;result=t;return t;})()"
+    }
+  },
+  {
+    "bookSourceName": "示例·搜索地址要页面内签名",
+    "bookSourceUrl": "https://signed-search.example",
+    "bookSourceType": 0,
+    "searchUrl": "@webjs:(function(){var s=document.querySelector('#sign').innerText;result='/s?q='+encodeURIComponent(keyword)+'&sign='+s;return result;})()",
+    "ruleSearch": { "bookList": "div.result", "name": "h3@text", "bookUrl": "a@href" },
+    "ruleToc": { "chapterList": "ul.list li a" },
+    "ruleContent": { "content": "div#content@text" }
+  },
+  {
+    "bookSourceName": "示例·目录地址在页面里",
+    "bookSourceUrl": "https://toc-webjs.example",
+    "bookSourceType": 2,
+    "ruleBookInfo": { "tocUrl": "<webjs>return document.querySelector('a.all').href;</webjs>" },
+    "ruleToc": { "chapterList": "ul.list li a" },
+    "ruleContent": { "content": "@js:result" }
+  },
+  {
+    "bookSourceName": "示例·列表级规则未接入",
+    "bookSourceUrl": "https://list-webjs.example",
+    "bookSourceType": 2,
+    "ruleToc": {
+      "chapterList": "@webjs:return document.querySelectorAll('li')",
+      "nextTocUrl": "@webjs:return document.querySelector('a.next').href"
+    },
+    "ruleContent": { "content": "img@src", "nextContentUrl": "@webjs:return ''" }
+  }
+]

@@ -307,11 +307,48 @@ final class BookSourceService {
         return spec
     }
 
+    /// 搜索请求的异步入口：在同步版本之上补 `@webjs:` 形态。
+    ///
+    /// `searchUrl` 写成 `@webjs:` 的书源要求先打开站点页、在页面上下文里算出地址
+    /// （地址里常带页面才有的签名 / 令牌）。同步版本无法等待网页加载，因此单独走这里；
+    /// 其余写法一律原样交给 `searchRequest`，行为不变。
+    func searchRequestAsync(keyword: String,
+                            source: BookSource,
+                            page: Int = 1) async throws -> LegadoRequestSpec {
+        let raw = source.searchURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let webRule = WebContextRule.parse(raw) else {
+            return try searchRequest(keyword: keyword, source: source, page: page)
+        }
+        guard let pageURL = WebContextPage.resolve(bookURL: source.sourceURL,
+                                                   sourceURL: source.sourceURL) else {
+            throw BookSourceServiceError.webContextUnavailable("书源首页地址无效，无法建立网页上下文")
+        }
+        let context = WebContextRunContext(pageURL: pageURL,
+                                           referer: source.sourceURL,
+                                           source: source,
+                                           variables: ["key": keyword, "page": "\(page)"],
+                                           pageTimeout: TimeInterval(BookSourceRuntime.shared.searchTimeout),
+                                           scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
+                                           totalTimeout: TimeInterval(BookSourceRuntime.shared.searchTimeout) + 20)
+        let resolved: String
+        do {
+            resolved = try await WebContextService.shared.resolveURL(rule: webRule, context: context)
+        } catch {
+            throw BookSourceServiceError.ruleFailed(error.localizedDescription)
+        }
+        var spec = LegadoRequestSpec.parse(resolved).expanded(keyword: keyword, page: page, source: source)
+        guard let absolute = absoluteURL(spec.url, source: source) else {
+            throw BookSourceServiceError.ruleFailed("searchUrl 网页脚本没有返回可用地址")
+        }
+        spec.url = absolute.absoluteString
+        return spec
+    }
+
     /// 执行阅读 3.0 搜索规则。`searchUrl` 支持 `{{key}}` / `{{page}}` 与 `,{...}` 选项块。
     func search(keyword: String,
                 source: BookSource,
                 page: Int = 1) async throws -> [RemoteBook] {
-        let spec = try searchRequest(keyword: keyword, source: source, page: page)
+        let spec = try await searchRequestAsync(keyword: keyword, source: source, page: page)
 
         // 搜索规则可能整段写在 ruleSearch 里，也可能只写了分类规则；缺字段时回退到 ruleExplore。
         var ruleSearch = source.ruleDictionary("ruleSearch")
@@ -369,22 +406,24 @@ final class BookSourceService {
             }
         }
 
-        let name = detailValue(info["name"], json: jsonRoot, document: document,
-                               context: context, fallback: book.name)
-        let author = detailValue(info["author"], json: jsonRoot, document: document,
-                                 context: context, fallback: book.author)
-        let kind = detailValue(info["kind"], json: jsonRoot, document: document,
-                               context: context, fallback: book.kind)
-        let intro = detailValue(info["intro"], json: jsonRoot, document: document,
-                                context: context, fallback: book.intro)
-        var coverRaw = detailValue(info["coverUrl"], json: jsonRoot, document: document,
-                                   context: context, fallback: book.coverURL)
+        // 详情字段也可能写成 `@webjs:`（站点把书名 / 简介放在页面脚本里算）。
+        // 统一走异步入口：非网页上下文规则的行为完全不变。
+        let name = await detailValueAsync(info["name"], json: jsonRoot, document: document,
+                                          context: context, fallback: book.name, book: book)
+        let author = await detailValueAsync(info["author"], json: jsonRoot, document: document,
+                                            context: context, fallback: book.author, book: book)
+        let kind = await detailValueAsync(info["kind"], json: jsonRoot, document: document,
+                                          context: context, fallback: book.kind, book: book)
+        let intro = await detailValueAsync(info["intro"], json: jsonRoot, document: document,
+                                           context: context, fallback: book.intro, book: book)
+        var coverRaw = await detailValueAsync(info["coverUrl"], json: jsonRoot, document: document,
+                                              context: context, fallback: book.coverURL, book: book)
         if coverRaw.isEmpty {
             // 部分书源没有配封面规则，站点一般会提供 og:image，这里做一次通用兜底。
             coverRaw = LegadoRuleEngine.value("[property=\"og:image\"]@content", in: document, context: context)
         }
-        let lastChapter = detailValue(info["lastChapter"], json: jsonRoot, document: document,
-                                      context: context, fallback: book.lastChapter)
+        let lastChapter = await detailValueAsync(info["lastChapter"], json: jsonRoot, document: document,
+                                                 context: context, fallback: book.lastChapter, book: book)
 
         // 目录可能在本页，也可能在单独一页（ruleBookInfo.tocUrl 给出跳转地址）。
         var tocDocument = document
@@ -396,8 +435,9 @@ final class BookSourceService {
         var tocFailure: Error?
 
         if let tocRule = info["tocUrl"]?.trimmingCharacters(in: .whitespacesAndNewlines), !tocRule.isEmpty {
-            let target = tocRequestTarget(tocRule, jsonRoot: jsonRoot,
-                                          document: document, context: context)
+            let target = await tocRequestTargetAsync(tocRule, jsonRoot: jsonRoot,
+                                                     document: document, context: context,
+                                                     book: book)
             if target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 tocIssue = .requestNotSent
             } else if let tocSpec = tocSpec(from: target, source: source, base: response.finalURL) {
@@ -477,6 +517,39 @@ final class BookSourceService {
     func chapters(for book: RemoteBook, source: BookSource) async throws -> [RemoteChapter] {
         let detail = try await detail(for: book, source: source)
         return detail.chapters
+    }
+
+    /// 详情字段求值（异步入口）：`@webjs:` 走网页上下文，其余与同步版本完全一致。
+    private func detailValueAsync(_ rule: String?,
+                                  json: Any?,
+                                  document: HTMLDocument,
+                                  context: LegadoRuleContext,
+                                  fallback: String,
+                                  book: RemoteBook) async -> String {
+        guard let rule = rule?.trimmingCharacters(in: .whitespacesAndNewlines), !rule.isEmpty else {
+            return fallback
+        }
+        guard let webRule = WebContextRule.parse(rule) else {
+            let value = ruleValue(rule, json: json, document: document, context: context)
+            return value.isEmpty ? fallback : value
+        }
+        guard let pageURL = WebContextPage.resolve(bookURL: book.bookURL,
+                                                   sourceURL: context.source.sourceURL) else {
+            return fallback
+        }
+        let runContext = WebContextRunContext(pageURL: pageURL,
+                                              referer: context.source.sourceURL,
+                                              source: context.source,
+                                              book: context.book,
+                                              chapter: context.chapter,
+                                              pageTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout),
+                                              scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
+                                              totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20)
+        guard let output = try? await WebContextService.shared.execute(rule: webRule, context: runContext) else {
+            return fallback
+        }
+        let value = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? fallback : value
     }
 
     /// 详情字段求值：JSON 根存在时优先按 JSONPath 走，否则按 HTML 规则。
@@ -651,6 +724,33 @@ final class BookSourceService {
         }
         if looksLikeRequestTemplate(trimmed) { return trimmed }
         return LegadoRuleEngine.value(trimmed, in: document, context: context)
+    }
+
+    /// `ruleBookInfo.tocUrl` 的异步入口：`@webjs:` 形态先在网页上下文里算出目录地址。
+    ///
+    /// 目录地址写成网页脚本的书源，签名 / 令牌同样只能从页面里拿；
+    /// 非 `@webjs:` 规则原样交给同步版本，行为完全不变。
+    func tocRequestTargetAsync(_ rule: String,
+                               jsonRoot: Any?,
+                               document: HTMLDocument,
+                               context: LegadoRuleContext,
+                               book: RemoteBook) async -> String {
+        guard let webRule = WebContextRule.parse(rule) else {
+            return tocRequestTarget(rule, jsonRoot: jsonRoot, document: document, context: context)
+        }
+        guard let pageURL = WebContextPage.resolve(bookURL: book.bookURL,
+                                                   sourceURL: context.source.sourceURL) else {
+            return ""
+        }
+        let runContext = WebContextRunContext(pageURL: pageURL,
+                                              referer: context.source.sourceURL,
+                                              source: context.source,
+                                              book: context.book,
+                                              chapter: context.chapter,
+                                              pageTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout),
+                                              scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
+                                              totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20)
+        return (try? await WebContextService.shared.resolveURL(rule: webRule, context: runContext)) ?? ""
     }
 
     private func looksLikeRequestTemplate(_ text: String) -> Bool {
@@ -834,11 +934,40 @@ final class BookSourceService {
             return ordered(chapters).isEmpty ? ([], .fieldMapping) : (ordered(chapters), nil)
         }
 
-        // 2) 列表级脚本：`选择器@js:脚本`（分卷目录类书源的标准写法）。
-        //    选择器命中的节点以 HTML 数组形式绑给脚本的 `result`，脚本自己拼出最终列表；
-        //    输出既可能是结构化对象数组，也可能是 HTML 片段。
+        // 2) 列表级规则：三种形态共用同一套「片段 → 章节」解析。
+        //    - `@webjs:`：页面上下文里跑脚本（需要 DOM / 站点凭证的目录）；
+        //    - `选择器@js:脚本`：选择器命中的节点以 HTML 数组形式绑给脚本；
+        //    - 普通选择器：直接取节点。
         var nodes: [HTMLNode] = []
-        if let script = LegadoRuleEngine.listScript(listRule) {
+        if let webRule = WebContextRule.parse(listRule) {
+            guard let pageURL = WebContextPage.resolve(bookURL: book.bookURL,
+                                                       sourceURL: source.sourceURL) else {
+                return ([], .requestNotSent)
+            }
+            let runContext = WebContextRunContext(
+                pageURL: pageURL,
+                referer: source.sourceURL,
+                source: source,
+                book: ["name": book.name, "author": book.author,
+                       "bookUrl": book.bookURL, "origin": book.bookURL],
+                pageTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout),
+                scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
+                totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20)
+            guard let output = try? await WebContextService.shared.execute(rule: webRule, context: runContext) else {
+                return ([], .parseFailed)
+            }
+            let fragments = output.items.isEmpty ? [output.text] : output.items
+            let converted = convertFragments(fragments,
+                                             nameRule: nameRule,
+                                             urlRule: urlRule,
+                                             context: context,
+                                             base: URL(string: pageURL) ?? base,
+                                             volumeRule: volumeRule,
+                                             remainder: nil)
+            if !converted.chapters.isEmpty { return (ordered(converted.chapters), nil) }
+            nodes = converted.nodes
+            if nodes.isEmpty { return ([], .fieldMapping) }
+        } else if let script = LegadoRuleEngine.listScript(listRule) {
             let baseNodes = script.selector.isEmpty ? [document.root] : document.selectMerged(script.selector)
             let fragments = LegadoJavaScriptEngine.shared
                 .evaluate(script.js, resultItems: baseNodes.map(\.outerHTML), context: context)
@@ -1308,11 +1437,11 @@ final class BookSourceService {
     // MARK: - 网页上下文正文（@webjs）
 
     /// 识别 `@webjs:` 规则体。阅读 Max 用 `@webjs:`，部分书源写 `@webJs:`，都按小写匹配。
+    ///
+    /// 识别逻辑已统一到 `WebContextRule`（小说正文、漫画图片、searchUrl、tocUrl 共用），
+    /// 这里保留旧入口只为兼容既有调用点与测试。
     static func webJSBody(_ rule: String) -> String? {
-        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        guard lower.hasPrefix("@webjs:") else { return nil }
-        return String(trimmed.dropFirst("@webjs:".count))
+        WebContextRule.parse(rule)?.body
     }
 
     /// 在章节页的网页上下文里执行规则脚本，把结果转成正文。
@@ -1326,17 +1455,28 @@ final class BookSourceService {
                               book: RemoteBook,
                               source: BookSource,
                               rule: [String: String]) async throws -> RemoteChapterContent {
-        #if canImport(WebKit)
         guard !chapter.url.isEmpty else { throw BookSourceServiceError.ruleFailed("章节地址为空") }
-        let pageURL = resolve(chapter.url, base: URL(string: source.sourceURL))
+        // 页面选择交给统一规则：章节页 → 详情页 → 书源首页。
+        guard let pageURL = WebContextPage.resolve(chapterURL: resolve(chapter.url, base: URL(string: source.sourceURL)),
+                                                   bookURL: book.bookURL,
+                                                   sourceURL: source.sourceURL) else {
+            throw BookSourceServiceError.ruleFailed("章节地址无法建立网页上下文")
+        }
         let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
+        let runContext = WebContextRunContext(
+            pageURL: pageURL,
+            referer: referer,
+            source: source,
+            book: ["name": book.name, "author": book.author,
+                   "bookUrl": book.bookURL, "origin": book.bookURL],
+            chapter: ["title": chapter.name, "url": chapter.url],
+            pageTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout),
+            scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
+            totalTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout) + 20)
 
         let output: String
         do {
-            output = try await WebJSExecutionService.shared.run(code: code,
-                                                               pageURL: pageURL,
-                                                               referer: referer,
-                                                               timeout: TimeInterval(BookSourceRuntime.shared.contentTimeout))
+            output = try await WebContextService.shared.execute(code: code, context: runContext).text
         } catch {
             throw BookSourceServiceError.ruleFailed(error.localizedDescription)
         }
@@ -1372,9 +1512,6 @@ final class BookSourceService {
             if !value.isEmpty { title = value }
         }
         return RemoteChapterContent(title: title, text: normalizeContent(text))
-        #else
-        throw BookSourceServiceError.webContextUnavailable("当前环境不支持网页上下文规则（@webjs）")
-        #endif
     }
 
     /// 付费章节提示文字判定（书源脚本返回的固定文案，不是正文）。

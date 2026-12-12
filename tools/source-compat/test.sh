@@ -43,8 +43,9 @@ cp "$ROOT/SwiftRead/Services/"{ReaderPerformanceSettings,ReaderPerformanceStore}
 cp "$ROOT/SwiftRead/Models/"{Book,ReadingProgress,ReplacementRule,PageContent}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/"{BookFilePathSafety,LibraryStore}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/HTMLEntity.swift" "$WORK/"
-cp "$ROOT/SwiftRead/Services/BookSource/WebJSExecutionService.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/DeviceVisitorIdentity.swift" "$WORK/"
+# 网页上下文（M18-D）：规则识别 / Cookie 策略 / 桥协议 / 页面垫片 / 执行门面（WebKit 部分在 CLI 下不运行，只编译）。
+cp "$ROOT/SwiftRead/Services/BookSource/"{WebContextRule,WebCookieJar,WebContextCookieStore,WebContextSecurityPolicy,WebContextRuleSurvey,WebBridgeProtocol,WebContextPrelude,WebContextService,WebContextSession,WebContextPool,WebJavaScriptBridge}.swift "$WORK/"
 # 漫画源适配：图片正文解析与源类型识别（不依赖 UIKit，可离线编译）。
 cp "$ROOT/SwiftRead/Models/ComicChapterContent.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{ComicSourceKind,ComicImageListExtractor,ComicImageRequestPolicy,TocPagination}.swift "$WORK/"

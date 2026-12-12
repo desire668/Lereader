@@ -1,10 +1,12 @@
 import SwiftUI
+import UIKit
 import os.log
 
 @main
 struct SwiftReadApp: App {
     @StateObject private var themeManager = ThemeManager()
     @StateObject private var appSettings = AppSettings()
+    @Environment(\.scenePhase) private var scenePhase
     private let container = PersistenceController.shared
 
     init() {
@@ -25,7 +27,24 @@ struct SwiftReadApp: App {
             RootTabView()
                 .environmentObject(themeManager)
                 .environmentObject(appSettings)
+                // 网页上下文（@webjs 书源）持有隐藏的 WKWebView：进后台与内存告警时回收，
+                // 不影响阅读中的请求（凭证在 Cookie 存储里，重进页面会自动重建）。
+                .onChange(of: scenePhase) { _, phase in
+                    WebContextService.shared.handleScenePhase(Self.webPhase(phase))
+                }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    WebContextService.shared.handleMemoryPressure()
+                }
         }
         .modelContainer(container)
+    }
+
+    private static func webPhase(_ phase: ScenePhase) -> WebContextScenePhase {
+        switch phase {
+        case .active: return .active
+        case .background: return .background
+        default: return .inactive
+        }
     }
 }

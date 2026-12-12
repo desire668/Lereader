@@ -19,5 +19,8 @@
 ## 其他约定
 
 - 构建：`xcodebuild -project SwiftRead.xcodeproj -scheme SwiftRead -destination 'platform=iOS Simulator,name=iPhone 17 Pro' OTHER_SWIFT_FLAGS='-disable-sandbox'`（`-disable-sandbox` 规避本机 Xcode 26.5 宏插件沙箱问题）。
-- 离线单测：`tools/source-compat/test.sh`（742 项检查）。
+- 离线单测：`tools/source-compat/test.sh`（1472 项检查）。
 - 远程正文链路约定：标题去重只在 `RemoteChapterMapper`（远程层）做；TXT / EPUB 不受影响。
+- 网页上下文（`@webjs:`）统一走 `WebContextService`（池化 + 页面垫片 + 同步回放），
+  小说与漫画共用；`@js:` / `<js>` 仍由 `LegadoJavaScriptEngine` 执行，不要混用。
+- `@webjs` 规则分布审计：`python3 tools/source-compat/audit-webjs.py`（只读）。
