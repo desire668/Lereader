@@ -8,6 +8,12 @@ name: Publish Existing Build
 #   2. 发布出来的标题 / 说明不对，想用仓库里的发布说明重新覆盖一次。
 
 on:
+  # 只在手动触发时运行。
+  #
+  # 曾经监听 `push: paths: docs/release-notes/**`，但发布说明通常在
+  # tag 构建完成**之前**就提交了 —— 此时还没有对应的成功构建产物，
+  # 工作流必然失败，每次发版都多一条红色 ✗，看起来像发布出了问题。
+  # 它本身只是「复用已有产物」的补发工具，手动触发即可。
   workflow_dispatch:
     inputs:
       run_id:
@@ -18,11 +24,6 @@ on:
         description: '发布到哪个 tag（手动触发时填写，例如 v1.0.8）'
         required: false
         default: ''
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/publish-existing.yml'
-      - 'docs/release-notes/**'
 
 permissions:
   contents: write
@@ -48,15 +49,17 @@ jobs:
           set -euo pipefail
           RUN_ID="${{ inputs.run_id }}"
           TAG="${{ inputs.tag }}"
-          # push 触发时 inputs 为空：从本次改动的发布说明文件名推导 tag，
+          # 手动触发时 inputs 可能为空：优先从最近一次提交改动的发布说明推导 tag，
           # 绝不回落到固定默认值（曾经把 v1.0.0 的 Release 覆盖成新版本产物）。
-          if [ -z "$TAG" ]; then
+          #
+          # 只在 before 存在时才做 diff：手动触发没有 push 上下文，
+          # `github.event.before` 为空会让 `git diff` 直接报错。
+          if [ -z "$TAG" ] && [ -n "${{ github.event.before }}" ]; then
             TAG="$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" -- docs/release-notes \
               | head -1 | sed -E 's#.*/([^/]+)\.md$#v\1#')"
           fi
           if [ -z "$TAG" ]; then
-            # 回退：本次没有改动发布说明（例如只改了 workflow），
-            # 用版本号最大的那份说明，即当前最新版本。
+            # 回退：用版本号最大的那份说明，即当前最新版本。
             LATEST="$(ls docs/release-notes/*.md 2>/dev/null | sort -V | tail -1)"
             if [ -n "$LATEST" ]; then TAG="v$(basename "$LATEST" .md)"; fi
           fi

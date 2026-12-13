@@ -598,9 +598,11 @@ struct ComicReaderView: View {
         // 设置面板展开时不自动隐藏：用户正在面板里操作，收起工具栏会连面板一起消失。
         guard visible, !showSettings else { return }
         hideTask = Task {
-            // 漫画阅读常要停下来看细节，工具栏比小说留得久一些；
-            // 调试开关 debugComicChromeStay 用于截图验证（不自动隐藏）。
+            // 漫画阅读常要停下来看细节，工具栏比小说留得久一些。
+            #if DEBUG
+            // 截图验证用：开启后工具栏不自动隐藏。
             if UserDefaults.standard.bool(forKey: "debugComicChromeStay") { return }
+            #endif
             try? await Task.sleep(nanoseconds: 6_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
