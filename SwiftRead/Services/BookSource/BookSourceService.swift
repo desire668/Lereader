@@ -376,6 +376,20 @@ final class BookSourceService {
     // MARK: - 详情与目录
 
     func detail(for book: RemoteBook, source: BookSource) async throws -> RemoteBookDetail {
+        try await loadDetail(for: book, source: source, includeCatalog: true)
+    }
+
+    /// 只取书籍详情页的元信息（书名、作者、类型、简介、封面、最新章），不解析目录。
+    ///
+    /// 书架详情页展示简介时使用：搜索列表里的 `intro` 往往只是站点标签，
+    /// 完整简介在书籍详情页；为了它重抓整本目录没有必要。
+    func bookInfo(for book: RemoteBook, source: BookSource) async throws -> RemoteBookDetail {
+        try await loadDetail(for: book, source: source, includeCatalog: false)
+    }
+
+    private func loadDetail(for book: RemoteBook,
+                            source: BookSource,
+                            includeCatalog: Bool) async throws -> RemoteBookDetail {
         guard !book.bookURL.isEmpty, let spec = prepareRequest(book.bookURL,
                                                                 source: source,
                                                                 base: book.requestSpec) else {
@@ -424,6 +438,13 @@ final class BookSourceService {
         }
         let lastChapter = await detailValueAsync(info["lastChapter"], json: jsonRoot, document: document,
                                                  context: context, fallback: book.lastChapter, book: book)
+
+        if !includeCatalog {
+            return RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
+                                    coverURL: resolve(coverRaw, base: response.finalURL),
+                                    lastChapter: lastChapter,
+                                    chapters: [])
+        }
 
         // 目录可能在本页，也可能在单独一页（ruleBookInfo.tocUrl 给出跳转地址）。
         var tocDocument = document

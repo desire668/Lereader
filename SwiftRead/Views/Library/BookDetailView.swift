@@ -15,6 +15,7 @@ struct BookDetailView: View {
     @State private var showFullCatalog = false
     @State private var pendingReaderTarget: LocalReaderTarget?
     @State private var readerTarget: LocalReaderTarget?
+    @State private var summaryExpanded = false
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
     private var themeText: Color { accent.legibleOnDark(colorScheme == .dark) }
@@ -81,7 +82,8 @@ struct BookDetailView: View {
                          summary: vm.summary,
                          isLoadingSummary: vm.isLoadingCatalog,
                          accent: accent,
-                         themeText: themeText) {
+                         themeText: themeText,
+                         summaryExpanded: $summaryExpanded) {
             EmptyView()
         }
     }

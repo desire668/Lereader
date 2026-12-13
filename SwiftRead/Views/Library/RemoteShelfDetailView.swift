@@ -15,6 +15,10 @@ struct RemoteShelfDetailView: View {
 
     @State private var info: BookDetailInfo?
     @State private var isLoadingCatalog = true
+    /// 书籍详情页规则返回的完整简介。搜索列表里的 `link.intro` 往往只是站点标签。
+    @State private var detailIntro: String?
+    @State private var isLoadingSummary = false
+    @State private var summaryExpanded = false
     /// 打开半屏换源 Sheet（与阅读器「更多 - 换源」同一个界面）。
     @State private var showSourceSwitch = false
     /// 换源返回后自增，触发重新读取来源与目录。
@@ -107,8 +111,10 @@ struct RemoteShelfDetailView: View {
         BookDetailHeader(book: book,
                          statusText: book.isRemote ? "在线" : "本地",
                          summary: intro,
+                         isLoadingSummary: isLoadingSummary,
                          accent: accent,
-                         themeText: themeText) {
+                         themeText: themeText,
+                         summaryExpanded: $summaryExpanded) {
             displayKindRow
         }
     }
@@ -165,7 +171,8 @@ struct RemoteShelfDetailView: View {
     }
 
     private var intro: String? {
-        let text = link?.intro.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let source = detailIntro ?? link?.intro ?? ""
+        let text = source.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
 
@@ -331,13 +338,16 @@ struct RemoteShelfDetailView: View {
 
     private func load() async {
         let bookID = book.id
+        let sourceURL = link?.sourceURL
         info = nil
         isLoadingCatalog = true
+        detailIntro = nil
+        isLoadingSummary = true
 
         // 目录优先用当前来源的本地快照；换源后快照还属于旧来源，必须重新取一次，
         // 否则详情页会显示上一家书源的章节名。
         let resolved = await RemoteShelfDetailLoader.resolve(book: book)
-        guard book.id == bookID else { return }
+        guard book.id == bookID, link?.sourceURL == sourceURL, !Task.isCancelled else { return }
         let built = BookDetailInfo.build(from: BookDetailInput(
             formatName: "在线",
             fileSizeBytes: nil,
@@ -350,6 +360,34 @@ struct RemoteShelfDetailView: View {
             hasStarted: book.hasStarted))
         info = built
         isLoadingCatalog = false
+
+        // 有文档摘要（首次打开远程书时目录详情已顺带返回）就不再请求；
+        // 只有快照路径拿不到简介时，才补一次详情页元信息，绝不重抓目录或正文。
+        if let summary = resolved.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty {
+            detailIntro = summary
+            isLoadingSummary = false
+            return
+        }
+
+        guard let bookLink = link, let source = currentSource else {
+            isLoadingSummary = false
+            return
+        }
+        do {
+            let detail = try await BookSourceService.shared.bookInfo(for: bookLink.remoteBook,
+                                                                     source: source)
+            guard book.id == bookID, link?.sourceURL == sourceURL, !Task.isCancelled else { return }
+            let summary = detail.intro.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !summary.isEmpty {
+                detailIntro = summary
+            }
+            isLoadingSummary = false
+        } catch {
+            guard book.id == bookID, link?.sourceURL == sourceURL, !Task.isCancelled else { return }
+            // 请求失败时保留 `link.intro`，不能把简介清空成「暂无简介」。
+            isLoadingSummary = false
+        }
     }
 }
 
@@ -376,6 +414,7 @@ enum RemoteShelfDetailLoader {
     struct Resolved {
         var chapterCount: Int
         var span: ChapterSpan.Span
+        var summary: String?
     }
 
     static func resolve(book: Book) async -> Resolved {
@@ -385,15 +424,18 @@ enum RemoteShelfDetailLoader {
            snapshot.sourceURL == link?.sourceURL {
             let titles = snapshot.entries.map(\.name)
             return Resolved(chapterCount: snapshot.count,
-                            span: ChapterSpan.resolve(from: titles))
+                            span: ChapterSpan.resolve(from: titles),
+                            summary: nil)
         }
 
         if let document = try? await BookDocumentFactory.makeDocument(for: book) {
             return Resolved(chapterCount: document.chapters.count,
-                            span: ChapterSpan.resolve(from: document.catalogTitles))
+                            span: ChapterSpan.resolve(from: document.catalogTitles),
+                            summary: document.summary)
         }
 
         return Resolved(chapterCount: book.remoteChapterCount,
-                        span: ChapterSpan.Span(first: nil, last: nil))
+                        span: ChapterSpan.Span(first: nil, last: nil),
+                        summary: nil)
     }
 }

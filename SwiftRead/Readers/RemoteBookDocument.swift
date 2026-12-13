@@ -11,6 +11,8 @@ final class RemoteBookDocument: BookDocument {
     let displayTitle: String
     let format: BookFormat = .remote
     let chapters: [Chapter]
+    /// 书籍详情页的完整简介；目录快照打开时为 nil。
+    let summary: String?
 
     private let link: RemoteBookLink
     private let remoteChapters: [RemoteChapter]
@@ -28,11 +30,13 @@ final class RemoteBookDocument: BookDocument {
          title: String,
          link: RemoteBookLink,
          remoteChapters: [RemoteChapter],
+         summary: String? = nil,
          cache: RemoteChapterCache = .shared) {
         self.bookID = bookID
         self.displayTitle = title
         self.link = link
         self.remoteChapters = remoteChapters
+        self.summary = summary
         self.cache = cache
         self.chapters = RemoteChapterMapper.chapters(from: remoteChapters)
     }
@@ -56,6 +60,7 @@ final class RemoteBookDocument: BookDocument {
                                           title: title,
                                           link: link,
                                           remoteChapters: chapters,
+                                          summary: nil,
                                           cache: cache)
             }
         }
@@ -75,6 +80,7 @@ final class RemoteBookDocument: BookDocument {
                                   title: title,
                                   link: link,
                                   remoteChapters: detail.chapters,
+                                  summary: detail.intro,
                                   cache: cache)
     }
 
