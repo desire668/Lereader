@@ -1,6 +1,43 @@
 import SwiftUI
 import UIKit
 
+// MARK: - 章节图片比例记忆
+
+/// 按章节记录「最近一张已加载图片的高宽比」，供同章未加载图片预估占位高度。
+///
+/// 为什么需要：占位高度用固定值（如 1.4）与条漫实际比例差很远，
+/// 图片陆续加载时会把下方内容反复顶开，滚动条位置也跟着跳。
+/// 同一话的图通常来自同一站点、尺寸接近，用已知比例预估能把跳变压到最小。
+///
+/// 只存比例（一个 CGFloat），不持有图片，不参与缓存清理 —— 与图片缓存无关。
+final class ComicPageAspectMemory: @unchecked Sendable {
+    static let shared = ComicPageAspectMemory()
+
+    private let lock = NSLock()
+    private var ratios: [String: CGFloat] = [:]
+
+    /// 单章上限：一话通常几十张，留 64 条足够，避免长章节无限增长。
+    private let limit = 64
+
+    func ratio(for chapterKey: String) -> CGFloat? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ratios[chapterKey]
+    }
+
+    func record(_ ratio: CGFloat, for chapterKey: String) {
+        guard ratio.isFinite, ratio > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if ratios.count >= limit, ratios[chapterKey] == nil {
+            // 超限时整体清空而不是精细淘汰：比例只是预估，丢失后回退默认值，
+            // 代价极小，没必要为此维护 LRU。
+            ratios.removeAll(keepingCapacity: true)
+        }
+        ratios[chapterKey] = ratio
+    }
+}
+
 // MARK: - 条件手势
 
 /// 只在需要时挂载拖动手势。
@@ -47,6 +84,13 @@ struct ComicPageView: View {
     @State private var failed = false
     @State private var failureText: String?
     @State private var isLoading = false
+    /// 本章已知的图片高宽比（由已加载的图片回填）。
+    ///
+    /// 用途：未加载的图片按这个比例预估占位高度，而不是用固定的 1.4。
+    /// 同一话的图多来自同一站点、尺寸接近，用真实比例预估能把
+    /// 「占位 → 出图」的高度跳变压到很小；固定 1.4 在条漫上偏差很大，
+    /// 滚动时会出现明显的页面顶动。
+    @State private var knownRatio: CGFloat?
 
     // 缩放状态
     @State private var scale: CGFloat = 1
@@ -88,8 +132,20 @@ struct ComicPageView: View {
         }
         .frame(maxWidth: .infinity)
         // 未拿到图片时给一个稳定的占位高度，避免滚动时内容跳动。
-        .frame(height: image == nil ? (fitHeight ?? displayWidth * 1.4) : nil)
-        .task(id: url) { await load() }
+        //
+        // 高度优先用本章已知的真实比例，拿不到才退回 1.4 的默认值。
+        // 用真实比例后，「占位 → 出图」的高度差通常只有几个点，
+        // 不会把下方图片整体顶开。
+        .frame(height: image == nil ? (fitHeight ?? displayWidth * (knownRatio ?? 1.4)) : nil)
+        .task(id: url) {
+            // 首次进入先用本章已知比例预估高度，再开始加载。
+            // 放在 task 里而不是 init：init 阶段读全局缓存会在视图构造时加锁，
+            // 而 LazyVStack 一次可能构造几十个视图。
+            if knownRatio == nil {
+                knownRatio = ComicPageAspectMemory.shared.ratio(for: chapterKey)
+            }
+            await load()
+        }
         .onChange(of: isActive) { _, active in
             if !active { resetZoom() }
         }
@@ -226,6 +282,7 @@ struct ComicPageView: View {
             // 1) 内存缓存：命中时首帧直接出图。
             if let cached = ComicImageLoader.shared.cachedImage(for: url, chapterKey: chapterKey) {
                 image = cached
+                rememberRatio(cached)
                 return
             }
             // 2) 磁盘缓存：新进程启动时内存是空的，但磁盘里通常已经有这张图。
@@ -234,6 +291,7 @@ struct ComicPageView: View {
             //    换来的是重开漫画时首屏直接出图、不闪占位。
             if let disk = ComicImageLoader.shared.diskCachedImage(for: url, chapterKey: chapterKey) {
                 image = disk
+                rememberRatio(disk)
                 return
             }
         }
@@ -246,6 +304,7 @@ struct ComicPageView: View {
         switch outcome {
         case .image(let loaded):
             image = loaded
+            rememberRatio(loaded)
             failed = false
             failureText = nil
         case .failure(let reason):
@@ -254,6 +313,14 @@ struct ComicPageView: View {
         case .cancelled:
             break
         }
+    }
+
+    /// 记录本章图片比例，供同章未加载的图片预估占位高度。
+    private func rememberRatio(_ image: UIImage) {
+        let ratio = image.size.height / max(image.size.width, 1)
+        guard ratio.isFinite, ratio > 0 else { return }
+        knownRatio = ratio
+        ComicPageAspectMemory.shared.record(ratio, for: chapterKey)
     }
 }
 
@@ -273,7 +340,9 @@ struct ComicVerticalReader: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 6) {
+                // spacing 必须为 0：条漫是连续长图，任何间距都会在图片之间
+                // 露出页面背景，形成肉眼可见的「一张一张卡片」的缝。
+                LazyVStack(spacing: 0) {
                     ForEach(Array(vm.imageURLs.enumerated()), id: \.offset) { index, url in
                         ComicPageView(url: url,
                                       chapterKey: vm.chapterCacheKey,
@@ -292,15 +361,9 @@ struct ComicVerticalReader: View {
                                 }
                             }
                     }
+                    // 章末触发器：有下一话时是零高度视图，不占布局；
+                    // 自动续章的 onAppear 逻辑已收进 chapterFooter 内部。
                     chapterFooter
-                        .onAppear {
-                            // 条漫滚到章末即自动进入下一话，不用再点按钮。
-                            // 只在「已经滚到过本章最后一张图」时触发：
-                            // LazyVStack 首次布局时 footer 可能先于图片出现，
-                            // 不加这个条件会一进章就跳到下一话。
-                            guard visibleIndex >= vm.imageURLs.count - 1 else { return }
-                            Task { await vm.autoAdvanceToNextChapterIfNeeded() }
-                        }
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -350,22 +413,28 @@ struct ComicVerticalReader: View {
     ///
     /// 原来是「下一话」按钮，但条漫滚到底会自动续章，按钮已无意义，
     /// 留着反而让用户以为要手动点。
+    ///
+    /// 有下一话时**整体高度压到 0**：footer 只要存在，里面的
+    /// `ProgressView` + 文字就自带几十点高度，会拖出一段空白，
+    /// 破坏「图片连续到屏幕底部」的效果。这里用一个零高度视图承载
+    /// `onAppear`（自动续章的触发点），视觉上不占任何空间。
+    @ViewBuilder
     private var chapterFooter: some View {
-        VStack(spacing: 10) {
-            if vm.hasNextChapter {
-                ProgressView()
-                    .tint(.white.opacity(0.7))
-                Text("正在加载下一话…")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.55))
-            } else {
-                Text("已经是最后一话")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.45))
-            }
+        if vm.hasNextChapter {
+            // 零高度触发器：仍然会 onAppear，但不参与布局。
+            Color.clear
+                .frame(height: 0)
+                .onAppear {
+                    guard visibleIndex >= vm.imageURLs.count - 1 else { return }
+                    Task { await vm.autoAdvanceToNextChapterIfNeeded() }
+                }
+        } else {
+            Text("已经是最后一话")
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.45))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
     }
 }
 
