@@ -179,7 +179,7 @@ struct RemoteShelfDetailView: View {
     /// （同一书源的其他书一起生效），不必逐本设置。
     private var displayKindRow: some View {
         HStack(spacing: 10) {
-            Text("显示为")
+            Text("书籍类型")
                 .font(.system(size: 13))
 
             Spacer(minLength: 8)
