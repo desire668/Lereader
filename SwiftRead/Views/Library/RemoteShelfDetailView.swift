@@ -15,7 +15,6 @@ struct RemoteShelfDetailView: View {
 
     @State private var info: BookDetailInfo?
     @State private var isLoadingCatalog = true
-    @State private var summaryExpanded = false
     /// 打开半屏换源 Sheet（与阅读器「更多 - 换源」同一个界面）。
     @State private var showSourceSwitch = false
     /// 换源返回后自增，触发重新读取来源与目录。
@@ -109,16 +108,15 @@ struct RemoteShelfDetailView: View {
                          statusText: book.isRemote ? "在线" : "本地",
                          summary: intro,
                          accent: accent,
-                         themeText: themeText,
-                         summaryExpanded: $summaryExpanded) {
+                         themeText: themeText) {
             displayKindRow
         }
     }
 
-    /// 手动指定这本书按文本还是漫画显示。
+    /// 指定这本书按文本还是漫画显示。
     ///
-    /// 兜底入口：识别算法判错时用户能自己纠正，且改动会写回书源级覆盖
-    /// （同一书源的其他书一起生效），不必逐本设置。
+    /// 自动识别不再作为独立选项：识别结果直接体现为分段控件的选中位置，
+    /// 用户点击后写回书源级覆盖（同一书源的其他书一起生效）。
     private var displayKindRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("书籍类型")
@@ -126,12 +124,13 @@ struct RemoteShelfDetailView: View {
                 .fontWeight(.semibold)
 
             Picker("", selection: displayKindBinding) {
-                ForEach(BookContentKindOverride.allCases, id: \.self) { option in
-                    Text(option.title).tag(option)
+                ForEach([BookContentKind.novel, .comic], id: \.self) { kind in
+                    Text(kind.title).tag(kind)
                 }
             }
             .pickerStyle(.segmented)
             .frame(maxWidth: .infinity)
+            .disabled(currentSource == nil)
         }
     }
 
@@ -139,15 +138,20 @@ struct RemoteShelfDetailView: View {
     ///
     /// 书源已被删除时退化为「只读」：没有书源对象就无处落库，
     /// 此时显示当前判定结果并禁用选择器，避免用户以为设置成功了。
-    private var displayKindBinding: Binding<BookContentKindOverride> {
+    private var displayKindBinding: Binding<BookContentKind> {
         Binding(
             get: {
-                guard let source = currentSource else { return .auto }
-                return BookSourceContentKindStore.shared.record(for: source).override
+                guard let source = currentSource else {
+                    return (link?.isComic ?? false) ? .comic : .novel
+                }
+                return BookSourceContentKindStore.shared.record(for: source).effectiveKind == .comic
+                    ? .comic
+                    : .novel
             },
             set: { newValue in
                 guard let source = currentSource else { return }
-                BookSourceContentKindStore.shared.setOverride(newValue, for: source)
+                let override: BookContentKindOverride = newValue == .comic ? .comic : .novel
+                BookSourceContentKindStore.shared.setOverride(override, for: source)
                 // 类型变了要同步书架里这本书的 isComic，否则打开时还走旧阅读器。
                 let kind = BookSourceContentKindStore.shared.kind(of: source)
                 RemoteShelfService.syncComicFlag(for: source, kind: kind, context: context)

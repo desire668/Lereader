@@ -12,8 +12,6 @@ struct BookDetailView: View {
     @EnvironmentObject private var appSettings: AppSettings
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var vm = BookDetailViewModel()
-    /// 简介默认折叠；只有内容确实较长时才提供展开按钮。
-    @State private var summaryExpanded = false
     @State private var showFullCatalog = false
     @State private var pendingReaderTarget: LocalReaderTarget?
     @State private var readerTarget: LocalReaderTarget?
@@ -83,8 +81,7 @@ struct BookDetailView: View {
                          summary: vm.summary,
                          isLoadingSummary: vm.isLoadingCatalog,
                          accent: accent,
-                         themeText: themeText,
-                         summaryExpanded: $summaryExpanded) {
+                         themeText: themeText) {
             EmptyView()
         }
     }

@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// 书籍详情页顶部：左侧封面，右侧书名、作者、来源状态、简介与类型选择。
+/// 书籍详情页顶部：左侧封面，右侧书名、作者、来源状态与类型选择，
+/// 简介放在封面和类型选择下方，完整展示。
 ///
 /// 本地书与远程书共用这一份布局，差异数据由调用方传入；
 /// 类型选择控件只由远程书提供，本地书没有对应的既有控件。
@@ -12,47 +13,49 @@ struct BookDetailHeader<TypeControl: View>: View {
     var isLoadingSummary = false
     let accent: Color
     let themeText: Color
-    @Binding var summaryExpanded: Bool
     @ViewBuilder var typeControl: () -> TypeControl
 
     private let coverWidth: CGFloat = 108
-    private let summaryLineLimit = 3
 
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            cover
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 14) {
+                cover
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text(book.title)
-                    .font(.system(size: 20, weight: .semibold))
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(book.title)
+                        .font(.system(size: 20, weight: .semibold))
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 6) {
-                    Text(book.displayAuthor)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    HStack(spacing: 6) {
+                        Text(book.displayAuthor)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
 
-                    if let formatText, !formatText.isEmpty {
-                        Text(formatText)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
+                        Text(statusText)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(themeText)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(accent.opacity(0.14), in: Capsule())
+                            .fixedSize()
+
+                        if let formatText, !formatText.isEmpty {
+                            Text(formatText)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
                     }
+
+                    typeControl()
                 }
-
-                Text(statusText)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(themeText)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(accent.opacity(0.14), in: Capsule())
-
-                summaryBlock
-                typeControl()
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+            summaryBlock
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -86,25 +89,7 @@ struct BookDetailHeader<TypeControl: View>: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
                     .lineSpacing(3)
-                    .lineLimit(summaryExpanded ? nil : summaryLineLimit)
-                    .animation(.easeInOut(duration: 0.2), value: summaryExpanded)
-
-                if summary.count > 90 {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            summaryExpanded.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(summaryExpanded ? "收起" : "展开")
-                            Image(systemName: summaryExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(accent)
-                    }
-                    .buttonStyle(.plain)
-                }
+                    .fixedSize(horizontal: false, vertical: true)
             } else if isLoadingSummary {
                 Text("正在读取…")
                     .font(.system(size: 12))
