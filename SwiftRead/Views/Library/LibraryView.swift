@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
+import os
 
 struct LibraryView: View {
     @Environment(\.modelContext) private var context
@@ -18,6 +19,10 @@ struct LibraryView: View {
     @State private var deleteTarget: Book?
     @State private var renameTarget: Book?
     @State private var renameText = ""
+    /// 下拉刷新是否正在进行（防止重复触发）。
+    @State private var isRefreshingCatalogs = false
+    /// 下拉刷新的进度（边完成边更新，让用户看到在动）。
+    @State private var refreshProgress: RemoteCatalogBatchSummary?
     @State private var showBatchDeleteConfirm = false
     @State private var batchErrorMessage: String?
     @State private var isBatchBusy = false
@@ -88,7 +93,9 @@ struct LibraryView: View {
                 RemoteCatalogRefreshView(book: book)
                     .environmentObject(appSettings)
             }
-            .alert("导入提示", isPresented: Binding(get: { vm.alertMessage != nil },
+            // 标题不写死：这个弹窗同时承载「导入结果」与「目录刷新结果」，
+            // 固定成「导入提示」会让下拉刷新后的结果看起来像导入错误。
+            .alert(vm.alertTitle, isPresented: Binding(get: { vm.alertMessage != nil },
                                                  set: { if !$0 { vm.alertMessage = nil } })) {
                 Button("好") { vm.alertMessage = nil }
             } message: {
@@ -233,6 +240,7 @@ struct LibraryView: View {
             .padding(.top, 6)
             .padding(.bottom, 40)
         }
+        .refreshable { await refreshRemoteCatalogs() }
     }
 
     /// 远程书籍的来源书源是否已被删除。删除书源不删书，但要让用户看到原因。
@@ -357,6 +365,42 @@ struct LibraryView: View {
             }
             .padding(.top, 4)
             .padding(.bottom, 40)
+        }
+        .refreshable { await refreshRemoteCatalogs() }
+    }
+
+    // MARK: - 远程目录刷新
+
+    /// 书架下拉刷新：检查所有远程小说与漫画是否有新章节。
+    ///
+    /// 只刷目录，不下载正文、不下载漫画图片 —— 实际取数走 M17 的
+    /// `RemoteCatalogRefreshService`，这里只负责调度与结果反馈。
+    private func refreshRemoteCatalogs() async {
+        guard !isRefreshingCatalogs else { return }
+        isRefreshingCatalogs = true
+        refreshProgress = nil
+        defer {
+            isRefreshingCatalogs = false
+            refreshProgress = nil
+        }
+
+        let summary = await RemoteCatalogBatchRefresh.run(books: books,
+                                                          context: context,
+                                                          onProgress: { partial in
+            refreshProgress = partial
+        })
+        // 刷新完成后让书架的章节信息（章数 / 最新章节）跟着更新。
+        for book in books where book.isRemote {
+            chapterInfoStore.load(for: book)
+        }
+
+        vm.alertTitle = "更新提示"
+        vm.alertMessage = summary.message
+        if !summary.failures.isEmpty {
+            // 失败明细进日志，不堆在弹窗里（几十本失败会撑爆界面）。
+            let detail = summary.failures.compactMap(\.failureDetail).joined(separator: "\n")
+            Logger(subsystem: "com.swiftread.app", category: "CatalogRefresh")
+                .error("批量目录刷新失败明细：\n\(detail, privacy: .public)")
         }
     }
 

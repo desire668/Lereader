@@ -20,6 +20,8 @@ cp "$ROOT/SwiftRead/Services/Remote/RemoteSourceMatchPolicy.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/Remote/RemoteCatalogSnapshot.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/Remote/RemoteCatalogDiff.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/Remote/RemoteCatalogRefresh.swift" "$WORK/"
+# M21 书架批量刷新：结果汇总结构（纯数据，不依赖 SwiftData）。
+cp "$ROOT/SwiftRead/Services/Remote/RemoteCatalogBatchResult.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Views/Discover/MultiSourceSearchViewModel.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Views/Library/RemoteBookSourceSearchViewModel.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/Discover/DiscoverPinnedSources.swift" "$WORK/"

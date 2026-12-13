@@ -7343,6 +7343,128 @@ struct UnitTests {
         check("漫画归属漫画大类", "\(CacheKind.comicPages.group.rawValue)", "comic")
         check("章节归属小说大类", "\(CacheKind.remoteChapters.group.rawValue)", "novel")
 
+        // MARK: - M21 书架批量目录刷新
+
+        print("\n—— M21 批量刷新结果汇总 ——")
+
+        func item(_ title: String,
+                  comic: Bool = false,
+                  source: String = "测试源",
+                  outcome: RemoteCatalogBatchItemResult.Outcome) -> RemoteCatalogBatchItemResult {
+            RemoteCatalogBatchItemResult(bookID: UUID(), title: title, isComic: comic,
+                                         sourceName: source, outcome: outcome)
+        }
+
+        // ---- 测试 A/C：小说有更新 vs 无更新 ----
+        do {
+            var s = RemoteCatalogBatchSummary()
+            s.items = [
+                item("小说甲", outcome: .updated(added: 5, removed: 0)),
+                item("小说乙", outcome: .unchanged),
+            ]
+            check("检查数 2", "\(s.checkedCount)", "2")
+            check("更新书数 1", "\(s.updatedBookCount)", "1")
+            check("新增章节 5", "\(s.addedChapterCount)", "5")
+            check("无更新书数 1", "\(s.unchangedCount)", "1")
+            check("失败数 0", "\(s.failedCount)", "0")
+            check("消息含新增章数", "\(s.message.contains("新增 5 章"))", "true")
+        }
+        // 全部无更新
+        do {
+            var s = RemoteCatalogBatchSummary()
+            s.items = [item("甲", outcome: .unchanged), item("乙", outcome: .unchanged)]
+            check("全无更新消息", s.message, "已检查 2 本远程书籍，目录均为最新")
+        }
+
+        // ---- 测试 B：漫画目录刷新 ----
+        do {
+            var s = RemoteCatalogBatchSummary()
+            s.items = [item("漫画甲", comic: true, outcome: .updated(added: 3, removed: 0))]
+            check("漫画新增 3 章", "\(s.addedChapterCount)", "3")
+            check("漫画计入更新数", "\(s.updatedBookCount)", "1")
+            check("漫画结果保留类型", "\(s.items[0].isComic)", "true")
+        }
+
+        // ---- 测试 F：单本失败不影响其他 ----
+        do {
+            var s = RemoteCatalogBatchSummary()
+            s.items = [
+                item("甲", outcome: .updated(added: 2, removed: 0)),
+                item("乙", outcome: .failed("HTTP 403")),
+                item("丙", outcome: .unchanged),
+            ]
+            check("部分失败：检查 3", "\(s.checkedCount)", "3")
+            check("部分失败：成功 2", "\(s.successCount)", "2")
+            check("部分失败：失败 1", "\(s.failedCount)", "1")
+            check("部分失败消息不说「均为最新」",
+                  "\(s.message.contains("均为最新"))", "false")
+            check("部分失败消息含失败数", "\(s.message.contains("1 本失败"))", "true")
+            check("失败明细含类型与书源",
+                  "\(s.failures[0].failureDetail?.contains("测试源") ?? false)", "true")
+        }
+        // 全部失败
+        do {
+            var s = RemoteCatalogBatchSummary()
+            s.items = [item("甲", outcome: .failed("超时")), item("乙", outcome: .failed("403"))]
+            check("全部失败消息", s.message, "检查了 2 本远程书籍，全部失败，请检查网络后重试")
+        }
+
+        // ---- 空书架 ----
+        do {
+            let s = RemoteCatalogBatchSummary()
+            check("空书架消息", s.message, "没有需要检查的远程书籍")
+            check("空书架检查数 0", "\(s.checkedCount)", "0")
+        }
+
+        // ---- 首次建立基线不算「新增」 ----
+        do {
+            var s = RemoteCatalogBatchSummary()
+            s.items = [item("甲", outcome: .baselineCreated(500))]
+            check("基线不算新增章节", "\(s.addedChapterCount)", "0")
+            check("基线不算更新书", "\(s.updatedBookCount)", "0")
+            check("基线单独计数", "\(s.baselineCount)", "1")
+            check("基线消息不误报新增",
+                  "\(s.message.contains("新增"))", "false")
+        }
+
+        // ---- 测试 I：取消 ----
+        do {
+            var s = RemoteCatalogBatchSummary()
+            s.items = [
+                item("甲", outcome: .updated(added: 1, removed: 0)),
+                item("乙", outcome: .cancelled),
+            ]
+            check("取消计数", "\(s.cancelledCount)", "1")
+            check("取消消息", s.message, "已取消，完成了 1 / 2 本")
+            check("取消不计入成功", "\(s.successCount)", "1")
+            check("取消不计入失败", "\(s.failedCount)", "0")
+        }
+
+        // ---- 只有改名/换址（无增删）也算更新过 ----
+        do {
+            var s = RemoteCatalogBatchSummary()
+            s.items = [item("甲", outcome: .updated(added: 0, removed: 0))]
+            check("仅重排也算更新书", "\(s.updatedBookCount)", "1")
+            check("仅重排新增章为 0", "\(s.addedChapterCount)", "0")
+            check("仅重排消息", s.message, "检查了 1 本远程书籍，1 本有目录更新，新增 0 章")
+        }
+
+        // ---- 混合书架：只统计远程（筛选逻辑在 UI 层，这里验证汇总不掺假） ----
+        do {
+            var s = RemoteCatalogBatchSummary()
+            s.items = [
+                item("小说1", outcome: .updated(added: 1, removed: 0)),
+                item("小说2", outcome: .unchanged),
+                item("漫画1", comic: true, outcome: .updated(added: 2, removed: 0)),
+                item("漫画2", comic: true, outcome: .unchanged),
+            ]
+            check("混合书架检查 4", "\(s.checkedCount)", "4")
+            check("混合书架新增 3", "\(s.addedChapterCount)", "3")
+            check("混合书架更新 2 本", "\(s.updatedBookCount)", "2")
+            check("混合书架覆盖漫画",
+                  "\(s.items.filter(\.isComic).count)", "2")
+        }
+
         print("\n结果：\(passed) 通过，\(failed) 失败")
         exit(failed == 0 ? 0 : 1)
     }

@@ -22,6 +22,9 @@ final class LibraryViewModel: ObservableObject {
     @Published var importProgress: Double = 0
     @Published var importStatus = ""
     @Published var alertMessage: String?
+    /// 弹窗标题。默认「导入提示」，目录刷新等场景可改成对应标题，
+    /// 避免把刷新结果误标成导入错误。
+    @Published var alertTitle: String = "导入提示"
 
     init() {
         let sortRaw = UserDefaults.standard.string(forKey: "swiftread.library.sort") ?? ""
@@ -80,6 +83,7 @@ final class LibraryViewModel: ObservableObject {
                 .joined(separator: "\n"))
         }
         if !messages.isEmpty {
+            alertTitle = "导入提示"
             alertMessage = messages.joined(separator: "\n")
         }
     }
@@ -96,6 +100,7 @@ final class LibraryViewModel: ObservableObject {
         }
         isImporting = false
         if let failure = report.failures.first {
+            alertTitle = "导入提示"
             alertMessage = "《\(failure.fileName)》\(failure.message)"
             return nil
         }
