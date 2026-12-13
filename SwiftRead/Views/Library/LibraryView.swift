@@ -81,13 +81,8 @@ struct LibraryView: View {
                     .environmentObject(appSettings)
             }
             .sheet(item: $detailBook) { book in
-                if book.isRemote {
-                    RemoteShelfDetailView(book: book)
-                        .environmentObject(appSettings)
-                } else {
-                    BookDetailView(book: book)
-                        .environmentObject(appSettings)
-                }
+                BookDetailSheet(book: book)
+                    .environmentObject(appSettings)
             }
             .sheet(item: $refreshCatalogBook) { book in
                 RemoteCatalogRefreshView(book: book)
@@ -828,6 +823,25 @@ struct LibraryView: View {
         }
     }
 
+}
+
+/// 书籍详情 Sheet 的唯一入口。
+///
+/// `sheet(item:)` 在两次展示之间可能复用同一个内容视图；这里按书籍 ID
+/// 重建整棵详情子树，本地书与远程书也不会因条件分支复用彼此的状态。
+private struct BookDetailSheet: View {
+    let book: Book
+
+    var body: some View {
+        Group {
+            if book.isRemote {
+                RemoteShelfDetailView(book: book)
+            } else {
+                BookDetailView(book: book)
+            }
+        }
+        .id(book.id)
+    }
 }
 
 /// 按下即反馈、松手回弹；长按菜单由系统 contextMenu 负责。

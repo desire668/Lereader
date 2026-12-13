@@ -45,7 +45,7 @@ struct BookDetailView: View {
                     }
                 }
             }
-            .task { await vm.load(book: book) }
+            .task(id: book.id) { await vm.load(book: book) }
             .navigationDestination(isPresented: $showFullCatalog) {
                 DetailCatalogView(book: book, document: vm.document) { selection in
                     pendingReaderTarget = LocalReaderTarget(book: book,
@@ -54,6 +54,8 @@ struct BookDetailView: View {
                                                             offset: selection.offset)
                     showFullCatalog = false
                 }
+                // 导航目标可能被复用；按书 ID 重建，目录页的加载状态不会串到下一本。
+                .id(book.id)
                 .environmentObject(appSettings)
             }
             // 目录页退出动画结束后再全屏打开阅读器，避免两个转场互相打断。
@@ -232,6 +234,8 @@ final class BookDetailViewModel: ObservableObject {
     func load(book: Book) async {
         guard loadedBookID != book.id else { return }
         loadedBookID = book.id
+        summary = nil
+        document = nil
 
         // 先出不需要解析文档的字段，页面不空白。
         let fileSize = Self.fileSize(of: book)

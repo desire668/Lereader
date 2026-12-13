@@ -79,7 +79,7 @@ final class DetailCatalogViewModel: ObservableObject {
 
     private var document: BookDocument?
     private var remoteChapters: [RemoteChapter] = []
-    private var didLoad = false
+    private var loadedBookID: UUID?
 
     init(book: Book, document: BookDocument? = nil) {
         self.book = book
@@ -112,8 +112,8 @@ final class DetailCatalogViewModel: ObservableObject {
     }
 
     func load() async {
-        guard !didLoad else { return }
-        didLoad = true
+        guard loadedBookID != book.id else { return }
+        loadedBookID = book.id
         state = .loading
 
         if book.isRemote {
@@ -125,7 +125,7 @@ final class DetailCatalogViewModel: ObservableObject {
 
     /// 失败后的重试：允许重新取一次目录，而不是被首次加载的标记挡住。
     func reload() async {
-        didLoad = false
+        loadedBookID = nil
         await load()
     }
 

@@ -63,7 +63,11 @@ struct RemoteShelfDetailView: View {
                     }
                 }
             }
-            .task(id: reloadToken) { await load() }
+            // 同一详情页可能被复用到另一本书；任务必须同时绑定书籍身份，
+            // 否则换书后不会重新读取，页面会残留上一本的章节数与进度。
+            .task(id: DetailLoadKey(bookID: book.id, reloadToken: reloadToken)) {
+                await load()
+            }
             .navigationDestination(isPresented: $showFullCatalog) {
                 DetailCatalogView(book: book) { selection in
                     pendingReaderTarget = ShelfReaderTarget(book: book,
@@ -72,6 +76,8 @@ struct RemoteShelfDetailView: View {
                                                             offset: selection.offset)
                     showFullCatalog = false
                 }
+                // 导航目标可能被复用；按书 ID 重建，目录页的加载状态不会串到下一本。
+                .id(book.id)
                 .environmentObject(appSettings)
             }
             // 目录页退出动画结束后再全屏打开阅读器，避免两个转场互相打断。
@@ -320,11 +326,14 @@ struct RemoteShelfDetailView: View {
     // MARK: - 数据
 
     private func load() async {
+        let bookID = book.id
+        info = nil
         isLoadingCatalog = true
 
         // 目录优先用当前来源的本地快照；换源后快照还属于旧来源，必须重新取一次，
         // 否则详情页会显示上一家书源的章节名。
         let resolved = await RemoteShelfDetailLoader.resolve(book: book)
+        guard book.id == bookID else { return }
         let built = BookDetailInfo.build(from: BookDetailInput(
             formatName: "在线",
             fileSizeBytes: nil,
@@ -338,6 +347,12 @@ struct RemoteShelfDetailView: View {
         info = built
         isLoadingCatalog = false
     }
+}
+
+/// 详情页加载任务的身份：书换了或换源后都要重新读取。
+private struct DetailLoadKey: Equatable {
+    let bookID: UUID
+    let reloadToken: Int
 }
 
 /// 远程详情页的目录解析。
