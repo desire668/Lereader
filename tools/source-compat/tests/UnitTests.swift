@@ -2415,6 +2415,40 @@ struct UnitTests {
         check("封面被识别为边界页", ChapterSpan.isBoundaryPage("封面") ? "yes" : "no", "yes")
         check("正文标题不是边界页", ChapterSpan.isBoundaryPage("第一章 惊蛰") ? "yes" : "no", "no")
 
+        // 阿拉伯数字编号（漫画源常见「001 穿越成烂人」）不能被漏判，
+        // 否则会退回目录首末项，把中间的公告当成首章 / 最新章。
+        let numberedComic = ["人设物料", "预告！", "001 穿越成烂人", "002 绝杀开新局",
+                             "006扶腰壮胆韩良臣", "单行本第二卷发售！", "231 落雕"]
+        check("阿拉伯编号识别为首章",
+              ChapterSpan.isChapterLike("001 穿越成烂人") ? "yes" : "no", "yes")
+        check("无空格编号也识别",
+              ChapterSpan.isChapterLike("006扶腰壮胆韩良臣") ? "yes" : "no", "yes")
+        check("第N话漫画章节识别",
+              ChapterSpan.isChapterLike("第1话 征服这城市的女人吧") ? "yes" : "no", "yes")
+        let comicSpan = ChapterSpan.resolve(from: numberedComic)
+        check("漫画首章不取公告", comicSpan.first ?? "nil", "001 穿越成烂人")
+        check("漫画最新章不取公告", comicSpan.last ?? "nil", "231 落雕")
+        check("日期类标题不误判为章节",
+              ChapterSpan.isChapterLike("2026年12月13日") ? "yes" : "no", "no")
+
+        // TXT 超长章节续段：标题只能从原章名重建，不能逐段叠加「（续）」。
+        let oversizedTXTBody = String(repeating: "这是一段很长的正文。\n", count: 2000)
+        let longTXT = "第一章 收伏\n" + oversizedTXTBody
+        if let longIndex = try? TXTIndexer.index(data: Data(longTXT.utf8)) {
+            let titles = longIndex.chapters.map(\.title)
+            check("超长章节产生续段", "\(titles.count > 1)", "true")
+            check("续段标题从原章名重建", titles.count > 1 ? titles[1] : "nil", "第一章 收伏（续）")
+            check("第三段序号递增", titles.count > 2 ? titles[2] : "nil", "第一章 收伏（续 2）")
+            let duplicated = titles.contains { $0.components(separatedBy: "（续）").count > 2 }
+            check("续段不重复叠加", "\(duplicated)", "false")
+            check("续段被识别为续章",
+                  ChapterSpan.isContinuationTitle(titles.count > 1 ? titles[1] : "") ? "yes" : "no", "yes")
+            let longSpan = ChapterSpan.resolve(from: titles)
+            check("首末章跳过续段", longSpan.last ?? "nil", "第一章 收伏")
+        } else {
+            check("超长章节索引", "failed", "ok")
+        }
+
         // 8. 多张图片对应关系：不同路径必须得到不同资源标识（缓存不串图）
         let keyA = imageKey("../pic/one.png")
         let keyB = imageKey("../pic/two.png")
@@ -7463,6 +7497,44 @@ struct UnitTests {
             check("混合书架更新 2 本", "\(s.updatedBookCount)", "2")
             check("混合书架覆盖漫画",
                   "\(s.items.filter(\.isComic).count)", "2")
+        }
+
+        // ---- M22 详情页完整目录：章节身份与状态文案 ----
+        do {
+            let first = CatalogEntry(title: "第1章 起", chapterIndex: 0, chapterKey: "https://a/1#第1章")
+            let renamed = CatalogEntry(title: "第1章 改名", chapterIndex: 0, chapterKey: "https://a/1#第1章")
+            check("同 ID 不同标题视为同一章", "\(first.matchesCurrent(chapterKey: "https://a/1#第1章", chapterIndex: nil))", "true")
+            check("同名不同地址不误匹配",
+                  "\(first.matchesCurrent(chapterKey: "https://b/1#第1章", chapterIndex: nil))", "false")
+            check("稳定 ID 相同可定位", "\(renamed.matchesCurrent(chapterKey: "https://a/1#第1章", chapterIndex: nil))", "true")
+            check("目录项 ID 含稳定键", "\(first.id.hasPrefix("key|"))", "true")
+
+            let localA = CatalogEntry(title: "第一章", level: 1, chapterIndex: 3, href: "a.html")
+            let localB = CatalogEntry(title: "第一章", level: 1, chapterIndex: 4, href: "b.html")
+            check("本地同标题不同索引 ID 不同", "\(localA.id == localB.id)", "false")
+            check("本地按索引匹配", "\(localA.matchesCurrent(chapterKey: nil, chapterIndex: 3))", "true")
+            check("本地索引不同不匹配", "\(localA.matchesCurrent(chapterKey: nil, chapterIndex: 4))", "false")
+            check("无阅读记录不高亮", "\(localA.matchesCurrent(chapterKey: nil, chapterIndex: nil))", "false")
+            check("有稳定键时不再按索引兜底",
+                  "\(first.matchesCurrent(chapterKey: "https://x/9#第9章", chapterIndex: 0))", "false")
+
+            check("网络失败不显示暂无目录",
+                  "\(CatalogDiagnostics.message(for: .requestFailed).contains("暂无"))", "false")
+            check("网络失败给出重试原因",
+                  "\(CatalogDiagnostics.isFailure(.requestFailed))", "true")
+            check("空目录不算失败", "\(CatalogDiagnostics.isFailure(.empty))", "false")
+            check("空目录文案", CatalogDiagnostics.message(for: .empty), "目录为空")
+            check("无规则文案", CatalogDiagnostics.message(for: .noRule), "书源没有配置目录规则")
+
+            var report = TocPaginationReport()
+            report.failedPages = ["https://a/toc?page=2"]
+            check("分页失败给出提示",
+                  "\(CatalogDiagnostics.paginationWarning(report)?.contains("1 页") ?? false)", "true")
+            var complete = TocPaginationReport()
+            check("完整目录无提示", CatalogDiagnostics.paginationWarning(complete) ?? "nil", "nil")
+            complete.hasMore = true
+            check("分页上限给出提示",
+                  "\(CatalogDiagnostics.paginationWarning(complete)?.contains("分页上限") ?? false)", "true")
         }
 
         print("\n结果：\(passed) 通过，\(failed) 失败")

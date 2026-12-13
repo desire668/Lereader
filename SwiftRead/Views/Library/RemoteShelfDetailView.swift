@@ -11,6 +11,7 @@ struct RemoteShelfDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
     @EnvironmentObject private var appSettings: AppSettings
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var info: BookDetailInfo?
     @State private var isLoadingCatalog = true
@@ -19,8 +20,14 @@ struct RemoteShelfDetailView: View {
     @State private var showSourceSwitch = false
     /// 换源返回后自增，触发重新读取来源与目录。
     @State private var reloadToken = 0
+    /// 打开完整目录页。
+    @State private var showFullCatalog = false
+    /// 从目录选中的章节；非 nil 时打开阅读器。
+    @State private var readerTarget: ShelfReaderTarget?
+    @State private var pendingReaderTarget: ShelfReaderTarget?
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
+    private var themeText: Color { accent.legibleOnDark(colorScheme == .dark) }
     private var link: RemoteBookLink? { book.remoteLink }
 
     private var sourceName: String {
@@ -36,9 +43,7 @@ struct RemoteShelfDetailView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    coverHeader
-                    titleBlock
-                    summarySection
+                    detailHeader
                     infoSection
                     catalogSection
                     sourceSection
@@ -59,6 +64,30 @@ struct RemoteShelfDetailView: View {
                 }
             }
             .task(id: reloadToken) { await load() }
+            .navigationDestination(isPresented: $showFullCatalog) {
+                DetailCatalogView(book: book) { selection in
+                    pendingReaderTarget = ShelfReaderTarget(book: book,
+                                                            chapter: selection.chapter,
+                                                            chapterKey: selection.chapterKey,
+                                                            offset: selection.offset)
+                    showFullCatalog = false
+                }
+                .environmentObject(appSettings)
+            }
+            // 目录页退出动画结束后再全屏打开阅读器，避免两个转场互相打断。
+            .onChange(of: showFullCatalog) { _, presented in
+                guard !presented, let target = pendingReaderTarget else { return }
+                pendingReaderTarget = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    readerTarget = target
+                }
+            }
+            .fullScreenCover(item: $readerTarget) { target in
+                ReaderLauncher(book: target.book,
+                               startChapter: target.chapter,
+                               startChapterKey: target.chapterKey,
+                               startOffset: target.offset)
+            }
             .sheet(isPresented: $showSourceSwitch) {
                 RemoteBookSourceSearchSheet(book: book) {
                     reloadToken += 1
@@ -69,106 +98,13 @@ struct RemoteShelfDetailView: View {
         .tint(accent)
     }
 
-    // MARK: - 封面
-
-    private var coverHeader: some View {
-        ZStack {
-            if let image = CoverImageCache.image(for: book) {
-                // 背景用同一张封面模糊铺底。
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 238)
-                    .clipped()
-                    .blur(radius: 26, opaque: true)
-                    .overlay(Color.black.opacity(0.22))
-
-                // 前景保持原始比例完整显示，不拉伸、不裁切。
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxHeight: 210)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .shadow(color: .black.opacity(0.32), radius: 16, y: 8)
-                    .padding(.vertical, 14)
-            } else {
-                BookCoverView(book: book)
-                    .frame(width: 140, height: 210)
-                    .padding(.vertical, 14)
-                    .background(Color.black.opacity(0.06))
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 238)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-
-    // MARK: - 标题
-
-    private var titleBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(book.title)
-                .font(.system(size: 21, weight: .semibold))
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 8) {
-                Text(book.displayAuthor)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                Text("在线")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(accent)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(accent.opacity(0.14), in: Capsule())
-            }
-        }
-    }
-
-    // MARK: - 简介
-
-    private var summarySection: some View {
-        card {
-            Text("简介")
-                .font(.system(size: 13, weight: .semibold))
-
-            if let intro, !intro.isEmpty {
-                Text(intro)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(4)
-                    .lineLimit(summaryExpanded ? nil : 4)
-                    .animation(.easeInOut(duration: 0.2), value: summaryExpanded)
-
-                if intro.count > 120 {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            summaryExpanded.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(summaryExpanded ? "收起" : "展开")
-                            Image(systemName: summaryExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-            } else {
-                Text(BookDetailInfo.noSummary)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
-
-            // 类型兜底：自动识别不准时，用户可在此把这本书按小说 / 漫画打开。
-            // 直接跟着简介放在同一张卡里，避免为一个小开关再开一张卡片。
-            Divider().opacity(0.5)
+    private var detailHeader: some View {
+        BookDetailHeader(book: book,
+                         statusText: book.isRemote ? "在线" : "本地",
+                         summary: intro,
+                         accent: accent,
+                         themeText: themeText,
+                         summaryExpanded: $summaryExpanded) {
             displayKindRow
         }
     }
@@ -178,11 +114,10 @@ struct RemoteShelfDetailView: View {
     /// 兜底入口：识别算法判错时用户能自己纠正，且改动会写回书源级覆盖
     /// （同一书源的其他书一起生效），不必逐本设置。
     private var displayKindRow: some View {
-        HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("书籍类型")
-                .font(.system(size: 13))
-
-            Spacer(minLength: 8)
+                .font(.system(size: 12))
+                .fontWeight(.semibold)
 
             Picker("", selection: displayKindBinding) {
                 ForEach(BookContentKindOverride.allCases, id: \.self) { option in
@@ -190,7 +125,7 @@ struct RemoteShelfDetailView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(maxWidth: 210)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -289,8 +224,14 @@ struct RemoteShelfDetailView: View {
 
     private var catalogSection: some View {
         card {
-            Text("目录")
-                .font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 8) {
+                Text("目录")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 0)
+                CatalogHeaderLink(color: themeText) {
+                    showFullCatalog = true
+                }
+            }
 
             if isLoadingCatalog {
                 HStack(spacing: 8) {
@@ -302,9 +243,6 @@ struct RemoteShelfDetailView: View {
             } else if let info, info.chapterCountText != BookDetailInfo.noChapters {
                 chapterRow("首章", info.firstChapterText)
                 chapterRow("最新章", info.lastChapterText)
-                Text("完整目录请在阅读器中查看")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
             } else {
                 Text(BookDetailInfo.noCatalog)
                     .font(.system(size: 12.5))
@@ -406,6 +344,14 @@ struct RemoteShelfDetailView: View {
 ///
 /// 规则：只有「快照存在且来源地址与当前书籍一致」才直接使用，
 /// 否则重新读一次目录（复用远程阅读的文档打开能力，只取章节标题，不加载正文）。
+struct ShelfReaderTarget: Identifiable {
+    let id = UUID()
+    let book: Book
+    let chapter: Int?
+    let chapterKey: String?
+    let offset: Int?
+}
+
 @MainActor
 enum RemoteShelfDetailLoader {
     struct Resolved {

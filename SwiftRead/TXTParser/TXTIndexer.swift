@@ -35,7 +35,8 @@ enum TXTIndexer {
     /// 单行超长时允许的最大字节数（UTF-8 中文约 3 字节/字，约合 4000 字/章）。
     static let maxLineBytes = 12_000
     static let windowSize = 256 * 1024
-    static let indexVersion = 2
+    /// v3：修复超长章节续段标题无限叠加「（续）」的问题。
+    static let indexVersion = 3
 
     static func index(data: Data,
                       matcher: HeadingMatcher = .current(),
@@ -57,6 +58,10 @@ enum TXTIndexer {
         var bodyChars = 0
         var hasChapters = false
         var continuation = false
+        /// 续段的原始章名与序号。续段标题必须从原始章名重建，
+        /// 不能在上一段已带「（续）」的标题上继续追加。
+        var continuationBaseTitle = "正文 1"
+        var continuationIndex = 0
         var virtualIndex = 1
         /// 全文有效文字数量，用于拒绝「只有空白」的空文件。
         var meaningfulCharacters = 0
@@ -84,6 +89,18 @@ enum TXTIndexer {
             chapterChars = 0
             bodyChars = 0
             continuation = isContinuation
+            if !isContinuation {
+                continuationBaseTitle = newTitle
+                continuationIndex = 0
+            }
+        }
+
+        /// 续段标题：首段「（续）」，之后「（续 2）」「（续 3）」……
+        func nextContinuationTitle() -> String {
+            continuationIndex += 1
+            return continuationIndex == 1
+                ? continuationBaseTitle + "（续）"
+                : continuationBaseTitle + "（续 \(continuationIndex)）"
         }
 
         func appendLine(_ rawLine: String, start: Int, end: Int) {
@@ -97,12 +114,13 @@ enum TXTIndexer {
                 closeChapter(upTo: start)
                 splitOversizedLine(start: start,
                                    end: end,
-                                   baseTitle: title,
+                                   firstTitle: title,
                                    fallbackLevel: level,
+                                   continuationTitle: { nextContinuationTitle() },
                                    into: &records)
                 if hasChapters {
                     beginChapter(at: end,
-                                 newTitle: title + "（续 2）",
+                                 newTitle: nextContinuationTitle(),
                                  newLevel: level,
                                  isContinuation: true)
                 } else {
@@ -127,6 +145,8 @@ enum TXTIndexer {
                     level = heading.level
                     hasChapters = true
                     continuation = false
+                    continuationBaseTitle = heading.title
+                    continuationIndex = 0
                     chapterChars += lineLength
                 } else {
                     closeChapter(upTo: start)
@@ -147,7 +167,7 @@ enum TXTIndexer {
                 closeChapter(upTo: end)
                 if hasChapters {
                     beginChapter(at: end,
-                                 newTitle: title + "（续）",
+                                 newTitle: nextContinuationTitle(),
                                  newLevel: level,
                                  isContinuation: true)
                 } else {
@@ -293,8 +313,9 @@ enum TXTIndexer {
 
     private static func splitOversizedLine(start: Int,
                                            end: Int,
-                                           baseTitle: String,
+                                           firstTitle: String,
                                            fallbackLevel: Int,
+                                           continuationTitle: () -> String,
                                            into records: inout [TXTChapterRecord]) {
         let byteLength = end - start
         guard byteLength > 0 else { return }
@@ -304,7 +325,7 @@ enum TXTIndexer {
             let pieceStart = start + byteLength * index / pieces
             let pieceEnd = index == pieces - 1 ? end : start + byteLength * (index + 1) / pieces
             guard pieceEnd > pieceStart else { continue }
-            records.append(TXTChapterRecord(title: index == 0 ? baseTitle : "\(baseTitle)（续）",
+            records.append(TXTChapterRecord(title: index == 0 ? firstTitle : continuationTitle(),
                                             level: fallbackLevel,
                                             byteStart: pieceStart,
                                             byteEnd: pieceEnd,

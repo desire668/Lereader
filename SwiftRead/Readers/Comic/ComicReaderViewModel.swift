@@ -104,6 +104,8 @@ final class ComicReaderViewModel: ObservableObject {
 
     private let service: BookSourceService
     private let contentService: ComicContentService
+    /// 详情页目录传入的稳定章节 ID；目录刷新后仍能找回同一章。
+    private let startChapterKey: String?
     private var context: ModelContext?
     private var saveTask: Task<Void, Never>?
     private let store = ComicReaderPreferences.shared
@@ -235,11 +237,13 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     init(book: Book, link: RemoteBookLink, source: BookSource,
+         startChapterKey: String? = nil,
          service: BookSourceService = .shared,
          contentService: ComicContentService = ComicContentService()) {
         self.book = book
         self.link = link
         self.source = source
+        self.startChapterKey = startChapterKey
         self.service = service
         self.contentService = contentService
         self.mode = store.comicMode
@@ -287,8 +291,14 @@ final class ComicReaderViewModel: ObservableObject {
         }
         // 恢复上次位置：优先章节稳定键，其次索引。
         let saved = store.loadPosition(bookID: book.id)
-        currentChapter = Self.resolveChapterIndex(saved: saved, chapters: chapters)
-        await loadChapter(at: currentChapter, restoreImageIndex: saved?.imageIndex ?? 0)
+        if let startChapterKey,
+           let matched = chapters.firstIndex(where: { $0.id == startChapterKey }) {
+            currentChapter = matched
+            await loadChapter(at: matched, restoreImageIndex: 0)
+        } else {
+            currentChapter = Self.resolveChapterIndex(saved: saved, chapters: chapters)
+            await loadChapter(at: currentChapter, restoreImageIndex: saved?.imageIndex ?? 0)
+        }
     }
 
     private static func resolveChapterIndex(saved: ComicReadingPosition?,
@@ -369,9 +379,19 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     /// 从目录跳章。
-    func jump(to index: Int) async {
-        guard chapters.indices.contains(index), index != currentChapter else { return }
+    ///
+    /// `restart` 用于详情页「从这一章开始读」：即使目标就是当前章，
+    /// 也从第一张图重新开始，而不是恢复上次看到的那张。
+    func jump(to index: Int, restart: Bool = false) async {
+        guard chapters.indices.contains(index) else { return }
+        guard index != currentChapter || restart else { return }
         await loadChapter(at: index, restoreImageIndex: 0)
+    }
+
+    /// 按稳定章节 ID 跳章；目录刷新后章节序号变化也能找到同一章。
+    func jump(toStableKey key: String, restart: Bool = false) async {
+        guard let index = chapters.firstIndex(where: { $0.id == key }) else { return }
+        await jump(to: index, restart: restart)
     }
 
     // MARK: - 设置面板动作

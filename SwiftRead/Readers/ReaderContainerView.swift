@@ -35,10 +35,14 @@ struct ReaderContainerView: View {
     /// 换源成功后等 Sheet 收起再重开文档，避免在弹层动画期间重排。
     @State private var pendingSourceReload = false
 
-    init(book: Book, startChapter: Int? = nil, startOffset: Int? = nil) {
+    init(book: Book,
+         startChapter: Int? = nil,
+         startChapterKey: String? = nil,
+         startOffset: Int? = nil) {
         self.book = book
         _vm = StateObject(wrappedValue: ReaderViewModel(book: book,
                                                         startChapter: startChapter,
+                                                        startChapterKey: startChapterKey,
                                                         startOffset: startOffset))
     }
 

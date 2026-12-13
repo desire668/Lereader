@@ -12,6 +12,8 @@ import SwiftUI
 struct ReaderLauncher: View {
     let book: Book
     var startChapter: Int? = nil
+    /// 远程章节稳定 ID；与 `startChapter` 同时传入时优先按 ID 定位。
+    var startChapterKey: String? = nil
     var startOffset: Int? = nil
 
     @StateObject private var store = BookSourceStore.shared
@@ -32,10 +34,15 @@ struct ReaderLauncher: View {
 
     var body: some View {
         if isComic, let link, let source = comicSource {
-            ComicReaderView(book: book, link: link, source: source, startChapter: startChapter)
+            ComicReaderView(book: book,
+                            link: link,
+                            source: source,
+                            startChapter: startChapter,
+                            startChapterKey: startChapterKey)
         } else {
             ReaderContainerView(book: book,
                                 startChapter: startChapter,
+                                startChapterKey: startChapterKey,
                                 startOffset: startOffset)
         }
     }

@@ -80,6 +80,7 @@ final class ReaderViewModel: ObservableObject {
     private var themeManager: ThemeManager?
     private var appSettings: AppSettings?
     private let initialChapter: Int?
+    private let initialChapterKey: String?
     private let initialOffset: Int?
 
     private var contents: [Int: ChapterContent] = [:]
@@ -89,6 +90,8 @@ final class ReaderViewModel: ObservableObject {
     private var layoutStoreSignature = ""
     private var currentPageRange: NSRange?
     private var pendingAnchor: Int?
+    /// `book.lastReadCharOffset` 属于哪一章；跳章打开时不能把它带到新章节。
+    private var storedAnchorChapter: Int?
     private var availableSize: CGSize = .zero
     private var layoutSignature = ""
     private var neighborTask: Task<Void, Never>?
@@ -118,10 +121,14 @@ final class ReaderViewModel: ObservableObject {
     private var savedTime: TimeInterval = 0
     private var settingsCancellable: AnyCancellable?
 
-    init(book: Book, startChapter: Int? = nil, startOffset: Int? = nil) {
+    init(book: Book,
+         startChapter: Int? = nil,
+         startChapterKey: String? = nil,
+         startOffset: Int? = nil) {
         self.book = book
         self.settings = ReadingSettings()
         self.initialChapter = startChapter
+        self.initialChapterKey = startChapterKey
         self.initialOffset = startOffset
         // 替换净化默认关闭。三个状态必须区分：
         // - 配置不存在（新安装 / 旧版本从未动过开关）→ 关闭；
@@ -216,7 +223,10 @@ final class ReaderViewModel: ObservableObject {
                 throw BookDocumentError.corruptedFile("没有解析到可阅读的章节")
             }
             chapters = document.chapters
-            if let initialChapter {
+            if let initialChapterKey,
+               let matched = document.chapterIndex(forStableKey: initialChapterKey) {
+                currentChapter = matched
+            } else if let initialChapter {
                 currentChapter = min(max(initialChapter, 0), max(chapters.count - 1, 0))
             } else {
                 let stored = min(max(book.lastReadChapter, 0), max(chapters.count - 1, 0))
@@ -238,8 +248,10 @@ final class ReaderViewModel: ObservableObject {
             }
             if let initialOffset {
                 pendingAnchor = max(0, initialOffset)
-            } else if book.lastReadCharOffset > 0 {
+            } else if initialChapter == nil, initialChapterKey == nil,
+                      book.lastReadCharOffset > 0, currentChapter == book.lastReadChapter {
                 pendingAnchor = max(0, book.lastReadCharOffset)
+                storedAnchorChapter = currentChapter
             }
             loadAnnotations()
             sessionStart = Date()
@@ -304,7 +316,12 @@ final class ReaderViewModel: ObservableObject {
             } else {
                 currentChapter = min(max(book.lastReadChapter, 0), max(chapters.count - 1, 0))
             }
-            pendingAnchor = book.lastReadCharOffset > 0 ? book.lastReadCharOffset : nil
+            if book.lastReadCharOffset > 0, currentChapter == book.lastReadChapter {
+                pendingAnchor = book.lastReadCharOffset
+                storedAnchorChapter = currentChapter
+            } else {
+                pendingAnchor = nil
+            }
             loadAnnotations()
             isLoading = false
             await relayout(anchor: pendingAnchor, chapter: currentChapter)
@@ -757,6 +774,11 @@ final class ReaderViewModel: ObservableObject {
         }
     }
 
+    /// 章节的稳定 ID（远程书）。目录高亮用，不依赖标题。
+    func stableChapterKey(at index: Int) -> String? {
+        document?.stableKey(forChapter: index)
+    }
+
     func jumpToChapter(offset: Int) async {
         let target = currentChapter + offset
         guard target >= 0, target < chapters.count else { return }
@@ -1037,7 +1059,8 @@ final class ReaderViewModel: ObservableObject {
         guard await prepareChapter(currentChapter), let styled = styledContents[currentChapter] else { return nil }
         let mutable = NSMutableAttributedString(attributedString: styled)
         PageComposer.applyColors(mutable, theme: theme)
-        let offset = pendingAnchor ?? book.lastReadCharOffset
+        let offset = pendingAnchor
+            ?? (currentChapter == storedAnchorChapter ? book.lastReadCharOffset : 0)
         return (mutable, max(0, offset))
     }
 

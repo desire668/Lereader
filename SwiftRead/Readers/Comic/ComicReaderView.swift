@@ -27,12 +27,21 @@ struct ComicReaderView: View {
     /// 换源 Sheet 收起后才重载，避免在弹层动画期间重建阅读状态。
     @State private var pendingSourceReload = false
 
-    init(book: Book, link: RemoteBookLink, source: BookSource, startChapter: Int? = nil) {
-        _vm = StateObject(wrappedValue: ComicReaderViewModel(book: book, link: link, source: source))
+    init(book: Book,
+         link: RemoteBookLink,
+         source: BookSource,
+         startChapter: Int? = nil,
+         startChapterKey: String? = nil) {
+        _vm = StateObject(wrappedValue: ComicReaderViewModel(book: book,
+                                                             link: link,
+                                                             source: source,
+                                                             startChapterKey: startChapterKey))
         self.startChapter = startChapter
+        self.startChapterKey = startChapterKey
     }
 
     private let startChapter: Int?
+    private let startChapterKey: String?
 
     var body: some View {
         GeometryReader { proxy in
@@ -65,8 +74,16 @@ struct ComicReaderView: View {
                 UIApplication.shared.isIdleTimerDisabled = true
                 Task {
                     await vm.load()
-                    if let startChapter, startChapter != vm.currentChapter {
-                        await vm.jump(to: startChapter)
+                    // 稳定 ID 已在 load() 中定位；ID 对不上（目录已变化）或只传了索引时，
+                    // 再按索引补一次跳章，避免退回上次阅读位置。
+                    if let startChapter {
+                        let matchedKey = startChapterKey.map { key in
+                            vm.chapters.indices.contains(vm.currentChapter)
+                                && vm.chapters[vm.currentChapter].id == key
+                        } ?? false
+                        if !matchedKey {
+                            await vm.jump(to: startChapter, restart: true)
+                        }
                     }
                     #if DEBUG
                     // 免点击调试入口：截图验证设置面板用。
@@ -102,6 +119,7 @@ struct ComicReaderView: View {
                 showCatalog = false
                 Task { await vm.jump(to: index) }
             }
+            .environmentObject(appSettings)
         }
         .sheet(isPresented: $showSourceSwitch, onDismiss: {
             Task { await reloadAfterSourceSwitch() }
@@ -646,43 +664,33 @@ private struct ComicCatalogSheet: View {
     let onSelect: (Int) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
+    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var appSettings: AppSettings
 
-    private var filtered: [(offset: Int, element: RemoteChapter)] {
-        let all = Array(chapters.enumerated())
-        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return all }
-        return all.filter { $0.element.name.localizedCaseInsensitiveContains(query) }
+    private var entries: [CatalogEntry] {
+        DetailCatalogLoader.entries(from: chapters)
+    }
+
+    private var currentKey: String? {
+        chapters.indices.contains(currentIndex) ? chapters[currentIndex].id : nil
+    }
+
+    private var accent: Color {
+        Color(hex: appSettings.appAccentHex).legibleOnDark(colorScheme == .dark)
     }
 
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(filtered, id: \.element.id) { item in
-                    Button {
-                        onSelect(item.offset)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text(item.element.name)
-                                .font(.system(size: 14, weight: item.offset == currentIndex ? .medium : .regular))
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                            Spacer(minLength: 6)
-                            if item.offset == currentIndex {
-                                Text("当前")
-                                    .font(.system(size: 10))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.accentColor.opacity(0.15), in: Capsule())
-                            }
-                        }
-                        .contentShape(Rectangle())
-                        .padding(.vertical, 2)
-                    }
-                    .buttonStyle(.plain)
+            CatalogList(entries: entries,
+                        currentKey: currentKey,
+                        currentIndex: currentIndex,
+                        accent: accent,
+                        cachedChapterIndexes: nil,
+                        searchPrompt: "筛选章节") { entry in
+                if let index = entry.chapterIndex {
+                    onSelect(index)
                 }
             }
-            .listStyle(.plain)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "筛选章节")
             .navigationTitle("共 \(chapters.count) 话")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

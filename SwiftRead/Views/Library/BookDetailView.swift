@@ -10,19 +10,22 @@ struct BookDetailView: View {
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appSettings: AppSettings
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var vm = BookDetailViewModel()
     /// 简介默认折叠；只有内容确实较长时才提供展开按钮。
     @State private var summaryExpanded = false
+    @State private var showFullCatalog = false
+    @State private var pendingReaderTarget: LocalReaderTarget?
+    @State private var readerTarget: LocalReaderTarget?
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
+    private var themeText: Color { accent.legibleOnDark(colorScheme == .dark) }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    coverHeader
-                    titleBlock
-                    summarySection
+                    detailHeader
                     infoSection
                     catalogSection
                 }
@@ -43,118 +46,44 @@ struct BookDetailView: View {
                 }
             }
             .task { await vm.load(book: book) }
+            .navigationDestination(isPresented: $showFullCatalog) {
+                DetailCatalogView(book: book, document: vm.document) { selection in
+                    pendingReaderTarget = LocalReaderTarget(book: book,
+                                                            chapter: selection.chapter,
+                                                            chapterKey: selection.chapterKey,
+                                                            offset: selection.offset)
+                    showFullCatalog = false
+                }
+                .environmentObject(appSettings)
+            }
+            // 目录页退出动画结束后再全屏打开阅读器，避免两个转场互相打断。
+            .onChange(of: showFullCatalog) { _, presented in
+                guard !presented, let target = pendingReaderTarget else { return }
+                pendingReaderTarget = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    readerTarget = target
+                }
+            }
+            .fullScreenCover(item: $readerTarget) { target in
+                ReaderLauncher(book: target.book,
+                               startChapter: target.chapter,
+                               startChapterKey: target.chapterKey,
+                               startOffset: target.offset)
+            }
         }
         .tint(accent)
     }
 
-    // MARK: - 封面
-
-    private var coverHeader: some View {
-        ZStack {
-            if let image = CoverImageCache.image(for: book) {
-                // 背景用同一张封面模糊铺底。
-                // 用 Color 撑满卡片、图片放在 background 里，图片才会被提议整块尺寸；
-                // 直接把 scaledToFill 的 Image 放进 ZStack 会按自身比例缩成一条，两侧露出页面底色。
-                Color.clear
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 238)
-                    .background {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                    }
-                    .clipped()
-                    .blur(radius: 26, opaque: true)
-                    .overlay(Color.black.opacity(0.22))
-
-                // 前景保持原始比例完整显示，不拉伸、不裁切。
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxHeight: 210)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .shadow(color: .black.opacity(0.32), radius: 16, y: 8)
-                    .padding(.vertical, 14)
-            } else {
-                // 没有封面时沿用书架已有的默认封面样式，不另造一套。
-                BookCoverView(book: book)
-                    .frame(width: 140, height: 210)
-                    .padding(.vertical, 14)
-                    .background(Color.black.opacity(0.06))
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 238)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-
-    // MARK: - 书名 / 作者
-
-    private var titleBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(book.title)
-                .font(.system(size: 21, weight: .semibold))
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 8) {
-                Text(book.displayAuthor)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                if let info = vm.info {
-                    Text(info.formatText)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(accent.opacity(0.14), in: Capsule())
-                }
-            }
-        }
-    }
-
-    // MARK: - 简介
-
-    private var summarySection: some View {
-        card {
-            Text("简介")
-                .font(.system(size: 13, weight: .semibold))
-
-            if let summary = vm.summary {
-                Text(summary)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(4)
-                    .lineLimit(summaryExpanded ? nil : 4)
-                    .animation(.easeInOut(duration: 0.2), value: summaryExpanded)
-
-                if summary.count > 120 {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            summaryExpanded.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(summaryExpanded ? "收起" : "展开")
-                            Image(systemName: summaryExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-            } else if vm.isLoadingCatalog {
-                Text("正在读取…")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.tertiary)
-            } else {
-                Text(BookDetailInfo.noSummary)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
+    private var detailHeader: some View {
+        BookDetailHeader(book: book,
+                         statusText: "本地",
+                         formatText: vm.info?.formatText,
+                         summary: vm.summary,
+                         isLoadingSummary: vm.isLoadingCatalog,
+                         accent: accent,
+                         themeText: themeText,
+                         summaryExpanded: $summaryExpanded) {
+            EmptyView()
         }
     }
 
@@ -224,8 +153,14 @@ struct BookDetailView: View {
 
     private var catalogSection: some View {
         card {
-            Text("目录")
-                .font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 8) {
+                Text("目录")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 0)
+                CatalogHeaderLink(color: themeText) {
+                    showFullCatalog = true
+                }
+            }
 
             if let info = vm.info {
                 if vm.isLoadingCatalog {
@@ -242,9 +177,6 @@ struct BookDetailView: View {
                 } else {
                     chapterRow("首章", info.firstChapterText)
                     chapterRow("最新章", info.lastChapterText)
-                    Text("完整目录请在阅读器中查看")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
                 }
             }
         }
@@ -276,6 +208,14 @@ struct BookDetailView: View {
     }
 }
 
+private struct LocalReaderTarget: Identifiable {
+    let id = UUID()
+    let book: Book
+    let chapter: Int?
+    let chapterKey: String?
+    let offset: Int?
+}
+
 /// 详情页数据加载。
 ///
 /// 只读：不写 `Book`、不改阅读进度、不更新最近阅读时间。
@@ -284,6 +224,8 @@ final class BookDetailViewModel: ObservableObject {
     @Published private(set) var info: BookDetailInfo?
     @Published private(set) var summary: String?
     @Published private(set) var isLoadingCatalog = true
+    /// 本地书解析后的文档，完整目录页直接复用，避免再次解析。
+    private(set) var document: BookDocument?
 
     private var loadedBookID: UUID?
 
@@ -301,6 +243,7 @@ final class BookDetailViewModel: ObservableObject {
         do {
             let document = try await BookDocumentFactory.makeDocument(for: book)
             guard loadedBookID == book.id else { return }
+            self.document = document
             let span = ChapterSpan.resolve(from: document.catalogTitles)
             summary = document.summary
             info = Self.makeInfo(book: book,

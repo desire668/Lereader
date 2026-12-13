@@ -104,12 +104,25 @@ enum ChapterSpan {
         "cover", "title page", "copyright", "contents"
     ]
 
-    /// 章 / 节 / 回 / 篇 是正文单元；「卷」只是分部，优先级更低。
+    /// 章 / 节 / 回 / 篇 / 话 是正文单元；「卷」只是分部，优先级更低。
+    ///
+    /// 除了「第 12 章」，不少漫画源直接用阿拉伯数字编号（如「001 穿越成烂人」），
+    /// 这里一并识别，否则会退回目录首末项，把中间的公告当成首章 / 最新章。
     private static let chapterPattern = try? NSRegularExpression(
-        pattern: "第\\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\\s*[章节回篇]|(?i)(^|[^a-z])chapter\\s*\\d+")
+        pattern: "第\\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\\s*[章节回篇话]"
+            + "|^\\s*[0-9０-９]{1,4}\\s*[章节回篇话]"
+            + "|^\\s*[0-9０-９]{1,4}[.、:：]\\s*\\S"
+            + "|^\\s*[0-9０-９]{1,4}(?!\\s*[年月日号])\\s+\\S"
+            + "|^\\s*[0-9０-９]{1,3}(?![0-9０-９])"
+            + "|(?i)(^|[^a-z])chapter\\s*\\d+")
 
     private static let volumePattern = try? NSRegularExpression(
         pattern: "第\\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\\s*卷")
+
+    /// TXT 超长章节会拆成「原章名（续）」「原章名（续 2）」等分段。
+    /// 这些是同一章的续页，不应参与「首章 / 最新章」挑选。
+    private static let continuationSuffix = try? NSRegularExpression(
+        pattern: "[（(]\\s*续(?:\\s*\\d+)?\\s*[）)]\\s*$")
 
     struct Span: Equatable {
         var first: String?
@@ -124,7 +137,8 @@ enum ChapterSpan {
         guard !cleaned.isEmpty else { return Span(first: nil, last: nil) }
 
         let meaningful = cleaned.filter { !isBoundaryPage($0) }
-        let pool = meaningful.isEmpty ? cleaned : meaningful
+        let primary = meaningful.filter { !isContinuationTitle($0) }
+        let pool = primary.isEmpty ? (meaningful.isEmpty ? cleaned : meaningful) : primary
 
         let chapters = pool.filter { isChapterLike($0) }
         if !chapters.isEmpty {
@@ -139,6 +153,10 @@ enum ChapterSpan {
     static func isBoundaryPage(_ title: String) -> Bool {
         let lowered = title.lowercased()
         return boundaryKeywords.contains { lowered.contains($0) }
+    }
+
+    static func isContinuationTitle(_ title: String) -> Bool {
+        matches(title, continuationSuffix)
     }
 
     static func isChapterLike(_ title: String) -> Bool {

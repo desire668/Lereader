@@ -37,6 +37,11 @@ cp "$ROOT/SwiftRead/Services/Search/"{SearchScope,ExactMatchPolicy,SearchSourceK
 cp "$ROOT/SwiftRead/Views/Search/GlobalSearchViewModel.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSummaryText.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookDetailInfo.swift" "$WORK/"
+# M22 详情页完整目录：目录项身份与状态归因（纯模型，不依赖 SwiftUI）。
+cp "$ROOT/SwiftRead/Models/CatalogEntry.swift" "$WORK/"
+# 首末章挑选 + TXT 超长章节续段命名（纯 Foundation，可离线断言）。
+cp "$ROOT/SwiftRead/TXTParser/"{TXTIndexer,EncodingDetector}.swift "$WORK/"
+cp "$ROOT/tools/source-compat/tests/TXTIndexerTestStubs.swift" "$WORK/"
 cp "$ROOT/SwiftRead/EPUBParser/HTMLTokenizer.swift" "$WORK/"
 cp "$ROOT/SwiftRead/EPUBParser/OPFParser.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{LegadoCompat,XPathEngine,JsoupBridge,BookSourceVariableStore,BookSourceRuntime,ContentQuality,HTMLEngine,LegadoRuleEngine,LegadoJavaScriptEngine,LegadoJavaRuntime,BookSourceNetwork,BookSourceService,BookSourceMaintenance,BookSourceParser,BookSourceStore,BookSourceDiagnosticReport,BookSourceBatchOperations,BookSourceImporter}.swift "$WORK/"

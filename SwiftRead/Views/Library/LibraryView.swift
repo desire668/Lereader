@@ -144,7 +144,9 @@ struct LibraryView: View {
             .task {
                 await processPendingExternalFiles()
                 #if DEBUG
-                // 免点击调试入口：模拟器无法注入点击时，直接打开第一本漫画，
+                // 两个免点击入口互斥：同时触发会让阅读器全屏页与详情 Sheet
+                // 争抢同一个展示入口，表现为目录页和正文来回跳转。
+                // 漫画入口：模拟器无法注入点击时，直接打开第一本漫画，
                 // 用于验证漫画阅读器工具栏与设置面板。仅在启动参数开启时生效。
                 if UserDefaults.standard.bool(forKey: "debugOpenFirstComic"),
                    let comic = books.first(where: {
@@ -152,10 +154,9 @@ struct LibraryView: View {
                            store: BookSourceStore.shared) ?? false)
                    }) {
                     selectedBook = comic
-                }
-                // 免点击调试入口：打开第一本远程书的详情页，用于验证类型兜底控件。
-                if UserDefaults.standard.bool(forKey: "debugOpenRemoteDetail"),
+                } else if UserDefaults.standard.bool(forKey: "debugOpenRemoteDetail"),
                    let remote = books.first(where: { $0.isRemote }) {
+                    // 远程详情入口：验证类型兜底控件。
                     detailBook = remote
                 }
                 #endif
