@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/platform-iOS%2017.0%2B-lightgrey" alt="iOS 17.0+">
   <img src="https://img.shields.io/badge/Swift-5.0-orange" alt="Swift 5.0">
   <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20TextKit%202-blue" alt="SwiftUI + TextKit 2">
-  <img src="https://img.shields.io/badge/version-1.1.4-green" alt="1.1.4">
+  <img src="https://img.shields.io/badge/version-1.1.5-green" alt="1.1.5">
   <img src="https://github.com/desire668/Lereader/actions/workflows/release.yml/badge.svg" alt="Build Unsigned IPA">
 </p>
 
@@ -138,15 +138,21 @@ xcodebuild -project SwiftRead.xcodeproj -scheme SwiftRead \
 仓库内置 GitHub Actions 工作流（`.github/workflows/release.yml`）：推送 `v*` 形式的 tag 时，会在 macOS runner 上以 `CODE_SIGNING_ALLOWED=NO` 编译 Release 版本，把 `.app` 打成未签名 `.ipa` 并作为 Release 附件发布；也可以在 Actions 页面手动触发，仅下载构建产物。
 
 ```bash
-git tag v1.1.4
-git push origin v1.1.4
+git tag v1.1.5
+git push origin v1.1.5
 ```
 
-产物名为 `Lereader-1.1.4-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
+产物名为 `Lereader-1.1.5-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
 
 ## 版本
 
-当前版本 **1.1.4**（`MARKETING_VERSION = 1.1.4`，`CURRENT_PROJECT_VERSION = 16`）。
+当前版本 **1.1.5**（`MARKETING_VERSION = 1.1.5`，`CURRENT_PROJECT_VERSION = 17`）。
+
+v1.1.5：
+
+- 修复横屏阅读时顶部页眉被屏幕圆角裁切、只显示下半截的问题；页眉页脚同时避开横屏左右安全区
+- 修复横屏翻页偶尔丢失页尾文字的问题，分页范围完整覆盖正文，旋转后按真实排版尺寸重新分页并保持原阅读位置
+- 漫画图片移除双击放大，改为双指捏合临时缩放，松开双指平滑还原，不影响纵向滚动与工具栏点击
 
 v1.1.4：
 
