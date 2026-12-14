@@ -365,6 +365,10 @@ final class CurlPageHost: UIViewController {
         let hosting = UIHostingController(rootView: AnyView(unit))
         hosting.view.backgroundColor = UIColor(vm.theme.background)
         hosting.sizingOptions = []
+        // 页面安全区由 PageUnitView 的 contentInsets 手动处理。
+        // 宿主若再参与安全区布局，SwiftUI 会把整页上移（横屏底部安全区 20pt → 上移 10pt），
+        // 页眉被顶出屏幕，表现为顶部页眉只显示下半截。
+        hosting.safeAreaRegions = []
         addChild(hosting)
         view.addSubview(hosting.view)
         hosting.view.frame = view.bounds

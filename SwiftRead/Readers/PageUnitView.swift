@@ -50,6 +50,8 @@ struct PageUnitView: View {
                 if headerHeight > 0 {
                     headerBar
                         .frame(height: headerHeight)
+                        .padding(.leading, contentInsets.leading)
+                        .padding(.trailing, contentInsets.trailing)
                         .contentShape(Rectangle())
                         .onTapGesture(perform: onChromeTap)
                 }
@@ -80,6 +82,8 @@ struct PageUnitView: View {
                 if footerHeight > 0 {
                     footerBar
                         .frame(height: footerHeight)
+                        .padding(.leading, contentInsets.leading)
+                        .padding(.trailing, contentInsets.trailing)
                         .contentShape(Rectangle())
                         .onTapGesture(perform: onChromeTap)
                 }
