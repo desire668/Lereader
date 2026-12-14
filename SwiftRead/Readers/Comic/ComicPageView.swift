@@ -38,36 +38,144 @@ final class ComicPageAspectMemory: @unchecked Sendable {
     }
 }
 
-// MARK: - 条件手势
+// MARK: - 双指捏合手势
 
-/// 只在需要时挂载拖动手势。
+/// 把 UIKit `UIPinchGestureRecognizer` 桥接进 SwiftUI。
 ///
-/// SwiftUI 没有「条件挂手势」的直接写法：`.simultaneousGesture` 一旦挂上，
-/// 即使回调里什么都不做，手势识别器也已经参与竞争并吞掉外层容器的拖动。
-/// 用 ViewModifier 在 `enabled` 变化时真正增删手势，才能保证未放大时
-/// 纵向滚动 / 左右翻页正常工作。
-private struct ComicPanModifier<G: Gesture>: ViewModifier {
-    let enabled: Bool
-    let gesture: G
+/// 为什么不用 `MagnificationGesture`：它只在缩放值变化时回调，
+/// 拿不到「任意一根手指抬起」的准确时机，松手后图片会停在放大状态。
+/// UIKit 的 `.ended` / `.cancelled` 能可靠地触发还原。
+///
+/// 手势层与图片同尺寸（逐图挂载，不是全屏透明层），并与外层滚动手势并行识别：
+/// - `cancelsTouchesInView = false`：不吞点击，工具栏照常响应；
+/// - `delegate` 允许与滚动/翻页手势同时识别；
+/// - 双指期间外层 `UIScrollView` 的 `isScrollEnabled` 由这里临时关闭，
+///   保证捏合时页面不跟着上下跑，结束后立即恢复。
+private struct ComicPinchGestureOverlay: UIViewRepresentable {
+    let onChanged: (CGFloat) -> Void
+    let onEnded: () -> Void
 
-    func body(content: Content) -> some View {
-        if enabled {
-            content.simultaneousGesture(gesture)
-        } else {
-            content
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = ComicPinchHostView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator,
+                                             action: #selector(Coordinator.handle(_:)))
+        pinch.delegate = context.coordinator
+        // 不取消触摸：双指之外的单击继续交给 SwiftUI 的工具栏手势。
+        pinch.cancelsTouchesInView = false
+        pinch.delaysTouchesBegan = false
+        pinch.delaysTouchesEnded = false
+        view.addGestureRecognizer(pinch)
+        context.coordinator.pinch = pinch
+        context.coordinator.onChanged = onChanged
+        context.coordinator.onEnded = onEnded
+        view.onWindowChange = { [weak coordinator = context.coordinator] in
+            coordinator?.cancelWithoutCallback()
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onChanged = onChanged
+        context.coordinator.onEnded = onEnded
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.cancelWithoutCallback()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var pinch: UIPinchGestureRecognizer?
+        var onChanged: (CGFloat) -> Void = { _ in }
+        var onEnded: () -> Void = {}
+
+        private weak var scrollView: UIScrollView?
+        private var scrollWasEnabled = true
+        private var isPinching = false
+
+        @objc func handle(_ recognizer: UIPinchGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                isPinching = true
+                suspendScroll()
+            case .changed:
+                onChanged(recognizer.scale)
+            case .ended, .cancelled, .failed:
+                finishIfNeeded()
+            default:
+                break
+            }
+        }
+
+        func finishIfNeeded() {
+            guard isPinching else { return }
+            isPinching = false
+            resumeScroll()
+            onEnded()
+        }
+
+        /// 页面被移除时只恢复滚动，不再回调 SwiftUI 状态（避免视图销毁期间改状态）。
+        func cancelWithoutCallback() {
+            guard isPinching else { return }
+            isPinching = false
+            resumeScroll()
+        }
+
+        /// 捏合期间冻结外层滚动，避免双指缩放把页面一起拖走。
+        /// 只关闭 `isScrollEnabled`，不替换手势、不改 contentOffset，
+        /// 结束后原样恢复，滚动位置与布局都不受影响。
+        private func suspendScroll() {
+            guard let view = pinch?.view else { return }
+            var ancestor = view.superview
+            while let current = ancestor {
+                if let scroll = current as? UIScrollView {
+                    scrollView = scroll
+                    scrollWasEnabled = scroll.isScrollEnabled
+                    scroll.isScrollEnabled = false
+                    return
+                }
+                ancestor = current.superview
+            }
+        }
+
+        private func resumeScroll() {
+            scrollView?.isScrollEnabled = scrollWasEnabled
+            scrollView = nil
+        }
+
+        /// 与滚动/翻页手势并行：捏合不抢占，单指滚动仍由 UIScrollView 处理。
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+    }
+}
+
+/// 手势层被 LazyVStack 回收时不一定走 `dismantleUIView`；
+/// 视图一旦离开窗口就恢复外层滚动，避免 ScrollView 被永久锁住。
+private final class ComicPinchHostView: UIView {
+    var onWindowChange: (() -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            onWindowChange?()
         }
     }
 }
 
 // MARK: - 单张漫画页
 
-/// 一张漫画图片：异步加载、占位、失败重试、双击/双指缩放。
+/// 一张漫画图片：异步加载、占位、失败重试、双指临时缩放。
 ///
 /// 缩放实现要点：
 /// - 缩放作用在图片本身（`scaleEffect`），不改变布局尺寸，因此纵向滚动不会因为
 ///   放大而撑开内容高度、也不会把后续页面挤走；
-/// - 放大后拖动由 `DragGesture` 平移，位移被限制在图片边界内，不会拖出黑边；
-/// - 未放大时把拖动手势让给外层（滚动/翻页），避免手势冲突。
+/// - 缩放是临时的：双指松开（含取消/失败）立即平滑回到 1.0 倍；
+/// - 双击不再触发缩放，单击仍按原规则由外层切换工具栏。
 struct ComicPageView: View {
     let url: String
     let chapterKey: String
@@ -92,13 +200,10 @@ struct ComicPageView: View {
     /// 滚动时会出现明显的页面顶动。
     @State private var knownRatio: CGFloat?
 
-    // 缩放状态
-    @State private var scale: CGFloat = 1
-    @State private var lastScale: CGFloat = 1
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
+    // 临时缩放状态：手势结束即归零，不持久化、不记忆。
+    @State private var pinchScale: CGFloat = 1
 
-    private var maxScale: CGFloat { 4 }
+    private let maxScale: CGFloat = 3
 
     var body: some View {
         ZStack {
@@ -112,17 +217,21 @@ struct ComicPageView: View {
                     .resizable()
                     .interpolation(.high)
                     .frame(width: size.width, height: size.height)
-                    // 缩放与平移都作用在图片上，不参与布局。
-                    .scaleEffect(scale)
-                    .offset(offset)
-                    .onTapGesture(count: 2) { toggleZoom() }
-                    // 双指缩放用 simultaneousGesture：不能独占手势，否则外层
-                    // ScrollView / TabView 的滚动手势会被一起吞掉。
-                    .simultaneousGesture(zoomGesture)
-                    // 平移只在放大后才注册。未放大时**不挂**这个手势，
-                    // 拖动才会落到外层容器；如果只是挂上再在回调里 return，
-                    // 手势识别器已经抢走拖动序列，纵向滚动与左右翻页会全部失效。
-                    .modifier(ComicPanModifier(enabled: scale > 1.01, gesture: panGesture))
+                    // 图片本身不参与命中测试：双指由下方的捏合层接收，
+                    // 单击仍由外层内容区的 TapGesture 处理（识别器在祖先视图上）。
+                    .allowsHitTesting(false)
+                    // 缩放只作用于当前这张图片，且不参与布局。
+                    .scaleEffect(pinchScale)
+                    // 手势层用 background：尺寸由外层布局决定，不随 scaleEffect 放大。
+                    // 若用 overlay，手势层会跟着放大，双指张到边缘时可能离开识别范围。
+                    .background {
+                        ComicPinchGestureOverlay(
+                            onChanged: { value in
+                                pinchScale = min(max(value, 1), maxScale)
+                            },
+                            onEnded: resetPinchZoom
+                        )
+                    }
                     .frame(maxWidth: .infinity)
             } else if failed {
                 failureView
@@ -147,7 +256,7 @@ struct ComicPageView: View {
             await load()
         }
         .onChange(of: isActive) { _, active in
-            if !active { resetZoom() }
+            if !active { pinchScale = 1 }
         }
     }
 
@@ -170,68 +279,12 @@ struct ComicPageView: View {
 
     // MARK: - 手势
 
-    private var zoomGesture: some Gesture {
-        MagnificationGesture()
-            .onChanged { value in
-                scale = min(max(lastScale * value, 1), maxScale)
-            }
-            .onEnded { _ in
-                lastScale = scale
-                if scale <= 1.01 {
-                    resetZoom()
-                } else {
-                    clampOffset()
-                }
-            }
-    }
-
-    /// 放大后的平移手势。
-    ///
-    /// 只在 `scale > 1.01` 时才挂到视图上：未放大时**完全不注册**这个手势，
-    /// 拖动事件才会落到外层 ScrollView / 分页容器上。
-    /// 之前无条件挂载、只在 onChanged 里 `return`，手势识别器已经抢走了拖动序列，
-    /// 结果纵向滚动与左右翻页全部失效。
-    private var panGesture: some Gesture {
-        DragGesture(minimumDistance: 4)
-            .onChanged { value in
-                offset = CGSize(width: lastOffset.width + value.translation.width,
-                                height: lastOffset.height + value.translation.height)
-            }
-            .onEnded { _ in
-                lastOffset = offset
-                clampOffset()
-            }
-    }
-
-    private func toggleZoom() {
-        withAnimation(.easeInOut(duration: 0.22)) {
-            if scale > 1.01 {
-                resetZoom()
-            } else {
-                scale = 2.2
-                lastScale = 2.2
-            }
+    /// 双指结束后的平滑还原。只改 `scaleEffect`，不触发图片重新加载或布局重排。
+    private func resetPinchZoom() {
+        guard pinchScale != 1 else { return }
+        withAnimation(.easeOut(duration: 0.24)) {
+            pinchScale = 1
         }
-    }
-
-    private func resetZoom() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            scale = 1
-            lastScale = 1
-            offset = .zero
-            lastOffset = .zero
-        }
-    }
-
-    /// 限制平移范围：放大后最多拖到图片边缘，不留黑边。
-    private func clampOffset() {
-        guard let image else { return }
-        let size = Self.displaySize(image: image, width: displayWidth, fitHeight: fitHeight)
-        let maxX = max((size.width * scale - size.width) / 2, 0)
-        let maxY = max((size.height * scale - size.height) / 2, 0)
-        offset = CGSize(width: min(max(offset.width, -maxX), maxX),
-                        height: min(max(offset.height, -maxY), maxY))
-        lastOffset = offset
     }
 
     // MARK: - 状态视图
