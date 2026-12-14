@@ -458,7 +458,32 @@ enum PageComposer {
             }
         }
 
+        // 页尾换行符在切片重新排版时会单独占一行，横屏可用行数少，
+        // 正好卡在页底时会把最后一行文字挤出容器（表现为翻页丢几行）。
+        // 放在高亮处理之后裁剪，避免局部范围越界；分页范围仍保留换行符，
+        // 因此「按范围拼接 == 原文」的完整性不受影响。
+        trimTrailingLineBreaks(page)
+
         return page
+    }
+
+    /// 去掉页面末尾的换行符（仅渲染层，不改分页范围）。
+    ///
+    /// 换行符不承载可见文字，删掉不会丢内容；分页范围仍完整保留它，
+    /// 因此「按范围拼接 == 原文」的完整性校验不受影响。
+    private static func trimTrailingLineBreaks(_ page: NSMutableAttributedString) {
+        var end = page.length
+        while end > 0 {
+            let scalar = (page.string as NSString).character(at: end - 1)
+            if scalar == 10 || scalar == 13 {
+                end -= 1
+            } else {
+                break
+            }
+        }
+        if end < page.length {
+            page.deleteCharacters(in: NSRange(location: end, length: page.length - end))
+        }
     }
 
     static func applyColors(_ page: NSMutableAttributedString, theme: ReadingTheme) {
