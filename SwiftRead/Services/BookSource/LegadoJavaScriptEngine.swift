@@ -62,7 +62,16 @@ final class LegadoJavaScriptEngine {
     }
 
     func evaluate(_ code: String, result input: String, context: LegadoRuleContext) -> [String] {
-        evaluate(code, result: input, resultObject: nil, context: context)
+        evaluate(code, result: input, resultObject: nil, context: context,
+                 preserveEmpty: false)
+    }
+
+    /// `bodyJs` 需要区分「脚本显式返回空串」与「脚本抛异常/无返回值」。
+    func evaluateBodyScript(_ code: String,
+                            result input: String,
+                            context: LegadoRuleContext) -> String? {
+        evaluate(code, result: input, resultObject: nil, context: context,
+                 preserveEmpty: true).first
     }
 
     /// 列表级脚本：`result` 绑成「节点 HTML 数组」。
@@ -75,14 +84,16 @@ final class LegadoJavaScriptEngine {
                  result: resultItems.joined(),
                  resultObject: nil,
                  resultItems: resultItems,
-                 context: context)
+                 context: context,
+                 preserveEmpty: false)
     }
 
     func evaluate(_ code: String,
                   result input: String,
                   resultObject: Any?,
                   resultItems: [String]? = nil,
-                  context: LegadoRuleContext) -> [String] {
+                  context: LegadoRuleContext,
+                  preserveEmpty: Bool = false) -> [String] {
         var output: [String] = []
         let semaphore = DispatchSemaphore(value: 0)
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -91,7 +102,9 @@ final class LegadoJavaScriptEngine {
         queue.async {
             let js = JSContext()!
             var logs: [String] = []
+            var hadException = false
             js.exceptionHandler = { _, exception in
+                hadException = true
                 if let message = exception?.toString() {
                     logs.append("JS 异常: " + message)
                 }
@@ -129,20 +142,22 @@ final class LegadoJavaScriptEngine {
             js.setObject(context.baseURL?.absoluteString ?? "", forKeyedSubscript: "baseUrl" as NSString)
             js.setObject(context.page, forKeyedSubscript: "page" as NSString)
             js.setObject(context.source.name, forKeyedSubscript: "sourceName" as NSString)
-            js.setObject(context.book, forKeyedSubscript: "book" as NSString)
+            self.installBookObject(in: js, context: context)
             js.setObject(context.variables, forKeyedSubscript: "vars" as NSString)
             // 阅读 3.0 的脚本直接引用 `key` / `page`，不注入会抛 ReferenceError（不是 undefined）。
             for (name, value) in context.variables {
                 js.setObject(value, forKeyedSubscript: name as NSString)
             }
-            self.installJavaBridge(in: js, source: context.source)
+            self.installJavaBridge(in: js, source: context.source, context: context)
             self.installPolyfills(in: js)
             LegadoJavaRuntime.install(in: js, source: context.source)
             JsoupBridge.install(in: js)
             self.installScriptLibrary(in: js, source: context.source)
 
             let value = js.evaluateScript(trimmed)
+            var explicitResult = false
             if let value, !value.isUndefined, !value.isNull {
+                explicitResult = true
                 if value.isArray {
                     // 数组元素必须优先按「JS 侧 toString」取值，不能用 toArray()：
                     //
@@ -195,10 +210,12 @@ final class LegadoJavaScriptEngine {
                         }
                     } else if !string.isEmpty, string != "undefined" {
                         output = [Self.normalizeJSON(string)]
+                    } else if preserveEmpty, !hadException {
+                        output = [""]
                     }
                 }
             }
-            if output.isEmpty,
+            if output.isEmpty, !explicitResult,
                let fallback = js.objectForKeyedSubscript("result"),
                !fallback.isUndefined, !fallback.isNull {
                 let string = fallback.toString() ?? ""
@@ -219,6 +236,34 @@ final class LegadoJavaScriptEngine {
             return []
         }
         return output
+    }
+
+    /// `book` 在 Legado 里既是当前书籍对象，也是书籍级变量入口。
+    /// 变量作用域按「书源 + 书籍地址」隔离，避免不同书之间串值。
+    private func installBookObject(in js: JSContext, context: LegadoRuleContext) {
+        let bookObject = JSValue(newObjectIn: js)
+        for (key, value) in context.book {
+            bookObject?.setObject(value, forKeyedSubscript: key as NSString)
+        }
+        let sourceKey = context.source.sourceURL
+        let bookKey = context.book["bookUrl"] ?? context.book["origin"] ?? ""
+        let store = BookSourceVariableStore.shared
+        let getVariable: @convention(block) (String) -> String = { key in
+            store.bookVariable(key, for: sourceKey, bookKey: bookKey) ?? ""
+        }
+        let putVariable: @convention(block) (String, String) -> String = { key, value in
+            store.setBookVariable(value, key: key, for: sourceKey, bookKey: bookKey)
+        }
+        let removeVariable: @convention(block) (String) -> Void = { key in
+            store.removeBookVariable(key, for: sourceKey, bookKey: bookKey)
+        }
+        bookObject?.setObject(getVariable, forKeyedSubscript: "getVariable" as NSString)
+        bookObject?.setObject(putVariable, forKeyedSubscript: "putVariable" as NSString)
+        bookObject?.setObject(putVariable, forKeyedSubscript: "setVariable" as NSString)
+        bookObject?.setObject(removeVariable, forKeyedSubscript: "removeVariable" as NSString)
+        bookObject?.setObject(getVariable, forKeyedSubscript: "get" as NSString)
+        bookObject?.setObject(putVariable, forKeyedSubscript: "put" as NSString)
+        js.setObject(bookObject, forKeyedSubscript: "book" as NSString)
     }
 
     /// 执行返回结构化数据的脚本（exploreUrl 的分组数组）。
@@ -380,7 +425,9 @@ final class LegadoJavaScriptEngine {
         js.evaluateScript(library)
     }
 
-    private func installJavaBridge(in js: JSContext, source: BookSource?) {
+    private func installJavaBridge(in js: JSContext,
+                                   source: BookSource?,
+                                   context: LegadoRuleContext? = nil) {
         let java = JSValue(newObjectIn: js)
         // 请求头必须走「执行 header 脚本后的结果」，不能用原始 JSON 文本：
         // 韩国漫画 8357 的 header 是 JS（读 Cookie + 拼 Accept-Language），站点缺这个头
@@ -391,9 +438,26 @@ final class LegadoJavaScriptEngine {
         // `java.ajax(url + "," + JSON.stringify({method:"POST", body:"...", headers:{...}}))`。
         // 书旗这类纯 APP 接口书源的所有请求都走这个写法，把整串当 URL 会直接失败。
         let ajax: @convention(block) (String) -> String = { raw in
-            let spec = LegadoRequestSpec.parse(raw)
-            var headers = baseHeaders
-            spec.headers.forEach { headers[$0.key] = $0.value }
+            var spec = LegadoRequestSpec.parse(raw)
+            if let source,
+               let js = spec.js?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !js.isEmpty {
+                var jsContext = context ?? LegadoRuleContext(source: source,
+                                                             baseURL: URL(string: source.sourceURL))
+                jsContext.baseURL = jsContext.baseURL ?? URL(string: source.sourceURL)
+                if let output = LegadoJavaScriptEngine.shared
+                    .evaluate(js, result: spec.url, context: jsContext).first,
+                   !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    spec.url = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            if BookSourceNetwork.makeURL(spec.url) == nil,
+               let base = context?.baseURL ?? source.flatMap({ URL(string: $0.sourceURL) }),
+               let absolute = URL(string: spec.url, relativeTo: base)?.absoluteString {
+                spec.url = absolute
+            }
+            let headers = BookSourceNetwork.mergeHeaders(base: baseHeaders,
+                                                         override: spec.headers)
             let charset = spec.charset ?? source?.string("charset")
             do {
                 let response = try BookSourceNetwork.shared.fetchSyncResponse(urlString: spec.url,
@@ -401,7 +465,17 @@ final class LegadoJavaScriptEngine {
                                                                              body: spec.body,
                                                                              headers: headers,
                                                                              charset: charset,
-                                                                             referer: referer)
+                                                                             referer: referer,
+                                                                             retry: spec.retry)
+                if let bodyJs = spec.bodyJs, let source {
+                    var bodyContext = context ?? LegadoRuleContext(source: source,
+                                                                   baseURL: response.finalURL)
+                    bodyContext.baseURL = response.finalURL
+                    if let output = LegadoJavaScriptEngine.shared.evaluateBodyScript(
+                        bodyJs, result: response.text, context: bodyContext) {
+                        return output
+                    }
+                }
                 return response.text
             } catch {
                 return ""
@@ -412,7 +486,10 @@ final class LegadoJavaScriptEngine {
             var headers = baseHeaders
             if let data = headersJSON.data(using: .utf8),
                let extra = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                for (key, value) in extra { headers["\(key)"] = "\(value)" }
+                let override = extra.reduce(into: [String: String]()) {
+                    $0["\($1.key)"] = "\($1.value)"
+                }
+                headers = BookSourceNetwork.mergeHeaders(base: headers, override: override)
             }
             var payload: [String: Any] = ["code": 0, "body": "", "headers": [String: String]()]
             do {
@@ -493,7 +570,9 @@ final class LegadoJavaScriptEngine {
             let html = (target.isUndefined || target.isNull)
                 ? self.inputProxy(js)
                 : (target.toString() ?? "")
-            return LegadoJavaScriptEngine.selectorText(selector, in: HTMLDocument.parse(html))
+            return LegadoJavaScriptEngine.selectorText(selector,
+                                                       in: HTMLDocument.parse(html),
+                                                       context: context)
         }
         // JsonPath 桥：`Packages.com.jayway.jsonpath.JsonPath.read(json, path)`。
         // 返回 JSON 编码的值（字符串带引号，对象/数组为 JSON），由 JS 侧原样转交；
@@ -532,8 +611,14 @@ final class LegadoJavaScriptEngine {
     }
 
     /// `java.getString` 的选择器语义：终止符（text / textNodes / @attr）与普通 CSS 都要支持。
-    static func selectorText(_ selector: String, in document: HTMLDocument) -> String {
+    static func selectorText(_ selector: String,
+                             in document: HTMLDocument,
+                             context: LegadoRuleContext? = nil) -> String {
         let trimmed = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let context {
+            let values = LegadoRuleEngine.values(trimmed, in: [document.root], context: context)
+            if !values.isEmpty { return values.joined(separator: "\n") }
+        }
         switch trimmed.lowercased() {
         case "text", "@text", "all":
             return document.root.textContent

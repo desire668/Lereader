@@ -291,9 +291,8 @@ enum RuleScriptAnalyzer {
         guard !trimmed.isEmpty else { return result }
 
         // 是否脚本规则（`@js:` / `<js>`）：脚本与选择器的分析方式不同。
-        let isScript = LegadoRuleEngine.jsBody(trimmed) != nil
-            || trimmed.hasPrefix("@js:")
-            || trimmed.contains("<js>")
+        let lower = trimmed.lowercased()
+        let isScript = lower.hasPrefix("@js:") || lower.contains("<js>")
 
         // --- 图片标签 ---
         // 统计 `<img` 出现次数（脚本里拼 HTML 字符串是最典型的漫画正文写法）。

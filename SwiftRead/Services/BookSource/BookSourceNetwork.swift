@@ -8,6 +8,13 @@ struct BookSourceResponse {
     let statusCode: Int
 }
 
+struct DecodedDataURL: Equatable {
+    let data: Data
+    let text: String
+    let mimeType: String
+    let charset: String?
+}
+
 enum BookSourceNetworkError: LocalizedError {
     case invalidURL(String)
     case httpStatus(Int)
@@ -15,6 +22,7 @@ enum BookSourceNetworkError: LocalizedError {
     case decodingFailed
     case transport(String)
     case timeout
+    case cancelled
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +32,7 @@ enum BookSourceNetworkError: LocalizedError {
         case .decodingFailed: return "无法解码响应内容（编码不受支持）"
         case .transport(let m): return "网络请求失败：\(m)"
         case .timeout: return "网络请求超时"
+        case .cancelled: return "网络请求已取消"
         }
     }
 }
@@ -62,15 +71,57 @@ final class BookSourceNetwork {
                charset: String? = nil,
                referer: String? = nil,
                timeout: Int? = nil,
-               allowChallengeRetry: Bool = true) async throws -> BookSourceResponse {
+               allowChallengeRetry: Bool = true,
+               retry: Int? = nil) async throws -> BookSourceResponse {
+        if let local = Self.decodeDataURL(urlString) {
+            let finalURL = Self.makeURL(urlString) ?? URL(fileURLWithPath: "/")
+            return BookSourceResponse(data: local.data, text: local.text,
+                                      finalURL: finalURL, statusCode: 200)
+        }
+        let maxRetries = max(0, retry ?? 0)
+        var attempt = 0
+        while true {
+            if Task.isCancelled { throw BookSourceNetworkError.cancelled }
+            do {
+                return try await fetchOnce(urlString: urlString,
+                                           method: method,
+                                           body: body,
+                                           bodyData: bodyData,
+                                           headers: headers,
+                                           charset: charset,
+                                           referer: referer,
+                                           timeout: timeout,
+                                           allowChallengeRetry: allowChallengeRetry)
+            } catch let error as BookSourceNetworkError {
+                if attempt < maxRetries, Self.shouldRetry(error) {
+                    attempt += 1
+                    continue
+                }
+                throw error
+            } catch is CancellationError {
+                throw BookSourceNetworkError.cancelled
+            }
+        }
+    }
+
+    private func fetchOnce(urlString: String,
+                           method: String,
+                           body: String?,
+                           bodyData: Data?,
+                           headers: [String: String],
+                           charset: String?,
+                           referer: String?,
+                           timeout: Int?,
+                           allowChallengeRetry: Bool) async throws -> BookSourceResponse {
         guard let url = Self.makeURL(urlString) else {
             throw BookSourceNetworkError.invalidURL(urlString)
         }
+        let httpMethod = method.uppercased() == "POST" ? "POST" : "GET"
         var request = URLRequest(url: url)
-        request.httpMethod = method.uppercased() == "POST" ? "POST" : "GET"
+        request.httpMethod = httpMethod
         request.timeoutInterval = TimeInterval(timeout ?? BookSourceRuntime.shared.contentTimeout)
 
-        var merged = headers
+        var merged = Self.mergeHeaders(base: headers)
         // UA 兜底：书源没写 User-Agent 时给一个，避免部分站点直接 403。
         //
         // 刻意**不用**完整的 Safari UA（`...Version/17.0 Mobile/15E148 Safari/604.1`）：
@@ -83,34 +134,31 @@ final class BookSourceNetwork {
         if let referer, merged.keys.first(where: { $0.lowercased() == "referer" }) == nil {
             merged["Referer"] = referer
         }
+        if httpMethod == "POST" {
+            if let bodyData {
+                if Self.headerValue("Content-Type", in: merged) == nil {
+                    merged["Content-Type"] = "application/octet-stream"
+                }
+                request.httpBody = bodyData
+            } else if let body {
+                var contentType = Self.headerValue("Content-Type", in: merged)
+                if contentType == nil {
+                    let suffix = charset.map { "; charset=\($0)" } ?? ""
+                    contentType = "application/x-www-form-urlencoded\(suffix)"
+                    merged["Content-Type"] = contentType
+                }
+                request.httpBody = Self.encodedBody(body,
+                                                    contentType: contentType,
+                                                    charset: charset)
+            }
+        }
         for (key, value) in merged {
             request.setValue(value, forHTTPHeaderField: key)
-        }
-        if let bodyData, request.httpMethod == "POST" {
-            // 二进制请求体（jsLib 的 java.net.URL 垫片）：原样发送，不做任何编码转换。
-            request.httpBody = bodyData
-            if request.value(forHTTPHeaderField: "Content-Type") == nil {
-                request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            }
-        } else if let body, request.httpMethod == "POST" {
-            // 中文站点的搜索表单常要求 GBK 编码的请求体，用 UTF-8 提交会得到空结果。
-            let encoding = Self.encoding(forName: charset)
-            if encoding != .utf8 {
-                request.httpBody = Self.percentEncodedForm(body, encoding: encoding)
-                if request.value(forHTTPHeaderField: "Content-Type") == nil {
-                    request.setValue("application/x-www-form-urlencoded; charset=\(charset ?? "utf-8")",
-                                     forHTTPHeaderField: "Content-Type")
-                }
-            } else {
-                request.httpBody = body.data(using: .utf8)
-                if request.value(forHTTPHeaderField: "Content-Type") == nil {
-                    request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-                }
-            }
         }
 
         do {
             let (data, response) = try await session.data(for: request)
+            if Task.isCancelled { throw BookSourceNetworkError.cancelled }
             if let http = response as? HTTPURLResponse, !(200..<400).contains(http.statusCode) {
                 throw BookSourceNetworkError.httpStatus(http.statusCode)
             }
@@ -123,20 +171,36 @@ final class BookSourceNetwork {
             if allowChallengeRetry, Self.isCookieChallenge(text),
                let cookies = Self.solveCookieChallenge(text, url: finalURL), !cookies.isEmpty {
                 Self.store(cookies: cookies, url: finalURL)
-                return try await fetch(urlString: urlString, method: method, body: body,
-                                       bodyData: bodyData,
-                                       headers: headers, charset: charset, referer: referer,
-                                       allowChallengeRetry: false)
+                return try await fetchOnce(urlString: urlString, method: method, body: body,
+                                           bodyData: bodyData, headers: headers,
+                                           charset: charset, referer: referer,
+                                           timeout: timeout, allowChallengeRetry: false)
             }
 
             return BookSourceResponse(data: data, text: text, finalURL: finalURL,
                                       statusCode: (response as? HTTPURLResponse)?.statusCode ?? 200)
         } catch let error as BookSourceNetworkError {
             throw error
+        } catch is CancellationError {
+            throw BookSourceNetworkError.cancelled
+        } catch let error as URLError where error.code == .cancelled {
+            throw BookSourceNetworkError.cancelled
         } catch let error as URLError where error.code == .timedOut {
             throw BookSourceNetworkError.timeout
         } catch {
             throw BookSourceNetworkError.transport(error.localizedDescription)
+        }
+    }
+
+    /// 重试只覆盖瞬时故障；无效地址、取消、解码失败和明确的 4xx 不重试。
+    static func shouldRetry(_ error: BookSourceNetworkError) -> Bool {
+        switch error {
+        case .timeout, .transport:
+            return true
+        case .httpStatus(let code):
+            return code == 408 || code == 429 || code >= 500
+        case .invalidURL, .emptyResponse, .decodingFailed, .cancelled:
+            return false
         }
     }
 
@@ -220,7 +284,8 @@ final class BookSourceNetwork {
                            bodyData: Data? = nil,
                            headers: [String: String] = [:],
                            charset: String? = nil,
-                           referer: String? = nil) throws -> BookSourceResponse {
+                           referer: String? = nil,
+                           retry: Int? = nil) throws -> BookSourceResponse {
         var result: Result<BookSourceResponse, Error>?
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached {
@@ -231,7 +296,8 @@ final class BookSourceNetwork {
                                                                         bodyData: bodyData,
                                                                         headers: headers,
                                                                         charset: charset,
-                                                                        referer: referer)
+                                                                        referer: referer,
+                                                                        retry: retry)
                 result = .success(response)
             } catch {
                 result = .failure(error)
@@ -254,10 +320,168 @@ final class BookSourceNetwork {
 
     // MARK: - URL / 编码
 
+    /// 请求头合并：名称大小写不敏感，后者覆盖前者，最终只保留一个同名头。
+    static func mergeHeaders(base: [String: String],
+                             override extra: [String: String] = [:]) -> [String: String] {
+        var result: [String: String] = [:]
+        var originalKeyByLower: [String: String] = [:]
+        func apply(_ key: String, _ value: String) {
+            let lower = key.lowercased()
+            if let previous = originalKeyByLower[lower] {
+                result.removeValue(forKey: previous)
+            }
+            originalKeyByLower[lower] = key
+            result[key] = value
+        }
+        for (key, value) in base { apply(key, value) }
+        for (key, value) in extra { apply(key, value) }
+        return result
+    }
+
+    static func headerValue(_ name: String, in headers: [String: String]) -> String? {
+        let target = name.lowercased()
+        return headers.first { $0.key.lowercased() == target }?.value
+    }
+
+    /// 表单体按 `application/x-www-form-urlencoded` 编码；JSON / XML 等原样按字符集转字节。
+    static func encodedBody(_ body: String,
+                            contentType: String?,
+                            charset: String?) -> Data? {
+        let effectiveCharset = charset ?? charsetFromContentType(contentType)
+        let encoding = encoding(forName: effectiveCharset)
+        let type = (contentType ?? "application/x-www-form-urlencoded").lowercased()
+        if type.contains("application/x-www-form-urlencoded") {
+            return percentEncodedForm(body, encoding: encoding)
+        }
+        return body.data(using: encoding) ?? body.data(using: .utf8)
+    }
+
+    /// 从 `Content-Type: ...; charset=gbk` 中取字符集。
+    static func charsetFromContentType(_ contentType: String?) -> String? {
+        guard let contentType else { return nil }
+        for part in contentType.components(separatedBy: ";").dropFirst() {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.lowercased().hasPrefix("charset=") else { continue }
+            let value = String(trimmed.dropFirst("charset=".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'"))
+            if !value.isEmpty { return value }
+        }
+        return nil
+    }
+
+    /// 从 HTML `<meta charset>` / `http-equiv` / XML 声明中识别编码。
+    static func sniffHTMLCharset(_ data: Data) -> String? {
+        let prefix = String(decoding: data.prefix(16_384), as: UTF8.self)
+        let patterns = [
+            #"<meta\b[^>]*?charset\s*=\s*["']?\s*([A-Za-z0-9._-]+)"#,
+            #"<\?xml\b[^>]*?encoding\s*=\s*["']([A-Za-z0-9._-]+)["']"#
+        ]
+        let range = NSRange(location: 0, length: (prefix as NSString).length)
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                  let match = regex.firstMatch(in: prefix, options: [], range: range),
+                  match.numberOfRanges > 1,
+                  let valueRange = Range(match.range(at: 1), in: prefix) else {
+                continue
+            }
+            let name = String(prefix[valueRange])
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'"))
+            if !name.isEmpty { return name }
+        }
+        return nil
+    }
+
+    /// 解析 RFC 2397 `data:` URL（明文、percent-encoded、base64）。
+    static func decodeDataURL(_ raw: String) -> DecodedDataURL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("data:") else { return nil }
+        let remainder = String(trimmed.dropFirst(5))
+        guard let comma = remainder.firstIndex(of: ",") else { return nil }
+        let metadata = String(remainder[..<comma])
+        let payload = String(remainder[remainder.index(after: comma)...])
+        let parts = metadata.split(separator: ";", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let mimeType = parts.first.flatMap { $0.isEmpty ? nil : $0 } ?? "text/plain"
+        var charset: String?
+        var isBase64 = false
+        for part in parts.dropFirst() {
+            let lower = part.lowercased()
+            if lower == "base64" {
+                isBase64 = true
+            } else if lower.hasPrefix("charset=") {
+                charset = String(part.dropFirst("charset=".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'"))
+            }
+        }
+
+        let decodedBytes = percentDecodeDataPayload(payload)
+        let data: Data
+        if isBase64 {
+            let base64 = String(decoding: decodedBytes, as: UTF8.self)
+            guard let decoded = Data(base64Encoded: base64,
+                                     options: [.ignoreUnknownCharacters]) else {
+                return nil
+            }
+            data = decoded
+        } else {
+            data = Data(decodedBytes)
+        }
+        let effectiveCharset = charset ?? sniffHTMLCharset(data)
+        let text = decode(data, charset: effectiveCharset, response: nil)
+        return DecodedDataURL(data: data, text: text, mimeType: mimeType, charset: charset)
+    }
+
+    private static func percentDecodeDataPayload(_ payload: String) -> [UInt8] {
+        let bytes = Array(payload.utf8)
+        var output: [UInt8] = []
+        var index = 0
+        while index < bytes.count {
+            if bytes[index] == 0x25, index + 2 < bytes.count,
+               let high = hexValue(bytes[index + 1]),
+               let low = hexValue(bytes[index + 2]) {
+                output.append((high << 4) | low)
+                index += 3
+            } else {
+                output.append(bytes[index])
+                index += 1
+            }
+        }
+        return output
+    }
+
+    private static func hexValue(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 48...57: return byte - 48
+        case 65...70: return byte - 55
+        case 97...102: return byte - 87
+        default: return nil
+        }
+    }
+
+    private static func percentEncodedDataURL(_ raw: String) -> String? {
+        let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?[]@!$&'()*+,;=%".utf8)
+        var output = ""
+        for byte in raw.utf8 {
+            if allowed.contains(byte) {
+                output.append(Character(UnicodeScalar(byte)))
+            } else {
+                output += String(format: "%%%02X", byte)
+            }
+        }
+        return output
+    }
+
     /// 兼容带反斜杠的复制文本（`https\://host\/path`），但只在确实不是合法 URL 时处理。
     static func makeURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("data:") {
+            guard let encoded = percentEncodedDataURL(trimmed),
+                  let url = URL(string: encoded), url.scheme?.lowercased() == "data" else {
+                return nil
+            }
+            return url
+        }
         if let url = URL(string: trimmed), url.scheme != nil { return url }
         let unescaped = unescapeMarkdown(trimmed)
         if unescaped != trimmed, let url = URL(string: unescaped), url.scheme != nil { return url }
@@ -302,6 +526,10 @@ final class BookSourceNetwork {
            let text = decode(data, encodingName: name) {
             return text
         }
+        if let sniffed = sniffHTMLCharset(data),
+           let text = decode(data, encodingName: sniffed) {
+            return text
+        }
         // 优先 UTF-8，失败后按常见中文编码回退。
         if let text = String(data: data, encoding: .utf8) { return text }
         if let text = decode(data, encodingName: "gb18030") { return text }
@@ -318,7 +546,17 @@ final class BookSourceNetwork {
             for part in parts {
                 let data = part.data(using: encoding) ?? Data(part.utf8)
                 var encoded = ""
-                for byte in data {
+                let bytes = Array(data)
+                var index = 0
+                while index < bytes.count {
+                    let byte = bytes[index]
+                    if byte == 0x25, index + 2 < bytes.count,
+                       let high = hexValue(bytes[index + 1]),
+                       let low = hexValue(bytes[index + 2]) {
+                        encoded += String(format: "%%%02X", (high << 4) | low)
+                        index += 3
+                        continue
+                    }
                     let scalar = Character(UnicodeScalar(byte))
                     if byte < 128, scalar.isLetter || scalar.isNumber
                         || "-._~*".contains(scalar) {
@@ -328,6 +566,7 @@ final class BookSourceNetwork {
                     } else {
                         encoded += String(format: "%%%02X", byte)
                     }
+                    index += 1
                 }
                 converted.append(encoded)
             }

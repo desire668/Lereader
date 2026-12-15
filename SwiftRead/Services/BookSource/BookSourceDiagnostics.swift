@@ -458,6 +458,8 @@ final class BookSourceDiagnostics: ObservableObject {
         guard let error else { return "engine" }
         if let net = error as? BookSourceNetworkError {
             switch net {
+            case .cancelled:
+                return "cancelled"
             case .timeout:
                 return "timeout"
             case .httpStatus(let code):

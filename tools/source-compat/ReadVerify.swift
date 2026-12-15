@@ -51,6 +51,17 @@ struct ReadVerify {
                    !list.isEmpty { books = list; break }
             }
         }
+        if books.isEmpty, !source.searchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let ruleKeyword = source.ruleDictionary("ruleSearch")["checkKeyWord"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallbackKeyword = bookKeyword.isEmpty
+                ? (ruleKeyword.isEmpty ? "小说" : ruleKeyword)
+                : bookKeyword
+            if let hits = try? await service.search(keyword: fallbackKeyword, source: source),
+               !hits.isEmpty {
+                books = hits
+            }
+        }
         guard let book = books.first else {
             print("  ✗ 列表为空（站点不可达或无书籍）")
             return

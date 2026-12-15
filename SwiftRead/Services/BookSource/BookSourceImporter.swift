@@ -156,7 +156,8 @@ final class BookSourceImporter: ObservableObject {
                        sourceURL: item.sourceURL,
                        type: item.type,
                        enabled: item.enabled,
-                       enabledExplore: !item.rawJSON.isEmpty,
+                       enabledExplore: sourceBool(item.rawJSON, "enabledExplore")
+                           ?? !sourceField(item.rawJSON, "exploreUrl").isEmpty,
                        exploreURL: sourceField(item.rawJSON, "exploreUrl"),
                        searchURL: sourceField(item.rawJSON, "searchUrl"),
                        header: sourceField(item.rawJSON, "header"),
@@ -186,6 +187,22 @@ final class BookSourceImporter: ObservableObject {
     private func sourceField(_ data: Data, _ key: String) -> String {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "" }
         return object[key] as? String ?? ""
+    }
+
+    private func sourceBool(_ data: Data, _ key: String) -> Bool? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let value = object[key] as? Bool { return value }
+        if let value = object[key] as? NSNumber { return value.boolValue }
+        if let value = object[key] as? String {
+            switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        }
+        return nil
     }
 }
 

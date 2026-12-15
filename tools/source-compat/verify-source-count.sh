@@ -10,7 +10,10 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 cp "$ROOT/SwiftRead/Models/BookSource.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Models/BookContentKind.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{BookSourceStore,BookSourceMaintenance,BookSourceVariableStore}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/"{ReaderPerformanceSettings,ReaderPerformanceStore}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{BookContentKindDetector,BookSourceContentKindStore}.swift "$WORK/"
 
 cat > "$WORK/VerifyMain.swift" <<'SWIFT'
 import Foundation
@@ -55,8 +58,10 @@ struct VerifySourceCount {
 }
 SWIFT
 
-swiftc -O -disable-sandbox -o "$WORK/verify" "$WORK/BookSource.swift" "$WORK/BookSourceStore.swift" \
-    "$WORK/BookSourceMaintenance.swift" "$WORK/BookSourceVariableStore.swift" "$WORK/VerifyMain.swift"
+swiftc -O -disable-sandbox -o "$WORK/verify" "$WORK/BookSource.swift" "$WORK/BookContentKind.swift" \
+    "$WORK/BookSourceStore.swift" "$WORK/BookSourceMaintenance.swift" "$WORK/BookSourceVariableStore.swift" \
+    "$WORK/BookContentKindDetector.swift" "$WORK/BookSourceContentKindStore.swift" \
+    "$WORK/ReaderPerformanceSettings.swift" "$WORK/ReaderPerformanceStore.swift" "$WORK/VerifyMain.swift"
 
 for target in "$@"; do
     if [ ! -f "$target" ]; then

@@ -327,10 +327,21 @@ final class WebContextService {
                                     referer: String?,
                                     policy: WebContextSecurityPolicy = .standard) async -> WebBridgeResponse {
         var spec = LegadoRequestSpec.parse(request.raw)
-        if let source,
-           let base = URL(string: source.sourceURL),
-           let absolute = URL(string: spec.url, relativeTo: base)?.absoluteString {
-            spec.url = absolute
+        if let source {
+            let base = URL(string: source.sourceURL)
+            if let js = spec.js?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !js.isEmpty {
+                let context = LegadoRuleContext(source: source, baseURL: base)
+                if let output = LegadoJavaScriptEngine.shared
+                    .evaluate(js, result: spec.url, context: context).first,
+                   !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    spec.url = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            if let base,
+               let absolute = URL(string: spec.url, relativeTo: base)?.absoluteString {
+                spec.url = absolute
+            }
         }
         guard !spec.url.isEmpty else { return .failed }
         guard policy.allows(spec.url) else {
@@ -338,8 +349,8 @@ final class WebContextService {
                                      error: "网页上下文拒绝访问该地址：\(spec.url)")
         }
 
-        var headers = source.map { BookSourceService.shared.resolvedHeadersCached(for: $0) } ?? [:]
-        spec.headers.forEach { headers[$0.key] = $0.value }
+        let baseHeaders = source.map { BookSourceService.shared.resolvedHeadersCached(for: $0) } ?? [:]
+        let headers = BookSourceNetwork.mergeHeaders(base: baseHeaders, override: spec.headers)
 
         do {
             let response = try await BookSourceNetwork.shared.fetch(
@@ -349,9 +360,20 @@ final class WebContextService {
                 headers: headers,
                 charset: spec.charset ?? source?.string("charset"),
                 referer: referer,
-                timeout: Int(WebBridgeProtocol.callTimeout.rounded()))
+                timeout: Int(WebBridgeProtocol.callTimeout.rounded()),
+                retry: spec.retry)
+            var body = response.text
+            if let bodyJs = spec.bodyJs,
+               let source,
+               !bodyJs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let context = LegadoRuleContext(source: source, baseURL: response.finalURL)
+                if let output = LegadoJavaScriptEngine.shared
+                    .evaluateBodyScript(bodyJs, result: body, context: context) {
+                    body = output
+                }
+            }
             return WebBridgeResponse(code: response.statusCode,
-                                     body: WebContextSecurityPolicy.truncated(response.text),
+                                     body: WebContextSecurityPolicy.truncated(body),
                                      headers: [:])
         } catch {
             return WebBridgeResponse(code: -1, body: "", headers: [:], error: error.localizedDescription)

@@ -114,7 +114,10 @@ enum LegadoJavaRuntime {
             var headers = source.map { BookSourceService.shared.resolvedHeadersCached(for: $0) } ?? [:]
             if let data = headersJSON.data(using: .utf8),
                let extra = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                for (key, value) in extra { headers["\(key)"] = "\(value)" }
+                let override = extra.reduce(into: [String: String]()) {
+                    $0["\($1.key)"] = "\($1.value)"
+                }
+                headers = BookSourceNetwork.mergeHeaders(base: headers, override: override)
             }
             var bodyData: Data?
             if let data = bodyJSON.data(using: .utf8),
@@ -698,12 +701,54 @@ enum LegadoJavaRuntime {
             } catch (e) { html = ''; }
             if (!html) return [];
             try {
+                if (__dom && typeof __dom.__legadoSelect === 'function') {
+                    return __dom.__legadoSelect(html, String(selector)) || [];
+                }
                 var root = __dom.__parse(html);
                 var picked = __dom.__select(root, String(selector));
                 if (!picked) return [];
                 return picked.split(',').filter(function (h) { return h !== ''; })
                     .map(function (h) { return __dom.__outerHtml(parseInt(h, 10)); });
             } catch (e) { return []; }
+        };
+
+        // java.toNumChapter：把「第十二章」中的中文数字转成阿拉伯数字。
+        // 这是 Legado JsExtensions 的标准 API，书源可能直接调用它清洗章节名。
+        java.toNumChapter = function (s) {
+            if (s === null || s === undefined) return null;
+            var text = String(s);
+            var match = text.match(/(第)(.+?)(章)/);
+            if (!match) return text;
+            var raw = match[2];
+            if (/^\\d+$/.test(raw)) return match[1] + String(parseInt(raw, 10)) + match[3];
+            var digits = { '零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3,
+                           '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+            var units = { '十': 10, '百': 100, '千': 1000 };
+            var total = 0, section = 0, number = 0, seen = false;
+            for (var i = 0; i < raw.length; i++) {
+                var ch = raw.charAt(i);
+                if (Object.prototype.hasOwnProperty.call(digits, ch)) {
+                    number = digits[ch];
+                    seen = true;
+                } else if (Object.prototype.hasOwnProperty.call(units, ch)) {
+                    var unit = units[ch];
+                    if (number === 0) number = 1;
+                    section += number * unit;
+                    number = 0;
+                    seen = true;
+                } else if (ch === '万') {
+                    section = (section + number) * 10000;
+                    total += section;
+                    section = 0;
+                    number = 0;
+                    seen = true;
+                } else {
+                    return text;
+                }
+            }
+            if (!seen) return text;
+            var converted = total + section + number;
+            return match[1] + String(converted) + match[3];
         };
 
         // java.encodeURI / decodeURI（URLEncoder 语义：空格转 +）

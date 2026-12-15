@@ -166,12 +166,7 @@ final class BookSourceService {
         guard !raw.isEmpty else { return [] }
 
         if LegadoExplore.isScript(raw) {
-            var code = raw
-            if code.hasPrefix("@js:") { code = String(code.dropFirst(4)) }
-            if code.hasPrefix("<js>") {
-                code = String(code.dropFirst(4))
-                if let end = code.range(of: "</js>") { code = String(code[..<end.lowerBound]) }
-            }
+            guard let code = LegadoRuleEngine.jsBody(raw) else { return [] }
             if let object = LegadoJavaScriptEngine.shared.evaluateJSON(code, source: source) {
                 let items = parseCategoryObjects(object, source: source)
                 if !items.isEmpty {
@@ -239,13 +234,13 @@ final class BookSourceService {
         }
         let response: BookSourceResponse
         do {
-            response = try await fetchPage(url: spec.url,
-                                           method: spec.method,
-                                           body: spec.body,
-                                           charset: spec.charset,
-                                           extraHeaders: spec.headers,
+            let context = LegadoRuleContext(source: source,
+                                            baseURL: URL(string: spec.url),
+                                            page: page)
+            response = try await fetchPage(spec: spec,
                                            source: source,
-                                           referer: source.sourceURL)
+                                           referer: source.sourceURL,
+                                           context: context)
         } catch BookSourceNetworkError.emptyResponse {
             // bookList 为 JS 时列表由脚本自行请求（七猫 qmList 等写法），页面空响应不阻断。
             guard LegadoRuleEngine.jsBody(bookListRule) != nil else { throw BookSourceNetworkError.emptyResponse }
@@ -276,11 +271,8 @@ final class BookSourceService {
         if LegadoExplore.isScript(raw) {
             let context = LegadoRuleContext(source: source, baseURL: URL(string: source.sourceURL),
                                             variables: ["key": keyword, "page": "\(page)"])
-            var code = raw
-            if code.hasPrefix("@js:") { code = String(code.dropFirst(4)) }
-            if code.hasPrefix("<js>") {
-                code = String(code.dropFirst(4))
-                if let end = code.range(of: "</js>") { code = String(code[..<end.lowerBound]) }
+            guard let code = LegadoRuleEngine.jsBody(raw) else {
+                throw BookSourceServiceError.ruleFailed("searchUrl 脚本为空")
             }
             let output = LegadoJavaScriptEngine.shared.evaluate(code, result: keyword, context: context).first ?? ""
             guard !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -300,6 +292,7 @@ final class BookSourceService {
         var spec = LegadoRequestSpec.objectSpec(from: searchTemplate)
             ?? LegadoRequestSpec.parse(searchTemplate)
         spec = spec.expanded(keyword: keyword, page: page, source: source)
+        applyURLScript(to: &spec, source: source, page: page, keyword: keyword)
         guard let absolute = absoluteURL(spec.url, source: source) else {
             throw BookSourceServiceError.ruleFailed("搜索地址无法解析")
         }
@@ -337,6 +330,7 @@ final class BookSourceService {
             throw BookSourceServiceError.ruleFailed(error.localizedDescription)
         }
         var spec = LegadoRequestSpec.parse(resolved).expanded(keyword: keyword, page: page, source: source)
+        applyURLScript(to: &spec, source: source, page: page, keyword: keyword)
         guard let absolute = absoluteURL(spec.url, source: source) else {
             throw BookSourceServiceError.ruleFailed("searchUrl 网页脚本没有返回可用地址")
         }
@@ -360,14 +354,18 @@ final class BookSourceService {
             throw BookSourceServiceError.ruleFailed("书源没有配置 ruleSearch.bookList")
         }
 
-        let response = try await fetchPage(url: spec.url,
-                                           method: spec.method,
-                                           body: spec.body,
-                                           charset: spec.charset,
-                                           extraHeaders: spec.headers,
+        let context = LegadoRuleContext(source: source,
+                                        baseURL: URL(string: spec.url),
+                                        variables: ["key": keyword, "page": "\(page)"],
+                                        page: page)
+        let response = try await fetchPage(spec: spec,
                                            source: source,
                                            referer: source.sourceURL,
-                                           timeout: BookSourceRuntime.shared.searchTimeout)
+                                           timeout: BookSourceRuntime.shared.searchTimeout,
+                                           context: context)
+        if response.finalURL.scheme?.lowercased() == "data" {
+            return (try? parseBooks(response: response, rule: ruleSearch, source: source)) ?? []
+        }
         let books = try parseBooks(response: response, rule: ruleSearch, source: source)
         guard !books.isEmpty else { throw BookSourceServiceError.emptyResult }
         return books
@@ -395,14 +393,17 @@ final class BookSourceService {
                                                                 base: book.requestSpec) else {
             throw BookSourceServiceError.ruleFailed("书籍地址为空")
         }
-        let response = try await fetchPage(url: spec.url,
-                                           method: spec.method,
-                                           body: spec.body,
-                                           charset: spec.charset,
-                                           extraHeaders: spec.headers,
+        let detailContext = LegadoRuleContext(
+            source: source,
+            baseURL: URL(string: spec.url),
+            book: ["name": book.name, "author": book.author,
+                   "bookUrl": book.bookURL, "origin": book.bookURL]
+        )
+        let response = try await fetchPage(spec: spec,
                                            source: source,
                                            referer: source.sourceURL,
-                                           timeout: BookSourceRuntime.shared.catalogTimeout)
+                                           timeout: BookSourceRuntime.shared.catalogTimeout,
+                                           context: detailContext)
         let document = HTMLDocument.parse(response.text)
         let context = LegadoRuleContext(source: source, baseURL: response.finalURL,
                                         book: ["name": book.name, "author": book.author,
@@ -465,14 +466,17 @@ final class BookSourceService {
                 // 目录地址就是详情页本身时不必重复请求（书旗的 tocUrl 常指向同一页）。
                 if tocSpec.url != response.finalURL.absoluteString {
                     do {
-                        let tocResponse = try await fetchPage(url: tocSpec.url,
-                                                              method: tocSpec.method,
-                                                              body: tocSpec.body,
-                                                              charset: tocSpec.charset,
-                                                              extraHeaders: tocSpec.headers,
+                        let tocContext = LegadoRuleContext(
+                            source: source,
+                            baseURL: URL(string: tocSpec.url),
+                            book: ["name": book.name, "author": book.author,
+                                   "bookUrl": book.bookURL, "origin": book.bookURL]
+                        )
+                        let tocResponse = try await fetchPage(spec: tocSpec,
                                                               source: source,
                                                               referer: spec.url,
-                                                              timeout: BookSourceRuntime.shared.catalogTimeout)
+                                                              timeout: BookSourceRuntime.shared.catalogTimeout,
+                                                              context: tocContext)
                         tocDocument = HTMLDocument.parse(tocResponse.text)
                         tocBase = tocResponse.finalURL
                         tocJSON = Self.jsonValue(from: tocResponse.text)
@@ -500,7 +504,8 @@ final class BookSourceService {
                                              base: tocBase,
                                              source: source,
                                              book: book,
-                                             applyOrder: !descendingTOC)
+                                             applyOrder: !descendingTOC,
+                                             responseText: tocText ?? response.text)
         var chapters = parsed.chapters
         if chapters.isEmpty, let issue = parsed.issue {
             tocIssue = issue
@@ -744,7 +749,9 @@ final class BookSourceService {
             return value.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if looksLikeRequestTemplate(trimmed) { return trimmed }
-        return LegadoRuleEngine.value(trimmed, in: document, context: context)
+        // 阅读 3.0 的 `tocUrl` 使用 `getString(..., isUrl = true)`：
+        // 选择器命中多个链接时取第一个，不能把多个地址按换行拼成一个无效 URL。
+        return LegadoRuleEngine.firstValue(trimmed, in: document, context: context)
     }
 
     /// `ruleBookInfo.tocUrl` 的异步入口：`@webjs:` 形态先在网页上下文里算出目录地址。
@@ -880,7 +887,8 @@ final class BookSourceService {
                                 base: base,
                                 source: source,
                                 book: book,
-                                applyOrder: applyOrder)
+                                applyOrder: applyOrder,
+                                responseText: html)
     }
 
     private func parseChapters(document: HTMLDocument,
@@ -888,7 +896,8 @@ final class BookSourceService {
                                base: URL,
                                source: BookSource,
                                book: RemoteBook,
-                               applyOrder: Bool = true) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
+                               applyOrder: Bool = true,
+                               responseText: String? = nil) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
         let rule = source.ruleDictionary("ruleToc")
         var listRule = (rule["chapterList"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !listRule.isEmpty else { return ([], .noRule) }
@@ -918,7 +927,7 @@ final class BookSourceService {
         //    作用于 JS 返回的 JSON 文本。
         var effectiveListRule = listRule
         var effectiveJSON = json
-        if let jsRange = listRule.range(of: "</js>") {
+        if let jsRange = listRule.range(of: "</js>", options: .caseInsensitive) {
             let jsPart = String(listRule[..<jsRange.upperBound])
             let remainder = String(listRule[jsRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if let js = LegadoRuleEngine.jsBody(jsPart), !remainder.isEmpty,
@@ -988,10 +997,13 @@ final class BookSourceService {
             if !converted.chapters.isEmpty { return (ordered(converted.chapters), nil) }
             nodes = converted.nodes
             if nodes.isEmpty { return ([], .fieldMapping) }
-        } else if let script = LegadoRuleEngine.listScript(listRule) {
-            let baseNodes = script.selector.isEmpty ? [document.root] : document.selectMerged(script.selector)
-            let fragments = LegadoJavaScriptEngine.shared
-                .evaluate(script.js, resultItems: baseNodes.map(\.outerHTML), context: context)
+        } else if let pipeline = evaluateListRulePipeline(
+            listRule,
+            document: document,
+            context: context,
+            responseText: responseText ?? json.flatMap { LegadoJSONPath.stringify($0) }
+        ) {
+            let fragments = pipeline.fragments
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             let converted = convertFragments(fragments,
                                              nameRule: nameRule,
@@ -1002,6 +1014,7 @@ final class BookSourceService {
                                              remainder: nil)
             if !converted.chapters.isEmpty { return (ordered(converted.chapters), nil) }
             nodes = converted.nodes
+            if nodes.isEmpty { nodes = pipeline.nodes }
             if nodes.isEmpty { return ([], .fieldMapping) }
         } else {
             nodes = document.selectMerged(listRule)
@@ -1012,7 +1025,7 @@ final class BookSourceService {
         if nodes.isEmpty, let js = LegadoRuleEngine.jsBody(listRule) {
             let remainder = LegadoRuleEngine.jsRemainder(listRule)
             let fragments = LegadoJavaScriptEngine.shared
-                .evaluate(js, result: document.root.outerHTML, context: context)
+                .evaluate(js, result: responseText ?? document.root.outerHTML, context: context)
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             let converted = convertFragments(fragments,
                                              nameRule: nameRule,
@@ -1030,8 +1043,8 @@ final class BookSourceService {
         // 3) HTML 目录节点。
         var chapters: [RemoteChapter] = []
         for node in nodes {
-            let name = LegadoRuleEngine.values(nameRule, in: [node], context: context).first ?? ""
-            let href = LegadoRuleEngine.values(urlRule, in: [node], context: context).first ?? ""
+            let name = LegadoRuleEngine.value(nameRule, in: [node], context: context)
+            let href = LegadoRuleEngine.value(urlRule, in: [node], context: context)
             guard !name.isEmpty else { continue }
             chapters.append(RemoteChapter(name: name, url: resolve(href, base: base)))
         }
@@ -1072,12 +1085,72 @@ final class BookSourceService {
                 }
             } else {
                 let parsed = HTMLDocument.parse(fragment)
-                // 尾随选择器命中时用它取节点；否则退回片段根节点（旧语义）。
+                // 尾随选择器命中时用它取节点；否则取片段顶层元素（单个 `<a>`/`<dd>`
+                // 不能再包一层 #document，否则 `href` 这类首步属性规则取不到）。
                 let selected = (remainder.flatMap { parsed.selectMerged($0) }) ?? []
-                nodes.append(contentsOf: selected.isEmpty ? [parsed.root] : selected)
+                nodes.append(contentsOf: selected.isEmpty ? parsed.topLevelElements : selected)
             }
         }
         return (chapters, nodes)
+    }
+
+    /// 执行列表级规则中的 JS 分段流水线：
+    /// - `选择器\n<js>...</js>`：选择器结果以 HTML 数组交给脚本；
+    /// - `<js>...</js>选择器`：脚本输出 HTML 后再套选择器；
+    /// - `选择器@js:脚本`：与前者同源，统一走分段执行。
+    /// 返回 nil 表示规则不含 JS 分段，调用方继续走普通选择器。
+    private func evaluateListRulePipeline(_ rule: String,
+                                          document: HTMLDocument,
+                                          context: LegadoRuleContext,
+                                          responseText: String? = nil)
+        -> (nodes: [HTMLNode], fragments: [String])? {
+        let segments = LegadoRuleEngine.splitSourceRule(rule)
+        guard segments.contains(where: { if case .js = $0 { return true }; return false }) else {
+            return nil
+        }
+        var nodes: [HTMLNode]?
+        var fragments: [String]?
+        for (index, segment) in segments.enumerated() {
+            switch segment {
+            case .rule(let selector):
+                if index == 0 {
+                    nodes = document.selectMerged(selector)
+                    fragments = nil
+                } else if let existing = nodes {
+                    nodes = existing.flatMap { node in
+                        HTMLDocument.descendantsMatching(selector, in: [node], includeSelf: true)
+                    }
+                    fragments = nil
+                } else if let existing = fragments {
+                    var selected: [HTMLNode] = []
+                    for fragment in existing {
+                        selected.append(contentsOf: HTMLDocument.parse(fragment).selectMerged(selector))
+                    }
+                    nodes = selected
+                    fragments = nil
+                }
+            case .js(let code):
+                if index == 0 {
+                    let input = responseText ?? document.root.outerHTML
+                    fragments = LegadoJavaScriptEngine.shared.evaluate(code, result: input, context: context)
+                    nodes = nil
+                } else if let existing = nodes {
+                    fragments = LegadoJavaScriptEngine.shared.evaluate(
+                        code,
+                        resultItems: existing.map(\.outerHTML),
+                        context: context
+                    )
+                    nodes = nil
+                } else if let existing = fragments {
+                    fragments = LegadoJavaScriptEngine.shared.evaluate(
+                        code,
+                        resultItems: existing,
+                        context: context
+                    )
+                }
+            }
+        }
+        return (nodes ?? [], fragments ?? [])
     }
 
     /// JSON 目录项 → 章节模型；地址是请求模板时一并保存请求描述。
@@ -1107,11 +1180,11 @@ final class BookSourceService {
         // 章节地址回退到书页本身。
         if rawURL.isEmpty { rawURL = fallbackURL }
         guard !rawURL.isEmpty else { return nil }
-        var spec = LegadoRequestSpec.parse(rawURL)
+        var spec = LegadoRequestSpec.objectSpec(from: rawURL) ?? LegadoRequestSpec.parse(rawURL)
         if let absolute = URL(string: spec.url, relativeTo: base)?.absoluteString {
             spec.url = absolute
         }
-        let needsSpec = spec.method != "GET" || spec.body != nil || !spec.headers.isEmpty
+        let needsSpec = spec.hasRequestOptions
         return RemoteChapter(name: name, url: spec.url, requestSpec: needsSpec ? spec : nil)
     }
 
@@ -1204,7 +1277,8 @@ final class BookSourceService {
         var emptyStreak = 0
         let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
         let loadPage: TocPageFetcher = fetch ?? { spec, referer in
-            try await self.fetchTocPage(spec, referer: referer, source: source)
+            try await self.fetchTocPage(spec, referer: referer, source: source,
+                                        book: book, page: pageNumber)
         }
 
         while !queue.isEmpty {
@@ -1237,7 +1311,7 @@ final class BookSourceService {
                     failure = nil
                     if attempt > 0 { usedRetry = true }
                     break
-                } catch is CancellationError {
+                } catch let error where Self.isCancellationError(error) {
                     failure = CancellationError()
                     break
                 } catch {
@@ -1252,7 +1326,7 @@ final class BookSourceService {
             }
             guard let page = fetched else {
                 report.failedPages.append(next.url)
-                if failure is CancellationError {
+                if let failure, Self.isCancellationError(failure) {
                     report.stop = .cancelled
                     break
                 }
@@ -1268,7 +1342,8 @@ final class BookSourceService {
                                                      base: page.finalURL,
                                                      source: source,
                                                      book: book,
-                                                     applyOrder: applyOrder)
+                                                     applyOrder: applyOrder,
+                                                     responseText: page.text)
                 let added = merger.append(parsed.chapters)
                 emptyStreak = added == 0 ? emptyStreak + 1 : 0
                 if emptyStreak >= TocPaginationLimits.emptyPageTolerance {
@@ -1288,7 +1363,7 @@ final class BookSourceService {
                                                          // 而不是把「还有更多」误报成「已取全」。
                                                          limit: max(pageLimit, 1),
                                                          responseText: page.text))
-            } catch is CancellationError {
+            } catch let error where Self.isCancellationError(error) {
                 report.stop = .cancelled
                 break
             } catch {
@@ -1306,25 +1381,38 @@ final class BookSourceService {
         switch network {
         case .timeout, .transport, .emptyResponse:
             return true
-        case .invalidURL, .decodingFailed:
+        case .invalidURL, .decodingFailed, .cancelled:
             return false
         case .httpStatus(let code):
             return code >= 500 || code == 408 || code == 429
         }
     }
 
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let network = error as? BookSourceNetworkError,
+           case .cancelled = network {
+            return true
+        }
+        return false
+    }
+
     /// 抓取一页目录（生产实现）。
     private func fetchTocPage(_ spec: LegadoRequestSpec,
                               referer: String?,
-                              source: BookSource) async throws -> TocFetchedPage {
-        let response = try await fetchPage(url: spec.url,
-                                           method: spec.method,
-                                           body: spec.body,
-                                           charset: spec.charset,
-                                           extraHeaders: spec.headers,
+                              source: BookSource,
+                              book: RemoteBook,
+                              page: Int) async throws -> TocFetchedPage {
+        let context = LegadoRuleContext(source: source,
+                                        baseURL: URL(string: spec.url),
+                                        book: ["name": book.name, "author": book.author,
+                                               "bookUrl": book.bookURL, "origin": book.bookURL],
+                                        page: page)
+        let response = try await fetchPage(spec: spec,
                                            source: source,
                                            referer: referer,
-                                           timeout: BookSourceRuntime.shared.catalogTimeout)
+                                           timeout: BookSourceRuntime.shared.catalogTimeout,
+                                           context: context)
         return TocFetchedPage(text: response.text,
                               finalURL: response.finalURL,
                               statusCode: response.statusCode,
@@ -1344,7 +1432,7 @@ final class BookSourceService {
             var output: [LegadoRequestSpec] = []
             var seen = Set<String>()
             for text in LegadoJSONPath.stringValues(rule, in: json) {
-                var spec = LegadoRequestSpec.parse(text)
+                var spec = LegadoRequestSpec.objectSpec(from: text) ?? LegadoRequestSpec.parse(text)
                 if let absolute = URL(string: spec.url, relativeTo: base)?.absoluteString {
                     spec.url = absolute
                 }
@@ -1385,16 +1473,20 @@ final class BookSourceService {
             throw BookSourceServiceError.ruleFailed("章节地址为空")
         }
 
-        let response = try await fetchPage(url: spec.url,
-                                           method: spec.method,
-                                           body: spec.body,
-                                           charset: spec.charset,
-                                           extraHeaders: spec.headers,
+        let contentContext = LegadoRuleContext(
+            source: source,
+            baseURL: URL(string: spec.url),
+            book: ["name": book.name, "author": book.author,
+                   "bookUrl": book.bookURL, "origin": book.bookURL],
+            chapter: ["title": chapter.name, "url": chapter.url]
+        )
+        let response = try await fetchPage(spec: spec,
                                            source: source,
                                            referer: book.bookURL.isEmpty ? source.sourceURL : book.bookURL,
-                                           timeout: BookSourceRuntime.shared.contentTimeout)
+                                           timeout: BookSourceRuntime.shared.contentTimeout,
+                                           context: contentContext)
         let document = HTMLDocument.parse(response.text)
-        let context = LegadoRuleContext(source: source, baseURL: response.finalURL,
+        var context = LegadoRuleContext(source: source, baseURL: response.finalURL,
                                         book: ["name": book.name, "author": book.author,
                                                "bookUrl": book.bookURL, "origin": book.bookURL],
                                         chapter: ["title": chapter.name, "url": chapter.url])
@@ -1414,23 +1506,40 @@ final class BookSourceService {
         if let nextRule = rule["nextContentUrl"], !nextRule.isEmpty {
             var document = document
             var baseURL = response.finalURL
-            var queue = pageRequests(rule: nextRule, document: document, context: context,
+            var nextRuleContext = context
+            nextRuleContext.page = 2
+            var queue = pageRequests(rule: nextRule, document: document, context: nextRuleContext,
                                      base: baseURL, source: source, limit: 8)
             var visited = Set([spec.url])
             var pages = 0
             while !queue.isEmpty && pages < 8 {
+                try Task.checkCancellation()
                 let next = queue.removeFirst()
                 guard visited.insert(next.url).inserted else { continue }
                 pages += 1
-                guard let nextResponse = try? await fetchPage(url: next.url,
-                                                              method: next.method,
-                                                              body: next.body,
-                                                              charset: next.charset,
-                                                              extraHeaders: next.headers,
-                                                              source: source,
-                                                              referer: spec.url,
-                                                              timeout: BookSourceRuntime.shared.contentTimeout) else { continue }
+                let nextContext = LegadoRuleContext(
+                    source: source,
+                    baseURL: URL(string: next.url),
+                    book: ["name": book.name, "author": book.author,
+                           "bookUrl": book.bookURL, "origin": book.bookURL],
+                    chapter: ["title": chapter.name, "url": chapter.url],
+                    page: pages + 1
+                )
+                let nextResponse: BookSourceResponse
+                do {
+                    nextResponse = try await fetchPage(spec: next,
+                                                       source: source,
+                                                       referer: spec.url,
+                                                       timeout: BookSourceRuntime.shared.contentTimeout,
+                                                       context: nextContext)
+                } catch let error where Self.isCancellationError(error) {
+                    throw CancellationError()
+                } catch {
+                    continue
+                }
                 let nextDocument = HTMLDocument.parse(nextResponse.text)
+                context.baseURL = nextResponse.finalURL
+                context.page = pages + 2
                 let extra = extractContentText(contentRule, document: nextDocument,
                                                json: Self.jsonValue(from: nextResponse.text),
                                                context: context)
@@ -1452,6 +1561,7 @@ final class BookSourceService {
             let value = LegadoRuleEngine.value(titleRule, in: document, context: context)
             if !value.isEmpty { title = value }
         }
+        text = Self.applyReplaceRegex(text, rule: rule["replaceRegex"], context: context)
         return RemoteChapterContent(title: title, text: normalizeContent(text))
     }
 
@@ -1649,7 +1759,8 @@ final class BookSourceService {
                 // 用 prepareRequest 展开后的完整描述，而不是原始候选：
                 // 它会补全 method / body / headers，并把地址补成绝对地址。
                 guard let resolved = prepareRequest(spec.url, source: source,
-                                                    page: context.page, base: spec),
+                                                    page: context.page, base: spec,
+                                                    baseURL: base),
                       URL(string: resolved.url) != nil else { continue }
                 let absolute = resolved.url
                 guard seen.insert(absolute).inserted else { continue }
@@ -1694,6 +1805,26 @@ final class BookSourceService {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
+    }
+
+    /// `ruleContent.replaceRegex` 是阅读 3.0 的正文清洗规则，格式为
+    /// `##正则##替换`（也兼容直接写正则、替换为空串）。
+    static func applyReplaceRegex(_ text: String,
+                                  rule: String?,
+                                  context: LegadoRuleContext? = nil) -> String {
+        guard let rule = rule?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rule.isEmpty else { return text }
+        if let js = LegadoRuleEngine.jsBody(rule), let context {
+            return LegadoJavaScriptEngine.shared.evaluateBodyScript(
+                js, result: text, context: context) ?? text
+        }
+        if rule.contains("##") {
+            let (_, pattern, replacement) = LegadoRuleEngine.splitRegex(rule)
+            guard let pattern, !pattern.isEmpty else { return text }
+            return LegadoRuleEngine.applyRegex(text, pattern: pattern,
+                                               replacement: replacement)
+        }
+        return LegadoRuleEngine.applyRegex(text, pattern: rule, replacement: "")
     }
 
     // MARK: - 通用：列表解析
@@ -1757,34 +1888,45 @@ final class BookSourceService {
             if !books.isEmpty { return books }
         }
 
-        // 2) JS 列表：`@js:` 返回 HTML 片段数组或对象数组；`<js>...</js>selector` 尾随选择器作用于输出 HTML
-        if let js = LegadoRuleEngine.jsBody(bookListRule) {
-            let remainder = LegadoRuleEngine.jsRemainder(bookListRule)
-            let html = LegadoJavaScriptEngine.shared
-                .evaluate(js, result: response.text, context: context)
-            let fragments = html.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            if fragments.isEmpty { return [] }
-            // 片段本身是 JSON 对象/数组时按 JSON 处理
-            if let first = fragments.first, first.trimmingCharacters(in: .whitespaces).hasPrefix("{") {
-                return fragments.compactMap { fragment -> RemoteBook? in
-                    guard let data = fragment.data(using: .utf8),
-                          let item = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
-                        return nil
-                    }
-                    return makeBook(fromJSON: item, rule: rule, context: context,
-                                    source: source, base: response.finalURL)
+        // 2) JS 列表流水线：`选择器\n<js>...</js>` / `<js>...</js>选择器` / `@js:`。
+        //    先按分段执行，再把脚本产出的 HTML / JSON 片段交给统一建书流程。
+        let document = HTMLDocument.parse(response.text)
+        if let pipeline = evaluateListRulePipeline(bookListRule,
+                                                   document: document,
+                                                   context: context,
+                                                   responseText: response.text) {
+            var books: [RemoteBook] = []
+            if !pipeline.nodes.isEmpty {
+                books = pipeline.nodes.compactMap { node in
+                    makeBook(fromNode: node, rule: rule, context: context,
+                             source: source, base: response.finalURL)
                 }
             }
-            // 否则当作 HTML 片段列表
-            var books: [RemoteBook] = []
-            for fragment in fragments {
-                let parsed = HTMLDocument.parse(fragment)
-                let selected = (remainder.flatMap { parsed.selectMerged($0) }) ?? []
-                let targets = selected.isEmpty ? [parsed.root] : selected
-                for node in targets {
-                    if let book = makeBook(fromNode: node, rule: rule, context: context,
+            for fragment in pipeline.fragments
+                where !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let data = fragment.data(using: .utf8),
+                      let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+                    let parsed = HTMLDocument.parse(fragment)
+                    for node in parsed.topLevelElements {
+                        if let book = makeBook(fromNode: node, rule: rule, context: context,
+                                               source: source, base: response.finalURL) {
+                            books.append(book)
+                        }
+                    }
+                    continue
+                }
+                if let dict = object as? [String: Any] {
+                    if let book = makeBook(fromJSON: dict, rule: rule, context: context,
                                            source: source, base: response.finalURL) {
                         books.append(book)
+                    }
+                } else if let array = object as? [Any] {
+                    for element in array {
+                        if let dict = element as? [String: Any],
+                           let book = makeBook(fromJSON: dict, rule: rule, context: context,
+                                               source: source, base: response.finalURL) {
+                            books.append(book)
+                        }
                     }
                 }
             }
@@ -1792,7 +1934,6 @@ final class BookSourceService {
         }
 
         // 3) HTML 选择器
-        let document = HTMLDocument.parse(response.text)
         let nodes = document.selectMerged(bookListRule)
         guard !nodes.isEmpty else { throw BookSourceServiceError.emptyResult }
         return nodes.compactMap { node in
@@ -1808,12 +1949,15 @@ final class BookSourceService {
                           base: URL) -> RemoteBook? {
         func value(_ key: String) -> String {
             guard let ruleText = rule[key], !ruleText.isEmpty else { return "" }
-            return LegadoRuleEngine.values(ruleText, in: [node], context: context).first ?? ""
+            return LegadoRuleEngine.value(ruleText, in: [node], context: context)
         }
         let name = value("name").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
         let coverRaw = value("coverUrl")
-        let bookRaw = value("bookUrl")
+        // Legado 搜索结果的 bookUrl 走 `getString(..., isUrl = true)`：
+        // 容器里有多个 `<a>`（封面、书名、最新章节）时取第一个链接。
+        let bookRaw = LegadoRuleEngine.firstValue(rule["bookUrl"] ?? "", in: [node],
+                                                  context: context)
         let spec = LegadoRequestSpec.objectSpec(from: bookRaw)
         return RemoteBook(sourceID: source.id,
                           name: name,
@@ -1905,6 +2049,49 @@ final class BookSourceService {
 
     // MARK: - 通用：网络
 
+    /// 统一执行一份完整请求描述：动态 header + 规则 header 合并、编码、重试、bodyJs。
+    private func fetchPage(spec: LegadoRequestSpec,
+                           source: BookSource,
+                           referer: String?,
+                           timeout: Int? = nil,
+                           context: LegadoRuleContext? = nil) async throws -> BookSourceResponse {
+        let baseHeaders = resolvedHeaders(for: source)
+        let headers = BookSourceNetwork.mergeHeaders(base: baseHeaders,
+                                                     override: spec.headers)
+        let response = try await BookSourceNetwork.shared.fetch(
+            urlString: spec.url,
+            method: spec.method,
+            body: spec.body,
+            headers: headers,
+            charset: spec.charset ?? source.string("charset"),
+            referer: referer,
+            timeout: timeout,
+            retry: spec.retry
+        )
+        return applyBodyJs(spec.bodyJs, to: response, source: source, context: context)
+    }
+
+    private func applyBodyJs(_ code: String?,
+                             to response: BookSourceResponse,
+                             source: BookSource,
+                             context: LegadoRuleContext?) -> BookSourceResponse {
+        guard let code = code?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !code.isEmpty else {
+            return response
+        }
+        var bodyContext = context ?? LegadoRuleContext(source: source,
+                                                       baseURL: response.finalURL)
+        bodyContext.baseURL = response.finalURL
+        guard let output = LegadoJavaScriptEngine.shared.evaluateBodyScript(
+            code, result: response.text, context: bodyContext) else {
+            return response
+        }
+        return BookSourceResponse(data: Data(output.utf8),
+                                  text: output,
+                                  finalURL: response.finalURL,
+                                  statusCode: response.statusCode)
+    }
+
     private func fetchPage(url: String,
                            method: String = "GET",
                            body: String? = nil,
@@ -1913,21 +2100,28 @@ final class BookSourceService {
                            source: BookSource,
                            referer: String?,
                            timeout: Int? = nil) async throws -> BookSourceResponse {
-        var headers = resolvedHeaders(for: source)
-        extraHeaders.forEach { headers[$0.key] = $0.value }
-        return try await BookSourceNetwork.shared.fetch(urlString: url,
-                                                        method: method,
-                                                        body: body,
-                                                        headers: headers,
-                                                        charset: charset ?? source.string("charset"),
-                                                        referer: referer,
-                                                        timeout: timeout)
+        let spec = LegadoRequestSpec(url: url,
+                                     method: method,
+                                     body: body,
+                                     charset: charset,
+                                     headers: extraHeaders)
+        return try await fetchPage(spec: spec, source: source, referer: referer,
+                                   timeout: timeout)
     }
 
     /// 取一次原始页面（漫画正文等外部链路复用）。
     ///
     /// 与内部 `fetchPage` 同源同语义：请求头走 `header` 规则求值结果，
     /// 保证动态 header 书源不会因为调用方不同而丢失请求头。
+    func fetchRawPage(spec: LegadoRequestSpec,
+                      source: BookSource,
+                      referer: String?,
+                      timeout: Int? = nil,
+                      context: LegadoRuleContext? = nil) async throws -> BookSourceResponse {
+        try await fetchPage(spec: spec, source: source, referer: referer,
+                            timeout: timeout, context: context)
+    }
+
     func fetchRawPage(url: String,
                       method: String = "GET",
                       body: String? = nil,
@@ -1936,14 +2130,13 @@ final class BookSourceService {
                       source: BookSource,
                       referer: String?,
                       timeout: Int? = nil) async throws -> BookSourceResponse {
-        try await fetchPage(url: url,
-                            method: method,
-                            body: body,
-                            charset: charset,
-                            extraHeaders: extraHeaders,
-                            source: source,
-                            referer: referer,
-                            timeout: timeout)
+        let spec = LegadoRequestSpec(url: url,
+                                     method: method,
+                                     body: body,
+                                     charset: charset,
+                                     headers: extraHeaders)
+        return try await fetchRawPage(spec: spec, source: source, referer: referer,
+                                      timeout: timeout)
     }
 
     // MARK: - 辅助
@@ -1968,15 +2161,18 @@ final class BookSourceService {
         return result
     }
 
-    private func absoluteURL(_ path: String, source: BookSource) -> URL? {
+    private func absoluteURL(_ path: String, source: BookSource, baseURL: URL? = nil) -> URL? {
         if let url = BookSourceNetwork.makeURL(path) { return url }
-        guard let base = URL(string: source.sourceURL) else { return nil }
+        guard let base = baseURL ?? URL(string: source.sourceURL) else { return nil }
         return URL(string: path, relativeTo: base)
     }
 
     private func resolveTOCURL(_ value: String, base: URL) -> URL? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("\n") else { return nil }
+        if trimmed.lowercased().hasPrefix("data:") {
+            return BookSourceNetwork.makeURL(trimmed)
+        }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
             return URL(string: trimmed)
         }
@@ -1989,6 +2185,7 @@ final class BookSourceService {
     func resolve(_ path: String, base: URL?) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
+        if trimmed.lowercased().hasPrefix("data:") { return trimmed }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") { return trimmed }
         if trimmed.hasPrefix("//") { return "https:" + trimmed }
         guard let base else { return trimmed }
@@ -2000,12 +2197,7 @@ final class BookSourceService {
         let raw = source.header.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return [:] }
         if LegadoExplore.isScript(raw) {
-            var code = raw
-            if code.hasPrefix("@js:") { code = String(code.dropFirst(4)) }
-            if code.hasPrefix("<js>") {
-                code = String(code.dropFirst(4))
-                if let end = code.range(of: "</js>") { code = String(code[..<end.lowerBound]) }
-            }
+            guard let code = LegadoRuleEngine.jsBody(raw) else { return [:] }
             let context = LegadoRuleContext(source: source, baseURL: URL(string: source.sourceURL))
             let text = LegadoJavaScriptEngine.shared.evaluate(code, result: "", context: context).first ?? ""
             return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(text), source: source)
@@ -2095,11 +2287,13 @@ final class BookSourceService {
                                 source: BookSource,
                                 page: Int = 1,
                                 keyword: String? = nil,
-                                base: LegadoRequestSpec? = nil) -> LegadoRequestSpec? {
+                                base: LegadoRequestSpec? = nil,
+                                baseURL: URL? = nil) -> LegadoRequestSpec? {
         // 页码必须进上下文：`{{page}}` / `{{page-1}}` / `{{page == 1 ? ...}}`
         // 这类模板由 expandTemplates 按 JS 求值，上下文里写死 page=1
         // 会让所有翻页请求塌缩成第一页（expandPage 再替换时占位符已经没了）。
-        let context = LegadoRuleContext(source: source, baseURL: URL(string: source.sourceURL), page: page)
+        let resolvedBase = baseURL ?? URL(string: source.sourceURL)
+        let context = LegadoRuleContext(source: source, baseURL: resolvedBase, page: page)
         var expanded = evaluateScriptURL(raw, context: context, page: page)
         expanded = LegadoRuleEngine.expandTemplates(expanded, item: nil, document: nil, context: context) ?? expanded
         // 先处理 `<首页后缀,后续页后缀>` 这种分页写法，再交给 URL 选项解析。
@@ -2111,9 +2305,31 @@ final class BookSourceService {
             spec.headers = base.headers
         }
         spec = spec.expanded(keyword: keyword, page: page, source: source)
-        guard let url = absoluteURL(spec.url, source: source) else { return nil }
+        applyURLScript(to: &spec, source: source, page: page, keyword: keyword,
+                       baseURL: resolvedBase)
+        guard let url = absoluteURL(spec.url, source: source, baseURL: resolvedBase) else { return nil }
         spec.url = url.absoluteString
         return spec
+    }
+
+    private func applyURLScript(to spec: inout LegadoRequestSpec,
+                                source: BookSource,
+                                page: Int,
+                                keyword: String?,
+                                baseURL: URL? = nil) {
+        guard let js = spec.js?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !js.isEmpty else { return }
+        var variables: [String: String] = ["page": "\(page)"]
+        if let keyword { variables["key"] = keyword }
+        let context = LegadoRuleContext(source: source,
+                                        baseURL: baseURL ?? URL(string: source.sourceURL),
+                                        variables: variables,
+                                        page: page)
+        if let output = LegadoJavaScriptEngine.shared
+            .evaluate(js, result: spec.url, context: context).first,
+           !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            spec.url = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
     }
 
     func parseHeaders(_ raw: String) -> [String: String] {

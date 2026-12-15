@@ -11,7 +11,10 @@ final class BookSourceVariableStore {
 
     private let lock = NSLock()
     private var storage: [String: [String: String]] = [:]
+    /// 书籍级变量：key 为「书源作用域 + 分隔符 + 书籍地址」，与书源变量严格隔离。
+    private var bookStorage: [String: [String: String]] = [:]
     private let fileURL: URL
+    private let bookFileURL: URL
     private let queue = DispatchQueue(label: "com.swiftread.booksource.variables", qos: .utility)
     private let logger = Logger(subsystem: "com.swiftread.app", category: "BookSourceVars")
 
@@ -26,7 +29,14 @@ final class BookSourceVariableStore {
         }
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         fileURL = base.appendingPathComponent("variables.json")
+        bookFileURL = base.appendingPathComponent("book-variables.json")
         load()
+    }
+
+    private static let bookScopeSeparator = "\u{1F}"
+
+    private static func bookScope(sourceKey: String, bookKey: String) -> String {
+        sourceKey + bookScopeSeparator + bookKey
     }
 
     // MARK: - 读写
@@ -68,13 +78,61 @@ final class BookSourceVariableStore {
         return storage[sourceKey] ?? [:]
     }
 
+    // MARK: - 书籍级变量（book.getVariable / putVariable）
+
+    func bookVariable(_ key: String, for sourceKey: String, bookKey: String) -> String? {
+        guard !key.isEmpty, !bookKey.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return bookStorage[Self.bookScope(sourceKey: sourceKey, bookKey: bookKey)]?[key]
+    }
+
+    @discardableResult
+    func setBookVariable(_ value: String,
+                         key: String,
+                         for sourceKey: String,
+                         bookKey: String) -> String {
+        guard !key.isEmpty, !bookKey.isEmpty else { return value }
+        let scope = Self.bookScope(sourceKey: sourceKey, bookKey: bookKey)
+        lock.lock()
+        bookStorage[scope, default: [:]][key] = value
+        let snapshot = bookStorage
+        lock.unlock()
+        persistBook(snapshot)
+        return value
+    }
+
+    func removeBookVariable(_ key: String, for sourceKey: String, bookKey: String) {
+        guard !key.isEmpty, !bookKey.isEmpty else { return }
+        let scope = Self.bookScope(sourceKey: sourceKey, bookKey: bookKey)
+        lock.lock()
+        bookStorage[scope]?.removeValue(forKey: key)
+        if bookStorage[scope]?.isEmpty == true { bookStorage[scope] = nil }
+        let snapshot = bookStorage
+        lock.unlock()
+        persistBook(snapshot)
+    }
+
+    func allBookVariables(for sourceKey: String, bookKey: String) -> [String: String] {
+        guard !bookKey.isEmpty else { return [:] }
+        lock.lock()
+        defer { lock.unlock() }
+        return bookStorage[Self.bookScope(sourceKey: sourceKey, bookKey: bookKey)] ?? [:]
+    }
+
     /// 删除书源时清理它的变量空间。
     func clear(for sourceKey: String) {
         lock.lock()
         storage[sourceKey] = nil
+        let prefix = sourceKey + Self.bookScopeSeparator
+        for key in Array(bookStorage.keys) where key.hasPrefix(prefix) {
+            bookStorage[key] = nil
+        }
         let snapshot = storage
+        let bookSnapshot = bookStorage
         lock.unlock()
         persist(snapshot)
+        persistBook(bookSnapshot)
     }
 
     /// 书源地址被编辑后，把变量空间迁到新地址。
@@ -88,9 +146,20 @@ final class BookSourceVariableStore {
             storage[newKey] = values
         }
         storage[oldKey] = nil
+        let oldPrefix = oldKey + Self.bookScopeSeparator
+        for key in Array(bookStorage.keys) where key.hasPrefix(oldPrefix) {
+            let suffix = String(key.dropFirst(oldPrefix.count))
+            let newKeyValue = newKey + Self.bookScopeSeparator + suffix
+            if bookStorage[newKeyValue] == nil, let values = bookStorage[key] {
+                bookStorage[newKeyValue] = values
+            }
+            bookStorage[key] = nil
+        }
         let snapshot = storage
+        let bookSnapshot = bookStorage
         lock.unlock()
         persist(snapshot)
+        persistBook(bookSnapshot)
     }
 
     func allSourceKeys() -> [String] {
@@ -102,15 +171,26 @@ final class BookSourceVariableStore {
     // MARK: - 磁盘
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([String: [String: String]].self, from: data) else {
-            return
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode([String: [String: String]].self, from: data) {
+            storage = decoded
         }
-        storage = decoded
+        if let bookData = try? Data(contentsOf: bookFileURL),
+           let decodedBooks = try? JSONDecoder().decode([String: [String: String]].self, from: bookData) {
+            bookStorage = decodedBooks
+        }
     }
 
     private func persist(_ snapshot: [String: [String: String]]) {
         let url = fileURL
+        queue.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private func persistBook(_ snapshot: [String: [String: String]]) {
+        let url = bookFileURL
         queue.async {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             try? data.write(to: url, options: .atomic)

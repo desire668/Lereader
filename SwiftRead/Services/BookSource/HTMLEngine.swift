@@ -60,6 +60,46 @@ final class HTMLNode {
         return HTMLNode.normalize(raw)
     }
 
+    /// Jsoup `Element.textNodes()` 语义：只取直接文本节点，逐个 trim、过滤空值后换行拼接。
+    /// `@textNodes` 不能退化成 `textContent`，否则正文里的段落边界会全部消失。
+    var textNodesValue: String {
+        children.compactMap { child -> String? in
+            guard child.isText else { return nil }
+            let value = HTMLNode.normalize(child.text)
+            return value.isEmpty ? nil : value
+        }.joined(separator: "\n")
+    }
+
+    /// Jsoup `Element.text()` 近似语义：块级元素之间补空格，行内文本保持连续。
+    /// 只用于规则文本提取；`textContent` 仍保留给 XPath / 现有直接调用。
+    var jsoupText: String {
+        var buffer = ""
+        appendJsoupText(to: &buffer)
+        let collapsed = buffer.replacingOccurrences(of: "\u{00A0}", with: " ")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed
+    }
+
+    private static let blockTags: Set<String> = [
+        "p", "div", "li", "ul", "ol", "dl", "dt", "dd", "table", "tr", "td", "th",
+        "section", "article", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "br"
+    ]
+
+    private func appendJsoupText(to buffer: inout String) {
+        if isText {
+            buffer += text
+            return
+        }
+        let lowerTag = tag.lowercased()
+        if lowerTag == "script" || lowerTag == "style" { return }
+        let block = HTMLNode.blockTags.contains(lowerTag)
+        if block, !buffer.isEmpty, !buffer.hasSuffix(" ") { buffer += " " }
+        for child in children { child.appendJsoupText(to: &buffer) }
+        if block, !buffer.hasSuffix(" ") { buffer += " " }
+    }
+
     private func collectText(into buffer: inout String) {
         if isText { buffer += text; return }
         for child in children { child.collectText(into: &buffer) }
@@ -86,6 +126,10 @@ final class HTMLNode {
         children.map { $0.outerHTML }.joined()
     }
 
+    func innerHTML(excludingTags tags: Set<String>) -> String {
+        children.map { $0.outerHTML(excludingTags: tags) }.joined()
+    }
+
     var outerHTML: String {
         if isText { return text }
         // 按原始属性顺序序列化（见 attributeOrder 注释）。
@@ -96,6 +140,18 @@ final class HTMLNode {
         let open = "<\(tag)\(attrs)>"
         let close = HTMLDocument.voidTags.contains(tag) ? "" : "</\(tag)>"
         return open + innerHTML + close
+    }
+
+    func outerHTML(excludingTags tags: Set<String>) -> String {
+        if isText { return text }
+        if tags.contains(tag.lowercased()) { return "" }
+        let ordered = attributeOrder.isEmpty
+            ? attributes.map { ($0.key, $0.value) }
+            : attributeOrder.compactMap { key in attributes[key].map { (key, $0) } }
+        let attrs = ordered.map { " \($0.0)=\"\($0.1)\"" }.joined()
+        let open = "<\(tag)\(attrs)>"
+        let close = HTMLDocument.voidTags.contains(tag) ? "" : "</\(tag)>"
+        return open + innerHTML(excludingTags: tags) + close
     }
 }
 
@@ -116,6 +172,12 @@ final class HTMLDocument {
 
     static func parse(_ html: String) -> HTMLDocument {
         HTMLDocument(html: html)
+    }
+
+    /// 解析片段后作为「单个条目」使用的顶层元素；纯文本片段退回根节点。
+    var topLevelElements: [HTMLNode] {
+        let elements = root.children.filter { !$0.isText }
+        return elements.isEmpty ? [root] : elements
     }
 
     // MARK: - 建树
@@ -298,22 +360,23 @@ final class HTMLDocument {
     /// 选择节点。返回结果集（可能为空）。
     func select(_ selector: String) -> [HTMLNode] {
         var current: [HTMLNode] = [root]
-        // 阅读 3.0 的 @css: 前缀表示「按 CSS 选择器解析」，去掉 @ 后按普通步骤处理。
+        // 阅读 3.0 的 @CSS: 前缀大小写不敏感。
         var normalized = selector
-        while normalized.hasPrefix("@css:") {
-            normalized = "css:" + normalized.dropFirst(5)
+        while normalized.lowercased().hasPrefix("@css:") {
+            normalized = String(normalized.dropFirst(5))
         }
         let steps = normalized.split(separator: "@", omittingEmptySubsequences: false).map(String.init)
-        for (index, rawStep) in steps.enumerated() {
+        for rawStep in steps {
             let step = rawStep.trimmingCharacters(in: .whitespacesAndNewlines)
             if step.isEmpty { continue }
-            if index == 0 {
-                current = Self.descendantsMatching(step, in: current)
-            } else if let extractor = Self.extractor(for: step) {
-                return extractor(current)
-            } else {
-                current = Self.descendantsMatching(step, in: current)
+            if step.lowercased() == "children" {
+                current = current.flatMap { $0.children.filter { !$0.isText } }
+                continue
             }
+            if let extractor = Self.extractor(for: step) {
+                return extractor(current)
+            }
+            current = Self.descendantsMatching(step, in: current)
         }
         return current
     }
@@ -337,53 +400,72 @@ final class HTMLDocument {
     static func descendantsMatching(_ step: String,
                                     in nodes: [HTMLNode],
                                     includeSelf: Bool = false) -> [HTMLNode] {
-        if step.hasPrefix("css:") {
-            var matched = CSSSelector.select(String(step.dropFirst(4)), in: nodes)
-            if includeSelf {
-                let leading = nodes.filter { CSSSelector.matches($0, expression: String(step.dropFirst(4))) }
-                matched = leading + matched
-            }
-            return matched
+        var normalizedStep = step.trimmingCharacters(in: .whitespacesAndNewlines)
+        while normalizedStep.lowercased().hasPrefix("@css:") {
+            normalizedStep = String(normalizedStep.dropFirst(5))
         }
-        // 默认规则同样允许 CSS 后代选择器（`.bookname a`、`.u-list li`）、
-        // 属性选择器（`li[class~=volume_chapter]`）、伪类与组合器，这类写法在阅读 3.0 书源里非常普遍。
-        // `:not(...)` / `>` / `+` / `~` 必须交给 CSS 引擎：按标签名匹配会整条失配。
-        if step.contains(" ") || step.contains("[") || step.contains(":eq(") || step.contains(":contains(")
-            || step.contains(":not(") || step.contains(">") || step.contains("+") || step.contains("~") {
-            return CSSSelector.select(step, in: nodes)
+        if normalizedStep.lowercased().hasPrefix("css:") {
+            normalizedStep = String(normalizedStep.dropFirst(4))
+        }
+        if normalizedStep.lowercased() == "children" {
+            var seen = Set<ObjectIdentifier>()
+            return nodes.flatMap { $0.children.filter { !$0.isText } }
+                .filter { seen.insert(ObjectIdentifier($0)).inserted }
         }
         // `text.下一章`：按文本内容定位元素（阅读 3.0 的文本选择器）
-        if step.hasPrefix("text.") {
-            let target = String(step.dropFirst(5))
+        if normalizedStep.hasPrefix("text.") {
+            let target = String(normalizedStep.dropFirst(5))
             let pool = nodes.flatMap { $0.descendants() }
             return pool.filter { $0.ownTextForSelector == target }
         }
-        var selector = step
-        var index: Int?
-        var excluded: [Int] = []
+
+        var selector = normalizedStep
+        var selectedIndices: [Int]?
+        var excludedIndices: [Int]?
         // `tag.tr!0` / `tag.dd!0:1:2:3`：阅读 3.0 用 `!n` 表示排除第 n 个，
         // 目录规则里常见「排除开头若干条非章节项」，必须支持多值，否则整条规则失配。
         if let bang = selector.lastIndex(of: "!"), bang > selector.startIndex {
             let suffix = String(selector[selector.index(after: bang)...])
-            let parts = suffix.components(separatedBy: ":").map { $0.trimmingCharacters(in: .whitespaces) }
-            let numbers = parts.compactMap { Int($0) }
-            if !numbers.isEmpty, numbers.count == parts.count {
-                excluded = numbers
+            if let numbers = parseColonIndexList(suffix) {
+                excludedIndices = numbers
                 selector = String(selector[..<bang])
             }
         }
-        // 形如 tag.div.0 / div.1 / .clearfix.1：末尾数字是序号。
-        // 这里必须按最后一个点截断，不能 split 后重组，否则 `.clearfix.1` 会丢掉前缀的点。
-        if let dot = selector.range(of: ".", options: .backwards),
-           let number = Int(String(selector[dot.upperBound...])) {
-            index = number
-            selector = String(selector[..<dot.lowerBound])
+        // 形如 tag.div.0 / span.3:2:0 / span.-1:-3 / .clearfix.1：
+        // 末尾点后全部是整数（冒号分隔）时才视为索引，避免误伤 `.item.special`。
+        if let dot = selector.range(of: ".", options: .backwards) {
+            let suffix = String(selector[dot.upperBound...])
+            if let numbers = parseColonIndexList(suffix) {
+                selectedIndices = numbers
+                selector = String(selector[..<dot.lowerBound])
+            }
         }
+
+        // 解析索引后的主体：Legado 的 class.x / id.x / tag.x / text.x 走旧语法，
+        // 其余包含 CSS 组合器、属性、伪类或复合 class/id 的写法交给 CSS 引擎。
+        let lower = selector.lowercased()
+        let isLegacyPrefix = lower.hasPrefix("class.") || lower.hasPrefix("id.")
+            || lower.hasPrefix("tag.") || lower.hasPrefix("text.")
+        let looksLikeCSS = !isLegacyPrefix && (
+            selector.hasPrefix(".") || selector.hasPrefix("#") || selector.contains(" ")
+            || selector.contains("[") || selector.contains(":") || selector.contains("#")
+            || selector.contains(">")
+            || selector.contains("+") || selector.contains("~")
+            || selector.split(separator: ".", omittingEmptySubsequences: false).count > 2
+        )
+
         var matched: [HTMLNode] = []
-        for node in nodes {
-            let pool = node === nodes.first && node.tag == "#document" ? node.descendants() : node.descendants()
-            matched.append(contentsOf: pool.filter { matches($0, step: selector) })
-            if includeSelf, matches(node, step: selector) { matched.append(node) }
+        if looksLikeCSS {
+            matched = CSSSelector.select(selector, in: nodes)
+            if includeSelf {
+                matched = nodes.filter { CSSSelector.matches($0, expression: selector) } + matched
+            }
+        } else {
+            for node in nodes {
+                let pool = node.descendants()
+                matched.append(contentsOf: pool.filter { matches($0, step: selector) })
+                if includeSelf, matches(node, step: selector) { matched.append(node) }
+            }
         }
         // 保持文档顺序并去重
         var seen = Set<ObjectIdentifier>()
@@ -391,21 +473,38 @@ final class HTMLDocument {
         for node in matched where !seen.contains(ObjectIdentifier(node)) {
             seen.insert(ObjectIdentifier(node)); unique.append(node)
         }
-        if !excluded.isEmpty {
-            // 多个排除项按序号从大到小删除，避免前面的删除让后面的序号错位。
-            for value in excluded.sorted(by: >) {
-                let offset = value >= 0 ? value : unique.count + value
-                if offset >= 0 && offset < unique.count { unique.remove(at: offset) }
-            }
+        if let excludedIndices {
+            let resolved = Set(excludedIndices.compactMap { resolvedIndex($0, count: unique.count) })
+            unique = unique.enumerated().compactMap { resolved.contains($0.offset) ? nil : $0.element }
         }
-        if let index {
-            if index >= 0 {
-                return index < unique.count ? [unique[index]] : []
+        if let selectedIndices {
+            var output: [HTMLNode] = []
+            var used = Set<Int>()
+            for value in selectedIndices {
+                guard let index = resolvedIndex(value, count: unique.count),
+                      used.insert(index).inserted else { continue }
+                output.append(unique[index])
             }
-            let offset = unique.count + index
-            return offset >= 0 && offset < unique.count ? [unique[offset]] : []
+            return output
         }
         return unique
+    }
+
+    private static func parseColonIndexList(_ text: String) -> [Int]? {
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+        var output: [Int] = []
+        for part in parts {
+            let value = part.trimmingCharacters(in: .whitespaces)
+            guard let number = Int(value) else { return nil }
+            output.append(number)
+        }
+        return output.isEmpty ? nil : output
+    }
+
+    private static func resolvedIndex(_ value: Int, count: Int) -> Int? {
+        let index = value >= 0 ? value : count + value
+        return index >= 0 && index < count ? index : nil
     }
 
     static func matches(_ node: HTMLNode, step: String) -> Bool {
@@ -415,7 +514,11 @@ final class HTMLDocument {
         let parts = step.split(separator: ".", maxSplits: 1).map(String.init)
         if parts.count == 2 {
             switch parts[0] {
-            case "class": return node.hasClass(parts[1])
+            case "class":
+                let required = parts[1]
+                    .split(whereSeparator: { $0.isWhitespace })
+                    .map(String.init)
+                return !required.isEmpty && required.allSatisfy { node.hasClass($0) }
             case "id": return node.attribute("id") == parts[1]
             case "tag": return node.tag == parts[1].lowercased()
             default: return node.tag == parts[0].lowercased() && node.hasClass(parts[1])
@@ -427,7 +530,7 @@ final class HTMLDocument {
     /// 终止步骤：返回文本或属性。
     static func extractor(for step: String) -> (([HTMLNode]) -> [HTMLNode])? {
         switch step.lowercased() {
-        case "text", "textnodes", "owntext", "all", "html", "outerhtml", "content",
+        case "text", "textnodes", "owntext", "all", "html", "outerhtml",
              "href", "src", "value", "title", "alt":
             break
         default:
@@ -456,13 +559,25 @@ final class HTMLDocument {
                     return HTMLNode.textNode(HTMLDocument.resolveURL(value, base: node))
                 }
             case "html":
-                return nodes.map { HTMLNode.textNode($0.innerHTML) }
+                let html = nodes.map { $0.innerHTML }.joined()
+                return html.isEmpty ? [] : [HTMLNode.textNode(html)]
             case "outerhtml":
                 return nodes.map { HTMLNode.textNode($0.outerHTML) }
             case "owntext":
                 return nodes.map { HTMLNode.textNode($0.ownText) }
-            case "all", "text", "textnodes", "content":
-                return nodes.map { HTMLNode.textNode($0.textContent) }
+            case "all":
+                let html = nodes.map(\.outerHTML).joined()
+                return html.isEmpty ? [] : [HTMLNode.textNode(html)]
+            case "textnodes":
+                return nodes.compactMap { node in
+                    let value = node.textNodesValue
+                    return value.isEmpty ? nil : HTMLNode.textNode(value)
+                }
+            case "text":
+                return nodes.compactMap { node in
+                    let value = node.jsoupText
+                    return value.isEmpty ? nil : HTMLNode.textNode(value)
+                }
             default:
                 return nodes.compactMap { node in
                     guard let value = node.attribute(step) else { return nil }
@@ -514,8 +629,26 @@ enum CSSSelector {
         var attributes: [(name: String, op: String, value: String)] = []
         /// `:not(...)` 内部也是复合选择器：`:not(.hidden)`、`:not([disabled])`、`:not(div.a)`。
         var negatives: [Compound] = []
+        var pseudos: [StructuralPseudo] = []
         var eq: Int?
         var contains: String?
+        /// 遇到当前引擎不支持的伪类时不能静默当成「匹配所有」。
+        var invalid = false
+    }
+
+    enum StructuralPseudo {
+        case firstChild
+        case lastChild
+        case onlyChild
+        case firstOfType
+        case lastOfType
+        case onlyOfType
+        case nthChild(Int, Int)
+        case nthLastChild(Int, Int)
+        case nthOfType(Int, Int)
+        case nthLastOfType(Int, Int)
+        case empty
+        case root
     }
 
     /// 组合器语义（`~` 是「后续所有兄弟」而不是「紧邻下一个」）。
@@ -649,28 +782,49 @@ enum CSSSelector {
     }
 
     /// 解析单个复合选择器：剥离 `:not(...)` / `:eq(n)` / `:contains(...)` / 属性选择器，
-    /// 剩下 tag、`.class`、`#id`。
+    /// 以及标准结构伪类；剩下 tag、`.class`、`#id`。
     static func parseCompound(_ token: String) -> Compound {
         var compound = Compound()
         var body = token
 
-        while let range = body.range(of: ":not(") {
+        while let range = body.range(of: ":not(", options: .caseInsensitive) {
             guard let close = matchingCloseParen(in: body, after: range.upperBound) else { break }
             let inner = String(body[range.upperBound..<close])
             compound.negatives.append(parseCompound(inner))
             body.removeSubrange(range.lowerBound..<body.index(after: close))
         }
 
-        if let eqRange = body.range(of: ":eq("),
+        if let eqRange = body.range(of: ":eq(", options: .caseInsensitive),
            let close = matchingCloseParen(in: body, after: eqRange.upperBound) {
             compound.eq = Int(body[eqRange.upperBound..<close])
             body.removeSubrange(eqRange.lowerBound..<body.index(after: close))
         }
-        if let containRange = body.range(of: ":contains("),
+        if let containRange = body.range(of: ":contains(", options: .caseInsensitive),
            let close = matchingCloseParen(in: body, after: containRange.upperBound) {
             compound.contains = String(body[containRange.upperBound..<close])
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
             body.removeSubrange(containRange.lowerBound..<body.index(after: close))
+        }
+
+        // 结构伪类：tr:not(:first-child)、p:nth-of-type(1) 等。
+        let pseudoPattern = #":(nth-child|nth-last-child|nth-of-type|nth-last-of-type|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|empty|root)(?:\(([^)]*)\))?"#
+        if let regex = try? NSRegularExpression(pattern: pseudoPattern, options: [.caseInsensitive]) {
+            let matches = regex.matches(in: body,
+                                        range: NSRange(location: 0, length: (body as NSString).length))
+            for match in matches.reversed() {
+                guard let fullRange = Range(match.range(at: 0), in: body) else { continue }
+                let nameRange = Range(match.range(at: 1), in: body)
+                let name = nameRange.map { String(body[$0]).lowercased() } ?? ""
+                let argument: String? = match.range(at: 2).location == NSNotFound
+                    ? nil
+                    : Range(match.range(at: 2), in: body).map { String(body[$0]) }
+                if let pseudo = parseStructuralPseudo(name: name, argument: argument) {
+                    compound.pseudos.append(pseudo)
+                } else {
+                    compound.invalid = true
+                }
+                body.removeSubrange(fullRange)
+            }
         }
 
         // 属性选择器：`ul[class="novel_list"]`、`a[href*=book]`、`li[class~=chapter]`
@@ -715,6 +869,11 @@ enum CSSSelector {
             }
         }
         compound.tag = tag.trimmingCharacters(in: .whitespaces)
+        // 还有未识别的 `:pseudo` 时明确判为不匹配，避免把不支持的语法当成普通标签名。
+        if compound.tag.contains(":") {
+            compound.invalid = true
+            compound.tag = compound.tag.components(separatedBy: ":").first ?? ""
+        }
 
         // 阅读 3.0 的 `class.x` / `id.x` / `tag.div` 写法：首个点号前是类别名而不是标签名。
         if compound.tag == "class", !compound.classes.isEmpty {
@@ -728,6 +887,61 @@ enum CSSSelector {
             compound.classes.removeFirst()
         }
         return compound
+    }
+
+    private static func parseStructuralPseudo(name: String, argument: String?) -> StructuralPseudo? {
+        switch name {
+        case "first-child": return .firstChild
+        case "last-child": return .lastChild
+        case "only-child": return .onlyChild
+        case "first-of-type": return .firstOfType
+        case "last-of-type": return .lastOfType
+        case "only-of-type": return .onlyOfType
+        case "empty": return .empty
+        case "root": return .root
+        case "nth-child":
+            return parseAnPlusB(argument).map { .nthChild($0.0, $0.1) }
+        case "nth-last-child":
+            return parseAnPlusB(argument).map { .nthLastChild($0.0, $0.1) }
+        case "nth-of-type":
+            return parseAnPlusB(argument).map { .nthOfType($0.0, $0.1) }
+        case "nth-last-of-type":
+            return parseAnPlusB(argument).map { .nthLastOfType($0.0, $0.1) }
+        default:
+            return nil
+        }
+    }
+
+    /// 解析 `An+B`（含 odd / even），返回 (a, b)。
+    private static func parseAnPlusB(_ raw: String?) -> (Int, Int)? {
+        guard let raw else { return nil }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !text.isEmpty else { return nil }
+        if text == "odd" { return (2, 1) }
+        if text == "even" { return (2, 0) }
+        if let number = Int(text) { return (0, number) }
+        let compact = text.replacingOccurrences(of: " ", with: "")
+        if compact == "n" { return (1, 0) }
+        if compact == "-n" { return (-1, 0) }
+        if compact == "n+" || compact == "n-" { return nil }
+        if let nRange = compact.range(of: "n") {
+            let aText = String(compact[..<nRange.lowerBound])
+            let bText = String(compact[nRange.upperBound...])
+            let a: Int
+            if aText.isEmpty || aText == "+" {
+                a = 1
+            } else if aText == "-" {
+                a = -1
+            } else if let value = Int(aText) {
+                a = value
+            } else {
+                return nil
+            }
+            if bText.isEmpty { return (a, 0) }
+            guard let b = Int(bText) else { return nil }
+            return (a, b)
+        }
+        return nil
     }
 
     /// 从 `(` 之后开始，找与之配对的 `)`（跳过引号内的括号）。
@@ -773,14 +987,54 @@ enum CSSSelector {
 
     /// 判断单个节点是否满足一条选择器表达式（逐项规则需要包含节点自身时使用）。
     static func matches(_ node: HTMLNode, expression: String) -> Bool {
-        guard let last = parseSteps(expression).last else { return false }
-        return matches(node, compound: last.compound)
+        let steps = parseSteps(expression)
+        guard !steps.isEmpty else { return false }
+        return matchesChain(node, steps: steps, index: steps.count - 1)
+    }
+
+    private static func matchesChain(_ node: HTMLNode,
+                                     steps: [Step],
+                                     index: Int) -> Bool {
+        guard index >= 0, index < steps.count,
+              matches(node, compound: steps[index].compound) else {
+            return false
+        }
+        guard index > 0 else { return true }
+        switch steps[index].combinator {
+        case .descendant:
+            var ancestor = node.parent
+            while let current = ancestor {
+                if matchesChain(current, steps: steps, index: index - 1) { return true }
+                ancestor = current.parent
+            }
+            return false
+        case .child:
+            guard let parent = node.parent else { return false }
+            return matchesChain(parent, steps: steps, index: index - 1)
+        case .adjacent:
+            guard let sibling = previousElementSibling(of: node) else { return false }
+            return matchesChain(sibling, steps: steps, index: index - 1)
+        case .sibling:
+            var sibling = previousElementSibling(of: node)
+            while let current = sibling {
+                if matchesChain(current, steps: steps, index: index - 1) { return true }
+                sibling = previousElementSibling(of: current)
+            }
+            return false
+        }
+    }
+
+    private static func previousElementSibling(of node: HTMLNode) -> HTMLNode? {
+        guard let (elements, index) = elementSiblings(of: node), index > 0 else { return nil }
+        return elements[index - 1]
     }
 
     static func matches(_ node: HTMLNode, compound: Compound) -> Bool {
+        if compound.invalid { return false }
         if let contains = compound.contains, !node.textContent.contains(contains) { return false }
         // `:not(...)`：命中内部选择器的元素直接排除。
         for negative in compound.negatives where matches(node, compound: negative) { return false }
+        for pseudo in compound.pseudos where !matches(node, pseudo: pseudo) { return false }
         for (name, op, value) in compound.attributes {
             let actual = node.attribute(name) ?? ""
             switch op {
@@ -788,7 +1042,7 @@ enum CSSSelector {
             // 否则 `:not([disabled])` 会把真正的 disabled 元素当成「没有该属性」。
             case "exists": if node.attribute(name) == nil { return false }
             case "*=": if !actual.contains(value) { return false }
-            case "~=": if !actual.split(whereSeparator: { $0 == " " }).contains(Substring(value)) { return false }
+            case "~=": if !matchesTildeAttribute(actual, pattern: value) { return false }
             case "^=": if !actual.hasPrefix(value) { return false }
             case "$=": if !actual.hasSuffix(value) { return false }
             default: if actual.caseInsensitiveCompare(value) != .orderedSame { return false }
@@ -799,5 +1053,75 @@ enum CSSSelector {
         let tag = compound.tag
         if tag.isEmpty || tag == "*" { return true }
         return node.tag == tag.lowercased()
+    }
+
+    /// Legado 使用 Jsoup，`[attr~=regex]` 的 `~=` 是正则匹配（不是 CSS 分词）。
+    /// 为兼容既有的简单标识符用法，没有正则元字符时仍按空白分词匹配。
+    private static func matchesTildeAttribute(_ actual: String, pattern: String) -> Bool {
+        let metacharacters = CharacterSet(charactersIn: "|.*+?^$()[]{}\\")
+        if pattern.rangeOfCharacter(from: metacharacters) != nil {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               regex.firstMatch(in: actual,
+                                range: NSRange(location: 0, length: (actual as NSString).length)) != nil {
+                return true
+            }
+        }
+        return actual.split(whereSeparator: { $0.isWhitespace }).contains(Substring(pattern))
+    }
+
+    private static func matches(_ node: HTMLNode, pseudo: StructuralPseudo) -> Bool {
+        switch pseudo {
+        case .firstChild:
+            guard let (_, index) = elementSiblings(of: node) else { return false }
+            return index == 0
+        case .lastChild:
+            guard let (elements, index) = elementSiblings(of: node) else { return false }
+            return index == elements.count - 1
+        case .onlyChild:
+            guard let (elements, index) = elementSiblings(of: node) else { return false }
+            return elements.count == 1 && index == 0
+        case .firstOfType:
+            guard let (elements, index) = elementSiblings(of: node) else { return false }
+            return elements.firstIndex(where: { $0.tag == node.tag }) == index
+        case .lastOfType:
+            guard let (elements, index) = elementSiblings(of: node) else { return false }
+            return elements.lastIndex(where: { $0.tag == node.tag }) == index
+        case .onlyOfType:
+            guard let (elements, index) = elementSiblings(of: node) else { return false }
+            return elements.filter { $0.tag == node.tag }.count == 1 && index >= 0
+        case .nthChild(let a, let b):
+            guard let (_, index) = elementSiblings(of: node) else { return false }
+            return matchesAnPlusB(position: index + 1, a: a, b: b)
+        case .nthLastChild(let a, let b):
+            guard let (elements, index) = elementSiblings(of: node) else { return false }
+            return matchesAnPlusB(position: elements.count - index, a: a, b: b)
+        case .nthOfType(let a, let b):
+            guard let position = ofTypePosition(node, fromEnd: false) else { return false }
+            return matchesAnPlusB(position: position, a: a, b: b)
+        case .nthLastOfType(let a, let b):
+            guard let position = ofTypePosition(node, fromEnd: true) else { return false }
+            return matchesAnPlusB(position: position, a: a, b: b)
+        case .empty:
+            return !node.children.contains { child in
+                child.isText ? !child.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : true
+            }
+        case .root:
+            return node.parent?.tag == "#document"
+        }
+    }
+
+    private static func ofTypePosition(_ node: HTMLNode, fromEnd: Bool) -> Int? {
+        guard let (elements, index) = elementSiblings(of: node) else { return nil }
+        let sameType = elements.enumerated().filter { $0.element.tag == node.tag }
+        guard let position = sameType.firstIndex(where: { $0.offset == index }) else { return nil }
+        return fromEnd ? sameType.count - position : position + 1
+    }
+
+    private static func matchesAnPlusB(position: Int, a: Int, b: Int) -> Bool {
+        if a == 0 { return position == b }
+        let difference = position - b
+        guard difference % a == 0 else { return false }
+        let n = difference / a
+        return n >= 0
     }
 }

@@ -54,6 +54,7 @@ enum SearchSourceFailure: String, Sendable {
         }
         if let network = error as? BookSourceNetworkError {
             switch network {
+            case .cancelled: return .cancelled
             case .timeout: return .timeout
             case .httpStatus(let code):
                 if code == 401 || code == 407 { return .authenticationRequired }

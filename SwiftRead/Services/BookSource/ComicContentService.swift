@@ -81,7 +81,10 @@ struct ComicContentService {
 
         // 规则求值与小说正文完全一致（`<js>` / `@js:` / `@json:` / 选择器 / 模板），
         // 拿到输出后再按结构抽图片——不能直接把章节页 HTML 当图片列表。
-        var text = evaluate(contentRule, page: first)
+        let replaceRegex = rule["replaceRegex"]
+        var text = BookSourceService.applyReplaceRegex(evaluate(contentRule, page: first),
+                                                       rule: replaceRegex,
+                                                       context: first.context)
         var images = ComicImageListExtractor.imageURLs(fromRaw: text, baseURL: first.finalURL)
         var visited = Set([spec.url])
         var pages = 1
@@ -89,19 +92,25 @@ struct ComicContentService {
         // 正文分页：`nextContentUrl` 可能是选择器、地址、地址数组或对象数组。
         if let nextRule = rule["nextContentUrl"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !nextRule.isEmpty {
+            var nextRuleContext = first.context
+            nextRuleContext.page = 2
             var queue = service.pageRequests(rule: nextRule,
                                              document: first.document,
-                                             context: first.context,
+                                             context: nextRuleContext,
                                              base: URL(string: first.finalURL) ?? URL(fileURLWithPath: "/"),
                                              source: source,
                                              limit: Self.maxContentPages)
             while pages < Self.maxContentPages, !queue.isEmpty {
+                if Task.isCancelled { break }
                 let next = queue.removeFirst()
                 guard visited.insert(next.url).inserted else { continue }
-                guard let page = await fetch(spec: next, source: source, referer: spec.url,
+                guard var page = await fetch(spec: next, source: source, referer: spec.url,
                                              book: book, chapter: chapter) else { continue }
                 pages += 1
-                let pageText = evaluate(contentRule, page: page)
+                page.context.page = pages + 1
+                let pageText = BookSourceService.applyReplaceRegex(evaluate(contentRule, page: page),
+                                                                   rule: replaceRegex,
+                                                                   context: page.context)
                 images = ComicImageListExtractor.merged([
                     images,
                     ComicImageListExtractor.imageURLs(fromRaw: pageText, baseURL: page.finalURL)
@@ -218,14 +227,12 @@ struct ComicContentService {
                        chapter: RemoteChapter) async -> Page? {
         let response: BookSourceResponse
         do {
-            response = try await service.fetchRawPage(url: spec.url,
-                                                      method: spec.method,
-                                                      body: spec.body,
-                                                      charset: spec.charset,
-                                                      extraHeaders: spec.headers,
-                                                      source: source,
-                                                      referer: referer,
-                                                      timeout: BookSourceRuntime.shared.contentTimeout)
+            response = try await service.fetchRawPage(
+                spec: spec,
+                source: source,
+                referer: referer,
+                timeout: BookSourceRuntime.shared.contentTimeout
+            )
         } catch BookSourceNetworkError.emptyResponse {
             // 章节页取不到时，JS 规则仍可能只靠独立接口拿图（图片接口与章节页分离的站点）。
             // 给脚本一个空 result 继续执行，而不是直接失败。

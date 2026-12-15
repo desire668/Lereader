@@ -13,6 +13,21 @@ struct LegadoRequestSpec: Hashable, Codable, Sendable {
     var body: String?
     var charset: String?
     var headers: [String: String] = [:]
+    /// 响应体后处理脚本（部分 Legado 书源用 bodyJs 做验证页回放 / 清洗）。
+    var bodyJs: String?
+    /// 传输失败重试次数。
+    var retry: Int?
+    /// URL 参数处理完成后的 JS 变换。
+    var js: String?
+    var type: String?
+    var webView: Bool?
+    var webJs: String?
+
+    var hasRequestOptions: Bool {
+        method != "GET" || body != nil || charset != nil || !headers.isEmpty
+            || bodyJs != nil || (retry ?? 0) > 0 || js != nil
+            || type != nil || webView == true || webJs != nil
+    }
 
     /// 解析带选项的 URL 模板。
     static func parse(_ raw: String) -> LegadoRequestSpec {
@@ -30,6 +45,7 @@ struct LegadoRequestSpec: Hashable, Codable, Sendable {
                 if let headers = object["headers"] as? [String: Any] {
                     spec.headers = headers.reduce(into: [:]) { $0["\($1.key)"] = "\($1.value)" }
                 }
+                applyOptions(object, to: &spec)
                 return spec
             }
             searchRange = trimmed.startIndex..<range.lowerBound
@@ -71,7 +87,25 @@ struct LegadoRequestSpec: Hashable, Codable, Sendable {
         if let headers = object["headers"] as? [String: Any] {
             spec.headers = headers.reduce(into: [:]) { $0["\($1.key)"] = "\($1.value)" }
         }
+        applyOptions(object, to: &spec)
         return spec
+    }
+
+    private static func applyOptions(_ object: [String: Any], to spec: inout LegadoRequestSpec) {
+        if let bodyJs = object["bodyJs"] as? String, !bodyJs.isEmpty { spec.bodyJs = bodyJs }
+        if let js = object["js"] as? String, !js.isEmpty { spec.js = js }
+        if let type = object["type"] as? String, !type.isEmpty { spec.type = type }
+        if let webJs = object["webJs"] as? String, !webJs.isEmpty { spec.webJs = webJs }
+        if let retry = object["retry"] as? NSNumber {
+            spec.retry = retry.intValue
+        } else if let retry = object["retry"] as? String {
+            spec.retry = Int(retry)
+        }
+        if let webView = object["webView"] as? Bool {
+            spec.webView = webView
+        } else if let webView = object["webView"] as? String {
+            spec.webView = !webView.isEmpty && webView.lowercased() != "false"
+        }
     }
 
     /// 规则返回的是「对象形式地址」时解析成请求；不是对象则返回 nil。
@@ -110,6 +144,18 @@ struct LegadoRequestSpec: Hashable, Codable, Sendable {
         copy.url = LegadoTemplate.expand(url, keyword: keyword, page: page, source: source)
         if let body {
             copy.body = LegadoTemplate.expand(body, keyword: keyword, page: page, source: source)
+        }
+        if let bodyJs {
+            copy.bodyJs = LegadoTemplate.expand(bodyJs, keyword: keyword, page: page, source: source)
+        }
+        if let js {
+            copy.js = LegadoTemplate.expand(js, keyword: keyword, page: page, source: source)
+        }
+        if let webJs {
+            copy.webJs = LegadoTemplate.expand(webJs, keyword: keyword, page: page, source: source)
+        }
+        copy.headers = headers.mapValues {
+            LegadoTemplate.expand($0, keyword: keyword, page: page, source: source)
         }
         return copy
     }
@@ -162,7 +208,8 @@ enum LegadoExplore {
 
     static func isScript(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.hasPrefix("@js:") || trimmed.hasPrefix("<js>")
+        let lower = trimmed.lowercased()
+        return lower.hasPrefix("@js:") || lower.hasPrefix("<js>")
     }
 
     /// 从 exploreUrl 解析分类（不含 JS 分支）。

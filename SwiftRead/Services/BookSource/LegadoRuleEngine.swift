@@ -28,7 +28,20 @@ enum LegadoRuleEngine {
                       context: LegadoRuleContext,
                       text: String? = nil,
                       item: Any? = nil) -> String {
-        values(rule, in: document, context: context, text: text, item: item).first ?? ""
+        values(rule, in: document, context: context, text: text, item: item)
+            .joined(separator: "\n")
+    }
+
+    /// 与 Legado `AnalyzeRule.getString(rule, isUrl = true)` 对齐：
+    /// 普通选择器/属性规则命中多个节点时取首个非空结果（对应 `getString0`），
+    /// 而不是像文本字段那样把多值用换行拼成一个 URL。
+    static func firstValue(_ rule: String,
+                           in document: HTMLDocument,
+                           context: LegadoRuleContext,
+                           text: String? = nil,
+                           item: Any? = nil) -> String {
+        values(rule, in: document, context: context, text: text, item: item)
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
     }
 
     static func values(_ rule: String,
@@ -36,6 +49,22 @@ enum LegadoRuleEngine {
                        context: LegadoRuleContext,
                        text: String? = nil,
                        item: Any? = nil) -> [String] {
+        let parsed = splitJSRegexSuffix(rule)
+        let segments = splitSourceRule(parsed.rule)
+        if segments.contains(where: { if case .js = $0 { return true }; return false }) {
+            let output = evaluatePipeline(segments, in: document, context: context,
+                                          text: text, item: item)
+            return applyRuleRegex(output, pattern: parsed.regex,
+                                  replacement: parsed.replacement)
+        }
+        return valuesDirect(rule, in: document, context: context, text: text, item: item)
+    }
+
+    private static func valuesDirect(_ rule: String,
+                                     in document: HTMLDocument,
+                                     context: LegadoRuleContext,
+                                     text: String? = nil,
+                                     item: Any? = nil) -> [String] {
         var trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         // `@get:{key}`：整规则为变量取值（Legado 通用语法，优质粉鲍等短剧集书源使用）。
@@ -48,18 +77,36 @@ enum LegadoRuleEngine {
         // value 是对同一文档的独立求值，可立即执行（与主规则求值顺序无关）。
         if let parsed = BookSourceService.splitPutRule(trimmed) {
             let scope = context.source.sourceURL
-            let value: String
+            let putValue: String
             if let putRule = parsed.put.rule {
-                value = values(putRule, in: document, context: context).first ?? ""
+                putValue = self.value(putRule, in: document, context: context)
             } else {
-                value = parsed.put.literal ?? ""
+                putValue = parsed.put.literal ?? ""
             }
-            BookSourceVariableStore.shared.setVariable(value, key: parsed.put.key, for: scope)
+            BookSourceVariableStore.shared.setVariable(putValue, key: parsed.put.key, for: scope)
             trimmed = parsed.main
         }
         // 阅读 3.0 的 `{{...}}` 模板：先展开再按普通规则处理。
-        if let expanded = expandTemplates(trimmed, item: item, document: document, context: context) {
+        // 模板本身可能带 `##正则##替换`；先按模板边界拆出外层正则，避免把模板结果
+        //（例如简介中的换行/标点）误当成选择器，或把模板里的 `##` 误拆。
+        let templateRegex = splitTemplateAwareRegex(trimmed)
+        let templateBody = templateRegex.regex != nil ? templateRegex.body : trimmed
+        let templateDriven = isTemplateDrivenRule(templateBody)
+        if let expanded = expandTemplates(templateBody, item: item, document: document, context: context) {
+            if templateDriven {
+                var value = expanded
+                if let pattern = templateRegex.regex {
+                    value = applyRegex(value, pattern: pattern, replacement: templateRegex.replacement)
+                }
+                let final = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return final.isEmpty ? [] : [final]
+            }
             trimmed = expanded
+            if let pattern = templateRegex.regex {
+                trimmed += "##" + pattern + "##" + (templateRegex.replacement ?? "")
+            }
+        } else if templateDriven {
+            return []
         }
         // XPath 走独立引擎，不能丢给 CSS 解析器。
         if XPathEngine.isXPath(trimmed) {
@@ -93,7 +140,7 @@ enum LegadoRuleEngine {
         }
         // 规则链末尾的 `@js:`（例如 `img@src@js:getCover(result)`）：
         // 先取前面的结果，再把它作为 result 交给 JS。
-        if let jsRange = trimmed.range(of: "@js:") {
+        if let jsRange = trimmed.range(of: "@js:", options: .caseInsensitive) {
             let prefix = String(trimmed[..<jsRange.lowerBound])
             let js = String(trimmed[jsRange.upperBound...])
             let base = prefix.isEmpty ? [] : values(prefix, in: document, context: context, text: text, item: item)
@@ -134,7 +181,9 @@ enum LegadoRuleEngine {
             result = attributeValues.isEmpty ? nodes.map { $0.textContent } : attributeValues
         } else {
             let nodes = document.select(selector)
-            result = nodes.map { $0.textContent }
+            // 选择器末步可能是 `@textNodes` / `@html`，返回的合成文本节点里含有
+            // 段落换行或 HTML；不能再经过 jsoupText 的空白折叠，否则正文会被压成一段。
+            result = nodes.map { $0.isText ? $0.textContent : $0.jsoupText }
             // 选择器直接以 @ 结尾的终止符（例如单独一条 "text"）已由 select 处理。
             if result.isEmpty, let text, !text.isEmpty {
                 // 部分规则直接作用在纯文本上（例如 chapterName = "text"）。
@@ -153,6 +202,32 @@ enum LegadoRuleEngine {
     static func values(_ rule: String,
                        in nodes: [HTMLNode],
                        context: LegadoRuleContext) -> [String] {
+        let parsed = splitJSRegexSuffix(rule)
+        let segments = splitSourceRule(parsed.rule)
+        if segments.contains(where: { if case .js = $0 { return true }; return false }) {
+            let output = evaluatePipeline(segments, in: nodes, context: context)
+            return applyRuleRegex(output, pattern: parsed.regex,
+                                  replacement: parsed.replacement)
+        }
+        return valuesDirect(rule, in: nodes, context: context)
+    }
+
+    static func value(_ rule: String,
+                      in nodes: [HTMLNode],
+                      context: LegadoRuleContext) -> String {
+        values(rule, in: nodes, context: context).joined(separator: "\n")
+    }
+
+    static func firstValue(_ rule: String,
+                           in nodes: [HTMLNode],
+                           context: LegadoRuleContext) -> String {
+        values(rule, in: nodes, context: context)
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+    }
+
+    private static func valuesDirect(_ rule: String,
+                                     in nodes: [HTMLNode],
+                                     context: LegadoRuleContext) -> [String] {
         var trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         // `@get:{key}` / `@put:{key:value}`：Legado 变量语法（详见 document 版说明）。
@@ -166,17 +241,41 @@ enum LegadoRuleEngine {
         }
         if let parsed = BookSourceService.splitPutRule(trimmed) {
             let scope = context.source.sourceURL
-            let value: String
+            let putValue: String
             if let putRule = parsed.put.rule {
-                value = values(putRule, in: nodes, context: context).first ?? ""
+                putValue = self.value(putRule, in: nodes, context: context)
             } else {
-                value = parsed.put.literal ?? ""
+                putValue = parsed.put.literal ?? ""
             }
-            BookSourceVariableStore.shared.setVariable(value, key: parsed.put.key, for: scope)
+            BookSourceVariableStore.shared.setVariable(putValue, key: parsed.put.key, for: scope)
             trimmed = parsed.main
         }
-        if let expanded = expandTemplates(trimmed, item: nil, document: nil, context: context) {
-            trimmed = expanded
+        let templateRegex = splitTemplateAwareRegex(trimmed)
+        let templateBody = templateRegex.regex != nil ? templateRegex.body : trimmed
+        let templateDriven = isTemplateDrivenRule(templateBody)
+        if templateBody.contains("{{") {
+            // 逐项规则里的 `{{@@selector}}` 也要在当前节点上求值；把节点包成文档，
+            // 不能传 nil，否则整段模板会被求值成空串。
+            let templateDocument = templateBody.contains("{{@@")
+                ? HTMLDocument.parse(nodes.map(\.outerHTML).joined())
+                : nil
+            if let expanded = expandTemplates(templateBody, item: nil,
+                                              document: templateDocument, context: context) {
+                if templateDriven {
+                    var value = expanded
+                    if let pattern = templateRegex.regex {
+                        value = applyRegex(value, pattern: pattern, replacement: templateRegex.replacement)
+                    }
+                    let final = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return final.isEmpty ? [] : [final]
+                }
+                trimmed = expanded
+                if let pattern = templateRegex.regex {
+                    trimmed += "##" + pattern + "##" + (templateRegex.replacement ?? "")
+                }
+            } else if templateDriven {
+                return []
+            }
         }
         if XPathEngine.isXPath(trimmed) {
             let (selector, xpathRegex, xpathReplacement) = splitRegex(trimmed)
@@ -199,7 +298,7 @@ enum LegadoRuleEngine {
         if let path = jsonRulePath(trimmed) {
             return jsonPathValues(path, text: nodes.map(\.outerHTML).joined())
         }
-        if let jsRange = trimmed.range(of: "@js:") {
+        if let jsRange = trimmed.range(of: "@js:", options: .caseInsensitive) {
             let prefix = String(trimmed[..<jsRange.lowerBound])
             let js = String(trimmed[jsRange.upperBound...])
             let base = prefix.isEmpty ? [] : values(prefix, in: nodes, context: context)
@@ -216,6 +315,13 @@ enum LegadoRuleEngine {
             }
             return []
         }
+        if trimmed.contains("&&") {
+            var merged: [String] = []
+            for part in trimmed.components(separatedBy: "&&") {
+                merged.append(contentsOf: values(part, in: nodes, context: context))
+            }
+            return merged.filter { !$0.isEmpty }
+        }
         let (selector, regex, replacement) = splitRegex(trimmed)
         let steps = selector.split(separator: "@", omittingEmptySubsequences: false).map(String.init)
 
@@ -226,6 +332,11 @@ enum LegadoRuleEngine {
             firstStepIsExtractor = true
             let extracted = extractor(nodes)
             result = extracted.map { $0.textContent }
+            if result.isEmpty,
+               let descendantValue = firstDescendantAttribute(
+                   first.trimmingCharacters(in: .whitespaces), in: nodes) {
+                result = [descendantValue]
+            }
         }
         if !firstStepIsExtractor {
             // 逐项规则的步骤里允许出现空步骤（`@href` → ["", "href"]）：
@@ -275,7 +386,7 @@ enum LegadoRuleEngine {
                 current = HTMLDocument.descendantsMatching(s, in: current, includeSelf: !consumedNodeStep)
                 consumedNodeStep = true
             }
-            result = output.isEmpty ? current.map { $0.textContent } : output
+            result = output.isEmpty ? current.map { $0.jsoupText } : output
         }
         if let regex {
             result = result.map { applyRegex($0, pattern: regex, replacement: replacement) }
@@ -284,7 +395,390 @@ enum LegadoRuleEngine {
             .filter { !$0.isEmpty }
     }
 
+    // MARK: - 规则分段
+
+    enum RuleSegment {
+        case rule(String)
+        case js(String)
+    }
+
+    /// Legado 的 `##正则##替换` 作用于整条规则的最终结果；当规则里含 JS 时，
+    /// 正则后缀不属于 JS 源码，必须在执行脚本前拆出来（否则 `@js:` 会把后缀吞进 JS）。
+    private static func splitJSRegexSuffix(_ rule: String)
+        -> (rule: String, regex: String?, replacement: String?) {
+        let tagOpen = rule.range(of: "<js>", options: .caseInsensitive)
+        let jsPrefix = rule.range(of: "@js:", options: .caseInsensitive)
+        if let open = tagOpen,
+           (jsPrefix == nil || open.lowerBound < jsPrefix!.lowerBound),
+           let close = rule.range(of: "</js>", options: .caseInsensitive,
+                                  range: open.upperBound..<rule.endIndex) {
+            let suffixStart = close.upperBound
+            if let hash = rule.range(of: "##", range: suffixStart..<rule.endIndex) {
+                let body = String(rule[..<hash.lowerBound])
+                let parts = String(rule[hash.upperBound...]).components(separatedBy: "##")
+                return (body, parts.first, parts.count > 1 ? parts[1] : "")
+            }
+        }
+        guard let jsRange = jsPrefix else {
+            return (rule, nil, nil)
+        }
+        let tailStart = jsRange.upperBound
+        let delimiters = jsRegexDelimiters(in: rule, from: tailStart)
+        guard delimiters.count >= 2 else { return (rule, nil, nil) }
+        let patternStart = delimiters[delimiters.count - 2]
+        let patternEnd = delimiters[delimiters.count - 1]
+        let pattern = String(rule[patternStart.upperBound..<patternEnd.lowerBound])
+        let replacement = String(rule[patternEnd.upperBound...])
+        let body = String(rule[..<patternStart.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (body, pattern.isEmpty ? nil : pattern, replacement)
+    }
+
+    /// 找到 JS 代码中不在字符串、模板字符串、正则字面量或注释里的 `##`。
+    /// 这些 `##` 才是 Legado 的正则后缀分隔符，字符串里的 `##` 不能拆。
+    private static func jsRegexDelimiters(in code: String,
+                                          from start: String.Index) -> [Range<String.Index>] {
+        enum ScanState {
+            case normal, singleQuote, doubleQuote, template
+            case lineComment, blockComment, regex, regexClass
+        }
+        var result: [Range<String.Index>] = []
+        var state: ScanState = .normal
+        var index = start
+        var lastSignificant: Character = "("
+
+        func skipEscape(_ position: String.Index) -> String.Index {
+            let next = code.index(after: position)
+            return next < code.endIndex ? code.index(after: next) : code.endIndex
+        }
+
+        while index < code.endIndex {
+            let ch = code[index]
+            switch state {
+            case .normal:
+                if ch == "'" {
+                    state = .singleQuote
+                    index = code.index(after: index)
+                    continue
+                }
+                if ch == "\"" {
+                    state = .doubleQuote
+                    index = code.index(after: index)
+                    continue
+                }
+                if ch == "`" {
+                    state = .template
+                    index = code.index(after: index)
+                    continue
+                }
+                if ch == "/" {
+                    let next = code.index(after: index)
+                    if next < code.endIndex {
+                        let nextCh = code[next]
+                        if nextCh == "/" {
+                            state = .lineComment
+                            index = code.index(after: next)
+                            continue
+                        }
+                        if nextCh == "*" {
+                            state = .blockComment
+                            index = code.index(after: next)
+                            continue
+                        }
+                        if canStartRegex(in: code, at: index, lastSignificant: lastSignificant) {
+                            state = .regex
+                            index = next
+                            continue
+                        }
+                    }
+                }
+                if ch == "#" {
+                    let next = code.index(after: index)
+                    if next < code.endIndex, code[next] == "#" {
+                        result.append(index..<code.index(after: next))
+                        index = code.index(after: next)
+                        lastSignificant = "#"
+                        continue
+                    }
+                }
+                if !ch.isWhitespace { lastSignificant = ch }
+                index = code.index(after: index)
+            case .singleQuote:
+                if ch == "\\" {
+                    index = skipEscape(index)
+                } else {
+                    if ch == "'" { state = .normal; lastSignificant = "'" }
+                    index = code.index(after: index)
+                }
+            case .doubleQuote:
+                if ch == "\\" {
+                    index = skipEscape(index)
+                } else {
+                    if ch == "\"" { state = .normal; lastSignificant = "\"" }
+                    index = code.index(after: index)
+                }
+            case .template:
+                if ch == "\\" {
+                    index = skipEscape(index)
+                } else {
+                    if ch == "`" { state = .normal; lastSignificant = "`" }
+                    index = code.index(after: index)
+                }
+            case .lineComment:
+                if ch == "\n" { state = .normal; lastSignificant = "(" }
+                index = code.index(after: index)
+            case .blockComment:
+                if ch == "*" {
+                    let next = code.index(after: index)
+                    if next < code.endIndex, code[next] == "/" {
+                        state = .normal
+                        index = code.index(after: next)
+                        continue
+                    }
+                }
+                index = code.index(after: index)
+            case .regex:
+                if ch == "\\" {
+                    index = skipEscape(index)
+                } else {
+                    if ch == "[" { state = .regexClass }
+                    else if ch == "/" { state = .normal; lastSignificant = "/" }
+                    index = code.index(after: index)
+                }
+            case .regexClass:
+                if ch == "\\" {
+                    index = skipEscape(index)
+                } else {
+                    if ch == "]" { state = .regex }
+                    index = code.index(after: index)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func canStartRegex(in code: String,
+                                      at slash: String.Index,
+                                      lastSignificant: Character) -> Bool {
+        if lastSignificant.isLetter || lastSignificant.isNumber
+            || lastSignificant == "_" || lastSignificant == "$" {
+            var cursor = slash
+            while cursor > code.startIndex {
+                let previous = code.index(before: cursor)
+                if code[previous].isWhitespace { cursor = previous } else { break }
+            }
+            let wordEnd = cursor
+            while cursor > code.startIndex {
+                let previous = code.index(before: cursor)
+                let ch = code[previous]
+                if ch.isLetter || ch.isNumber || ch == "_" || ch == "$" {
+                    cursor = previous
+                } else {
+                    break
+                }
+            }
+            let word = String(code[cursor..<wordEnd])
+            let keywords: Set<String> = [
+                "return", "case", "throw", "typeof", "instanceof", "in", "of",
+                "delete", "void", "yield", "await", "else", "do"
+            ]
+            return keywords.contains(word)
+        }
+        if [")", "]", "}", "'", "\"", "`"].contains(lastSignificant) { return false }
+        return true
+    }
+
+    private static func applyRuleRegex(_ values: [String],
+                                       pattern: String?,
+                                       replacement: String?) -> [String] {
+        guard let pattern, !pattern.isEmpty else { return values }
+        return values.map { applyRegex($0, pattern: pattern, replacement: replacement) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Legado `AnalyzeRule.splitSourceRule` 语义：`<js>...</js>` 可夹在规则链中，
+    /// `@js:` 消费其后的全部内容；其余片段仍按普通选择器/JSONPath/正则求值。
+    static func splitSourceRule(_ rule: String) -> [RuleSegment] {
+        guard !rule.isEmpty else { return [] }
+        let templates = templateSegments(rule)
+        func insideTemplate(_ index: String.Index) -> Bool {
+            templates.contains { $0.range.contains(index) }
+        }
+        var output: [RuleSegment] = []
+        var cursor = rule.startIndex
+        while cursor < rule.endIndex {
+            let remaining = rule[cursor...]
+            let jsPrefix = remaining.range(of: "@js:", options: .caseInsensitive)
+            let tagOpen = remaining.range(of: "<js>", options: .caseInsensitive)
+            var next: (kind: Int, range: Range<String.Index>)?
+            for candidate in [(1, jsPrefix), (2, tagOpen)] {
+                guard let range = candidate.1, !insideTemplate(range.lowerBound) else { continue }
+                if next == nil || range.lowerBound < next!.range.lowerBound {
+                    next = (candidate.0, range)
+                }
+            }
+            guard let found = next else {
+                let rest = String(rule[cursor...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rest.isEmpty { output.append(.rule(rest)) }
+                break
+            }
+            let prefix = String(rule[cursor..<found.range.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty { output.append(.rule(prefix)) }
+            if found.kind == 1 {
+                output.append(.js(String(rule[found.range.upperBound...])))
+                break
+            }
+            let bodyStart = found.range.upperBound
+            if let close = rule.range(of: "</js>", options: .caseInsensitive,
+                                      range: bodyStart..<rule.endIndex) {
+                output.append(.js(String(rule[bodyStart..<close.lowerBound])))
+                cursor = close.upperBound
+            } else {
+                output.append(.js(String(rule[bodyStart...])))
+                break
+            }
+        }
+        return output
+    }
+
+    private static func evaluatePipeline(_ segments: [RuleSegment],
+                                         in document: HTMLDocument,
+                                         context: LegadoRuleContext,
+                                         text: String?,
+                                         item: Any?) -> [String] {
+        var currentDocument = document
+        var currentText = text
+        var currentItem = item
+        var output: [String] = []
+        for (index, segment) in segments.enumerated() {
+            switch segment {
+            case .rule(let rule):
+                if index == 0 {
+                    output = valuesDirect(rule, in: currentDocument, context: context,
+                                          text: currentText, item: currentItem)
+                } else {
+                    let input = output.joined(separator: "\n")
+                    currentDocument = HTMLDocument.parse(input)
+                    currentText = input
+                    currentItem = nil
+                    output = valuesDirect(rule, in: currentDocument, context: context,
+                                          text: currentText, item: nil)
+                }
+            case .js(let code):
+                if index == 0 {
+                    if let currentItem, !(currentItem is String) {
+                        output = LegadoJavaScriptEngine.shared.evaluateRule(code,
+                                                                            item: currentItem,
+                                                                            context: context)
+                    } else {
+                        output = LegadoJavaScriptEngine.shared.evaluateRule(code,
+                                                                            document: currentDocument,
+                                                                            text: currentText,
+                                                                            context: context)
+                    }
+                } else {
+                    output = LegadoJavaScriptEngine.shared.evaluateRule(
+                        code,
+                        document: nil,
+                        text: output.joined(separator: "\n"),
+                        context: context
+                    )
+                }
+            }
+        }
+        return output
+    }
+
+    private static func evaluatePipeline(_ segments: [RuleSegment],
+                                         in nodes: [HTMLNode],
+                                         context: LegadoRuleContext) -> [String] {
+        var output: [String] = []
+        for (index, segment) in segments.enumerated() {
+            switch segment {
+            case .rule(let rule):
+                if index == 0 {
+                    output = valuesDirect(rule, in: nodes, context: context)
+                } else {
+                    let input = output.joined(separator: "\n")
+                    let document = HTMLDocument.parse(input)
+                    output = valuesDirect(rule, in: document, context: context, text: input)
+                }
+            case .js(let code):
+                if index == 0 {
+                    output = LegadoJavaScriptEngine.shared.evaluateRule(code,
+                                                                        nodes: nodes,
+                                                                        text: nil,
+                                                                        context: context)
+                } else {
+                    output = LegadoJavaScriptEngine.shared.evaluateRule(
+                        code,
+                        document: nil,
+                        text: output.joined(separator: "\n"),
+                        context: context
+                    )
+                }
+            }
+        }
+        return output
+    }
+
     // MARK: - 模板
+
+    /// 把模板之外的外层 `##正则##替换` 拆出来。
+    ///
+    /// `{{@@selector@attr##regex##repl}}` 里的 `##` 属于模板表达式本身，不能在这里拆。
+    private static func splitTemplateAwareRegex(_ rule: String)
+        -> (body: String, regex: String?, replacement: String?) {
+        guard rule.contains("##") else { return (rule, nil, nil) }
+        let templates = templateSegments(rule)
+        func insideTemplate(_ index: String.Index) -> Bool {
+            templates.contains { $0.range.contains(index) }
+        }
+        var delimiters: [Range<String.Index>] = []
+        var searchStart = rule.startIndex
+        while searchStart < rule.endIndex,
+              let range = rule.range(of: "##", range: searchStart..<rule.endIndex) {
+            if !insideTemplate(range.lowerBound) { delimiters.append(range) }
+            searchStart = range.upperBound
+        }
+        guard let first = delimiters.first else { return (rule, nil, nil) }
+        let body = String(rule[..<first.lowerBound])
+        if let second = delimiters.dropFirst().first {
+            let pattern = String(rule[first.upperBound..<second.lowerBound])
+            let replacement = String(rule[second.upperBound...])
+            return (body, pattern, replacement)
+        }
+        let pattern = String(rule[first.upperBound...])
+        return (body, pattern, "")
+    }
+
+    /// 规则是否由模板直接产出值（而不是“模板拼进选择器后再选择”）。
+    private static func isTemplateDrivenRule(_ rule: String) -> Bool {
+        guard rule.contains("{{") else { return false }
+        let templates = templateSegments(rule)
+        guard !templates.isEmpty else { return false }
+        var remainder = rule
+        for template in templates.reversed() {
+            remainder.removeSubrange(template.range)
+        }
+        let text = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return true }
+        let structuralMarkers = [
+            "@", "##", "&&", "||", "[", "]", "#", ">",
+            "~=", ":eq(", ":contains(", ":not(", ":nth-"
+        ]
+        if structuralMarkers.contains(where: { text.contains($0) }) { return false }
+        let lower = text.lowercased()
+        if lower.hasPrefix("class.") || lower.hasPrefix("tag.")
+            || lower.hasPrefix("id.") || lower.hasPrefix("text.")
+            || lower.hasPrefix("@css:") || lower.hasPrefix("css:")
+            || lower.hasPrefix("//") || lower.hasPrefix("$") {
+            return false
+        }
+        return true
+    }
 
     /// 展开 `{{...}}` 模板。没有模板时返回 nil，避免无谓的字符串改写。
     ///
@@ -480,35 +974,13 @@ enum LegadoRuleEngine {
         }
         if expression.hasPrefix("@@") {
             guard let document else { return "" }
-            var body = String(expression.dropFirst(2))
-            var attribute = "text"
-            if let at = body.lastIndex(of: "@") {
-                attribute = String(body[body.index(after: at)...])
-                body = String(body[..<at])
-            }
-            // `[property~=update_time|status|category]`：多值取并集
-            var selectors = [body]
-            if let tilde = body.range(of: "~="), body.hasSuffix("]") {
-                let valueStart = tilde.upperBound
-                let valueEnd = body.index(before: body.endIndex)
-                let values = body[valueStart..<valueEnd].components(separatedBy: "|")
-                if values.count > 1 {
-                    selectors = values.map { "[property~=\($0)]" }
-                }
-            }
-            var collected: [String] = []
-            for selector in selectors {
-                let nodes = document.select(selector)
-                if attribute == "text" {
-                    collected.append(contentsOf: nodes.map { $0.textContent })
-                } else {
-                    collected.append(contentsOf: nodes.compactMap { $0.attribute(attribute) })
-                }
-            }
-            return collected.filter { !$0.isEmpty }.joined(separator: "\n")
+            // `{{@@选择器@属性##正则##替换}}` 内部就是一条完整 Legado 规则，
+            // 不能按最后一个 `@` 硬拆，否则 `##正则##替换` 会被误当成属性名。
+            let inner = String(expression.dropFirst(2))
+            return values(inner, in: document, context: context).joined(separator: "\n")
         }
         // `{{@json:$.data.id}}`：详情 / 目录地址模板里常见，按 JSONPath 在当前对象上取值。
-        if expression.hasPrefix("@json:") {
+        if expression.lowercased().hasPrefix("@json:") {
             guard let item, let path = jsonRulePath(expression) else { return "" }
             let values = LegadoJSONPath.stringValues(path, in: item)
             return values.joined(separator: "\n")
@@ -633,7 +1105,7 @@ enum LegadoRuleEngine {
 
     /// 识别 `@json:` 前缀：返回可用的 JSONPath（书源省略 `$` 时补上）。
     static func jsonRulePath(_ rule: String) -> String? {
-        guard rule.hasPrefix("@json:") else { return nil }
+        guard rule.lowercased().hasPrefix("@json:") else { return nil }
         var path = String(rule.dropFirst("@json:".count))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return nil }
@@ -642,11 +1114,14 @@ enum LegadoRuleEngine {
     }
 
     static func jsBody(_ rule: String) -> String? {
-        if rule.hasPrefix("@js:") { return String(rule.dropFirst(4)) }
-        if rule.hasPrefix("@JS:") { return String(rule.dropFirst(4)) }
-        if rule.hasPrefix("<js>") {
-            var body = String(rule.dropFirst(4))
-            if let range = body.range(of: "</js>") { body = String(body[..<range.lowerBound]) }
+        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("@js:") { return String(trimmed.dropFirst(4)) }
+        if lower.hasPrefix("<js>") {
+            var body = String(trimmed.dropFirst(4))
+            if let range = body.range(of: "</js>", options: .caseInsensitive) {
+                body = String(body[..<range.lowerBound])
+            }
             return body
         }
         return nil
@@ -672,7 +1147,8 @@ enum LegadoRuleEngine {
     /// 返回 (选择器, 脚本)；规则本身以 `@js:` 开头时返回 nil——那是「整个响应当输入」的
     /// 整段脚本形态，由 `jsBody` 处理，两者不能混为一谈。
     static func listScript(_ rule: String) -> (selector: String, js: String)? {
-        guard let range = rule.range(of: "@js:"), range.lowerBound != rule.startIndex else { return nil }
+        guard let range = rule.range(of: "@js:", options: .caseInsensitive),
+              range.lowerBound != rule.startIndex else { return nil }
         let selector = String(rule[..<range.lowerBound])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let js = String(rule[range.upperBound...])
@@ -684,7 +1160,8 @@ enum LegadoRuleEngine {
     /// `<js>...</js>` 后尾随的规则段（如 `<js>...</js>ul li a` 的 `ul li a`）。
     /// 仅 `<js>` 包裹形式存在尾随段；`@js:` 无。返回 nil 表示无尾随段。
     static func jsRemainder(_ rule: String) -> String? {
-        guard rule.hasPrefix("<js>"), let range = rule.range(of: "</js>") else { return nil }
+        guard rule.lowercased().hasPrefix("<js>"),
+              let range = rule.range(of: "</js>", options: .caseInsensitive) else { return nil }
         let rest = String(rule[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         return rest.isEmpty ? nil : rest
     }

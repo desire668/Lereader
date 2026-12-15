@@ -125,6 +125,26 @@ struct Harness {
                                       reason: nil, quality: nil))
         }
 
+        // 搜索型书源（没有 exploreUrl）或发现页失败时，用搜索命中继续验证
+        // 详情、目录和正文，避免整条阅读链路因为发现入口缺失而被跳过。
+        var searchOutcome: Outcome<[RemoteBook]>?
+        var hits: [RemoteBook] = []
+        var searchQuery = ""
+        if !source.searchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let ruleKeyword = source.ruleDictionary("ruleSearch")["checkKeyWord"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let query = ruleKeyword.isEmpty
+                ? searchKeyword(from: books.first?.name ?? "小说")
+                : ruleKeyword
+            searchQuery = query
+            let outcome = await timed { try await BookSourceService.shared.search(keyword: query, source: source) }
+            searchOutcome = outcome
+            hits = outcome.value ?? []
+            if books.isEmpty, let hit = hits.first {
+                books = [hit]
+            }
+        }
+
         if let book = books.first {
             var coverURL = book.coverURL
             if coverURL.isEmpty,
@@ -155,14 +175,15 @@ struct Harness {
             stages.append(StageResult(key: "search", title: "搜索", status: "skip",
                                       detail: "未配置 searchUrl", count: 0, milliseconds: 0,
                                       reason: nil, quality: nil))
-        } else {
-            let query = searchKeyword(from: books.first?.name ?? "小说")
-            let outcome = await timed { try await BookSourceService.shared.search(keyword: query, source: source) }
-            let hits = outcome.value ?? []
+        } else if let outcome = searchOutcome {
             stages.append(result("search", "搜索", !hits.isEmpty,
                                  hits.isEmpty ? (outcome.error ?? "0 条结果")
-                                    : "「\(query)」→ \(hits.count) 条，首条：\(hits.first!.name)",
+                                    : "「\(searchQuery)」→ \(hits.count) 条，首条：\(hits.first!.name)",
                                  hits.count, outcome))
+        } else {
+            stages.append(StageResult(key: "search", title: "搜索", status: "skip",
+                                      detail: "未执行搜索", count: 0, milliseconds: 0,
+                                      reason: nil, quality: nil))
         }
 
         if let book = books.first {
@@ -260,6 +281,7 @@ struct Harness {
     static func classify(_ error: Error) -> String {
         if let net = error as? BookSourceNetworkError {
             switch net {
+            case .cancelled: return "cancelled"
             case .timeout: return "timeout"
             case .httpStatus(let code): return (code == 403 || code == 429) ? "blocked" : "site"
             case .emptyResponse, .decodingFailed: return "site"
@@ -274,8 +296,12 @@ struct Harness {
         }
         if let service = error as? BookSourceServiceError {
             switch service {
-            case .noExploreRule, .noSearchRule, .noContentRule, .unsupported: return "unsupported"
+            case .noExploreRule, .noSearchRule, .noContentRule, .unsupported, .webContextUnavailable:
+                return "unsupported"
             case .emptyResult: return "engine"
+            case .paidChapter: return "paid"
+            case .rateLimited: return "rate_limited"
+            case .loginRequired: return "login_required"
             case .ruleFailed(let message):
                 let lower = message.lowercased()
                 if lower.contains("超时") { return "timeout" }
@@ -287,6 +313,7 @@ struct Harness {
         }
         let text = error.localizedDescription.lowercased()
         if text.contains("超时") || text.contains("timed out") { return "timeout" }
+        if text.contains("certificate") { return "certificate" }
         return "engine"
     }
 

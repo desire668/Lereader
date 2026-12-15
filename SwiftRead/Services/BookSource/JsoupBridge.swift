@@ -39,13 +39,18 @@ enum JsoupBridge {
         }
         let select: @convention(block) (Int, String) -> String = { handle, selector in
             guard let node = registry.node(handle) else { return "" }
-            // jsoup 的子选择器 `div > a`：现有 CSS 引擎按后代处理，先归一化避免把 `>` 当标签名。
-            let cleaned = selector.replacingOccurrences(of: ">", with: " ")
-            let result = CSSSelector.select(cleaned, in: [node])
+            // 保留 `>` / `+` / `~` 组合器，交给组合器感知的 CSS 引擎。
+            let result = CSSSelector.select(selector, in: [node])
             return result.map { String(registry.handle(for: $0)) }.joined(separator: ",")
         }
+        // java.getElements 使用 Legado 规则链（class.x@tag.a@href / @CSS: / children），
+        // 不能和 jsoup 的纯 CSS select 混用。
+        let legadoSelect: @convention(block) (String, String) -> [String] = { html, selector in
+            let document = HTMLDocument.parse(html)
+            return document.select(selector).map(\.outerHTML)
+        }
         let text: @convention(block) (Int) -> String = { handle in
-            registry.node(handle)?.textContent ?? ""
+            registry.node(handle)?.jsoupText ?? ""
         }
         let ownText: @convention(block) (Int) -> String = { handle in
             registry.node(handle)?.ownText ?? ""
@@ -91,6 +96,7 @@ enum JsoupBridge {
         if let dom = JSValue(newObjectIn: js) {
             dom.setObject(parse, forKeyedSubscript: "__parse" as NSString)
             dom.setObject(select, forKeyedSubscript: "__select" as NSString)
+            dom.setObject(legadoSelect, forKeyedSubscript: "__legadoSelect" as NSString)
             dom.setObject(text, forKeyedSubscript: "__text" as NSString)
             dom.setObject(ownText, forKeyedSubscript: "__ownText" as NSString)
             dom.setObject(innerHTML, forKeyedSubscript: "__html" as NSString)

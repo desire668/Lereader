@@ -116,6 +116,7 @@ enum BookSourceBatchOperations {
         case "blocked": return "站点拒绝访问"
         case "certificate": return "证书无效"
         case "timeout": return "超时"
+        case "cancelled": return "已取消"
         case "unsupported": return "不支持该功能"
         case "auth": return "需要登录"
         default: return "其他异常"
