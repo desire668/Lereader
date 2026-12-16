@@ -28,8 +28,8 @@ struct LibraryView: View {
     @State private var isBatchBusy = false
     /// 当前被按住的书籍：只用于封面原地放大，松手即回弹。
     @State private var pressedBookID: UUID?
-    /// 正在查看详情的书籍（本地书）。
-    @State private var detailBook: Book?
+    /// 详情页展示请求。每次打开都生成新令牌，避免 Sheet 复用上次书籍内容。
+    @State private var detailRoute: BookDetailRoute?
     @State private var refreshCatalogBook: Book?
 
     private var visibleBooks: [Book] { vm.visibleBooks(from: books) }
@@ -80,8 +80,9 @@ struct LibraryView: View {
                     .environmentObject(themeManager)
                     .environmentObject(appSettings)
             }
-            .sheet(item: $detailBook) { book in
-                BookDetailSheet(book: book)
+            .sheet(item: $detailRoute) { route in
+                BookDetailSheet(bookID: route.bookID)
+                    .id(route.id)
                     .environmentObject(appSettings)
             }
             .sheet(item: $refreshCatalogBook) { book in
@@ -152,7 +153,7 @@ struct LibraryView: View {
                 } else if UserDefaults.standard.bool(forKey: "debugOpenRemoteDetail"),
                    let remote = books.first(where: { $0.isRemote }) {
                     // 远程详情入口：验证类型兜底控件。
-                    detailBook = remote
+                    detailRoute = BookDetailRoute(bookID: remote.id)
                 }
                 #endif
             }
@@ -228,8 +229,9 @@ struct LibraryView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 104, maximum: 148), spacing: 22, alignment: .top)],
                       alignment: .leading,
                       spacing: 26) {
-                ForEach(visibleBooks) { book in
+                ForEach(visibleBooks, id: \.id) { book in
                     gridCell(book)
+                        .id(book.id)
                 }
             }
             .padding(.horizontal, 20)
@@ -279,7 +281,7 @@ struct LibraryView: View {
                 .shadow(color: .black.opacity(pressed ? 0.20 : 0), radius: 12, y: 6)
                 .zIndex(pressed ? 1 : 0)
                 // 长按菜单只挂在封面上：抬起预览只有封面，书名/作者/进度不跟着抬起。
-                .contextMenu(if: !selection.isManaging) { bookContextMenu(book) }
+                .contextMenu(if: !selection.isManaging) { bookContextMenu(book.id) }
             Text(book.title)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.primary)
@@ -326,7 +328,7 @@ struct LibraryView: View {
     private var listContent: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                ForEach(visibleBooks) { book in
+                ForEach(visibleBooks, id: \.id) { book in
                     let selected = selection.isSelected(book)
                     let pressed = pressedBookID == book.id
                     BookListRow(book: book,
@@ -335,6 +337,7 @@ struct LibraryView: View {
                                 chapterLoadFailed: chapterInfoStore.hasFailed(book.id),
                                 isSelected: selection.isManaging && selected,
                                 isPressed: pressed)
+                        .id(book.id)
                         .background(selection.isManaging && selected ? accent.opacity(0.07) : Color.clear)
                         .overlay(alignment: .bottom) {
                             Rectangle()
@@ -352,7 +355,7 @@ struct LibraryView: View {
                         .contentShape(Rectangle())
                         .bookPressable(enabled: !selection.isManaging,
                                        onChange: { setPressed(book, $0) })
-                        .contextMenu(if: !selection.isManaging) { bookContextMenu(book) }
+                        .contextMenu(if: !selection.isManaging) { bookContextMenu(book.id) }
                         .onTapGesture { handleTap(book) }
                         .accessibilityAddTraits(.isButton)
                         .animation(.easeOut(duration: 0.18), value: selected)
@@ -437,38 +440,49 @@ struct LibraryView: View {
 
     /// 长按菜单用系统 contextMenu（动画与系统菜单一致，系统自带「取消」）。
     @ViewBuilder
-    private func bookContextMenu(_ book: Book) -> some View {
-        Button {
-            openDetail(book)
-        } label: {
-            Label("书籍详情", systemImage: "info.circle")
-        }
-        Button {
-            LibraryStore.toggleFavorite(book, context: context)
-        } label: {
-            Label(book.isFavorite ? "取消收藏" : "收藏",
-                  systemImage: book.isFavorite ? "star.slash" : "star")
-        }
-        Button {
-            renameText = book.title
-            renameTarget = book
-        } label: {
-            Label("重命名", systemImage: "pencil")
-        }
-        if book.isRemote {
-            // 只有远程书籍能换源；TXT / EPUB 没有来源可换。
+    private func bookContextMenu(_ bookID: UUID) -> some View {
+        if let book = currentBook(bookID) {
             Button {
-                refreshCatalogBook = book
+                guard let target = currentBook(bookID) else { return }
+                openDetail(target)
             } label: {
-                Label("刷新目录", systemImage: "arrow.clockwise")
+                Label("书籍详情", systemImage: "info.circle")
+            }
+            Button {
+                guard let target = currentBook(bookID) else { return }
+                LibraryStore.toggleFavorite(target, context: context)
+            } label: {
+                Label(book.isFavorite ? "取消收藏" : "收藏",
+                      systemImage: book.isFavorite ? "star.slash" : "star")
+            }
+            Button {
+                guard let target = currentBook(bookID) else { return }
+                renameText = target.title
+                renameTarget = target
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            if book.isRemote {
+                // 只有远程书籍能换源；TXT / EPUB 没有来源可换。
+                Button {
+                    guard let target = currentBook(bookID) else { return }
+                    refreshCatalogBook = target
+                } label: {
+                    Label("刷新目录", systemImage: "arrow.clockwise")
+                }
+            }
+            Divider()
+            Button(role: .destructive) {
+                guard let target = currentBook(bookID) else { return }
+                deleteTarget = target
+            } label: {
+                Label("删除", systemImage: "trash")
             }
         }
-        Divider()
-        Button(role: .destructive) {
-            deleteTarget = book
-        } label: {
-            Label("删除", systemImage: "trash")
-        }
+    }
+
+    private func currentBook(_ id: UUID) -> Book? {
+        books.first { $0.id == id }
     }
 
     private var emptyState: some View {
@@ -762,7 +776,7 @@ struct LibraryView: View {
     /// 「书籍详情」入口。C1 只落菜单项，详情页在 C2 接入，
     /// 这里不打开阅读器，避免把「看详情」误当成「继续阅读」。
     private func openDetail(_ book: Book) {
-        detailBook = book
+        detailRoute = BookDetailRoute(bookID: book.id)
     }
 
     /// 管理模式点击书籍只切换选择，不进入阅读。
@@ -825,22 +839,38 @@ struct LibraryView: View {
 
 }
 
+private struct BookDetailRoute: Identifiable {
+    let id = UUID()
+    let bookID: UUID
+}
+
 /// 书籍详情 Sheet 的唯一入口。
 ///
-/// `sheet(item:)` 在两次展示之间可能复用同一个内容视图；这里按书籍 ID
-/// 重建整棵详情子树，本地书与远程书也不会因条件分支复用彼此的状态。
+/// 不把 SwiftData 模型直接交给 `sheet(item:)`：展示层只保存不可变路由，
+/// 每次展示再用书籍 ID 读取当前记录，防止系统复用上次 Sheet 内容。
 private struct BookDetailSheet: View {
-    let book: Book
+    @Environment(\.dismiss) private var dismiss
+    @Query private var matches: [Book]
+
+    init(bookID: UUID) {
+        let targetID = bookID
+        _matches = Query(filter: #Predicate<Book> { $0.id == targetID })
+    }
 
     var body: some View {
-        Group {
-            if book.isRemote {
-                RemoteShelfDetailView(book: book)
-            } else {
-                BookDetailView(book: book)
+        if let book = matches.first {
+            Group {
+                if book.isRemote {
+                    RemoteShelfDetailView(book: book)
+                } else {
+                    BookDetailView(book: book)
+                }
             }
+            .id(book.id)
+        } else {
+            Color.clear
+                .onAppear { dismiss() }
         }
-        .id(book.id)
     }
 }
 
