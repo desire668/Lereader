@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/platform-iOS%2017.0%2B-lightgrey" alt="iOS 17.0+">
   <img src="https://img.shields.io/badge/Swift-5.0-orange" alt="Swift 5.0">
   <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20TextKit%202-blue" alt="SwiftUI + TextKit 2">
-  <img src="https://img.shields.io/badge/version-1.1.6-green" alt="1.1.6">
+  <img src="https://img.shields.io/badge/version-1.1.7-green" alt="1.1.7">
   <img src="https://github.com/desire668/Lereader/actions/workflows/release.yml/badge.svg" alt="Build Unsigned IPA">
 </p>
 
@@ -138,15 +138,21 @@ xcodebuild -project SwiftRead.xcodeproj -scheme SwiftRead \
 仓库内置 GitHub Actions 工作流（`.github/workflows/release.yml`）：推送 `v*` 形式的 tag 时，会在 macOS runner 上以 `CODE_SIGNING_ALLOWED=NO` 编译 Release 版本，把 `.app` 打成未签名 `.ipa` 并作为 Release 附件发布；也可以在 Actions 页面手动触发，仅下载构建产物。
 
 ```bash
-git tag v1.1.6
-git push origin v1.1.6
+git tag v1.1.7
+git push origin v1.1.7
 ```
 
-产物名为 `Lereader-1.1.6-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
+产物名为 `Lereader-1.1.7-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
 
 ## 版本
 
-当前版本 **1.1.6**（`MARKETING_VERSION = 1.1.6`，`CURRENT_PROJECT_VERSION = 18`）。
+当前版本 **1.1.7**（`MARKETING_VERSION = 1.1.7`，`CURRENT_PROJECT_VERSION = 19`）。
+
+v1.1.7：
+
+- 新增书源权重与健康调度：识别 Legado 原生 `weight`，支持自定义权重覆盖，按功能维度记录健康度、冷却与恢复，书源管理页支持排序、查看与重置
+- 新增封面更换：详情页点击封面按精确书名从已启用小说书源搜索，本地与在线书籍均支持，自定义封面独立保存并可恢复原始封面
+- 修复书架书籍详情页串页，以及书源网络请求中的请求头、Cookie、重定向、编码、重试与 WebContext 稳定性问题
 
 v1.1.6：
 
