@@ -8626,10 +8626,14 @@ struct UnitTests {
                          source: coverSourceA,
                          path: "https://a.example/book/1",
                          cover: "https://img.example/1.jpg").book,
-                coverHit("甲重复",
+                coverHit("甲",
                          source: coverSourceA,
                          path: "https://a.example/book/1",
                          cover: "https://img.example/1.jpg").book,
+                coverHit("甲全集",
+                         source: coverSourceA,
+                         path: "https://a.example/book/1b",
+                         cover: "https://img.example/3.jpg").book,
                 coverHit("同封面另一本",
                          source: coverSourceA,
                          path: "https://a.example/book/2",
@@ -8638,10 +8642,19 @@ struct UnitTests {
                          source: coverSourceA,
                          path: "https://a.example/book/3",
                          cover: "").book,
+                coverHit("别的书",
+                         author: "甲",
+                         source: coverSourceA,
+                         path: "https://a.example/book/3b",
+                         cover: "https://img.example/6.jpg").book,
                 coverHit("丙",
                          source: coverSourceA,
                          path: "https://a.example/book/4",
-                         cover: "/covers/4.jpg").book
+                         cover: "/covers/4.jpg").book,
+                coverHit("Re：Zero",
+                         source: coverSourceA,
+                         path: "https://a.example/book/5",
+                         cover: "https://img.example/7.jpg").book
             ],
             failure: nil, errorText: nil, duration: 0.1)
         let coverResultB = RemoteSearchSourceResult(
@@ -8659,16 +8672,49 @@ struct UnitTests {
                          cover: "https://img.example/2.jpg").book
             ],
             failure: nil, errorText: nil, duration: 0.2)
-        let coverCandidates = BookCoverSearchPolicy.candidates(from: [coverResultA, coverResultB])
-        check("M24 封面结果过滤无封面并去重",
-              "\(coverCandidates.count)-\(coverCandidates.contains { $0.hit.book.name == "无封面" })",
-              "3-false")
-        check("M24 封面结果地址集合",
-              coverCandidates.map(\.coverURL).sorted().joined(separator: "|"),
-              "https://a.example/covers/4.jpg|https://img.example/1.jpg|https://img.example/2.jpg")
+        let coverCandidates = BookCoverSearchPolicy.candidates(
+            from: [coverResultA, coverResultB],
+            keyword: "甲")
+        check("M24 封面搜索只保留书名精确匹配",
+              coverCandidates.map(\.hit.book.name).joined(separator: "|"),
+              "甲")
+        check("M24 封面精确搜索过滤无封面",
+              "\(coverCandidates.contains { $0.hit.book.name == "无封面" })",
+              "false")
+        check("M24 封面精确搜索排除仅作者匹配",
+              "\(coverCandidates.contains { $0.hit.book.name == "别的书" })",
+              "false")
         check("M24 封面重复地址只保留一条",
               "\(coverCandidates.filter { $0.coverURL == "https://img.example/1.jpg" }.count)",
               "1")
+
+        let exactLongTitle = BookCoverSearchPolicy.candidates(
+            from: [coverResultA, coverResultB],
+            keyword: "甲全集")
+        check("M24 封面精确搜索保留完整同名书",
+              exactLongTitle.map(\.hit.book.name).joined(separator: "|"),
+              "甲全集")
+
+        let exactRelative = BookCoverSearchPolicy.candidates(
+            from: [coverResultA, coverResultB],
+            keyword: "丙")
+        check("M24 封面精确搜索结果解析相对地址",
+              exactRelative.map(\.coverURL).joined(separator: "|"),
+              "https://a.example/covers/4.jpg")
+
+        let exactNormalized = BookCoverSearchPolicy.candidates(
+            from: [coverResultA, coverResultB],
+            keyword: " re: zero ")
+        check("M24 封面精确搜索规范化全角与空白",
+              exactNormalized.map(\.hit.book.name).joined(separator: "|"),
+              "Re：Zero")
+
+        let emptyKeywordCovers = BookCoverSearchPolicy.candidates(
+            from: [coverResultA, coverResultB],
+            keyword: "   ")
+        check("M24 封面精确搜索空关键词无结果",
+              "\(emptyKeywordCovers.count)",
+              "0")
 
         // 复用现有多源搜索引擎：部分源失败时其余结果仍可展示。
         let coverSearchSummary = await MultiSourceSearchEngine.run(
@@ -8683,7 +8729,9 @@ struct UnitTests {
                                    bookURL: "https://cover-b.example/book/9",
                                    lastChapter: "")]
             })
-        let partialCovers = BookCoverSearchPolicy.candidates(from: coverSearchSummary.results)
+        let partialCovers = BookCoverSearchPolicy.candidates(
+            from: coverSearchSummary.results,
+            keyword: "可下载封面")
         check("M24 单书源失败不影响其他封面",
               "\(partialCovers.count)-\(coverSearchSummary.failed)",
               "1-1")

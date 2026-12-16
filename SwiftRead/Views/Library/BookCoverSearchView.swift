@@ -16,6 +16,7 @@ struct BookCoverSearchView: View {
     @State private var didStartInitialSearch = false
     @State private var applyingID: String?
     @State private var applyTask: Task<Void, Never>?
+    @State private var searchedKeyword = ""
     @State private var errorMessage: String?
     @State private var toastText: String?
     @State private var toastTask: Task<Void, Never>?
@@ -25,7 +26,8 @@ struct BookCoverSearchView: View {
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
     private var themeText: Color { accent.legibleOnDark(colorScheme == .dark) }
     private var candidates: [BookCoverCandidate] {
-        BookCoverSearchPolicy.candidates(from: searchVM.results)
+        BookCoverSearchPolicy.candidates(from: searchVM.results,
+                                         keyword: searchedKeyword)
     }
     private var visibleCandidates: [BookCoverCandidate] {
         Array(candidates.prefix(visibleLimit))
@@ -163,7 +165,7 @@ struct BookCoverSearchView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            TextField("书名或作者", text: $searchVM.keyword)
+            TextField("书名", text: $searchVM.keyword)
                 .font(.system(size: 14.5))
                 .submitLabel(.search)
                 .onSubmit { startSearch() }
@@ -308,7 +310,7 @@ struct BookCoverSearchView: View {
             return "没有已启用的小说书源"
         }
         if trimmedKeyword.isEmpty {
-            return "输入书名或作者"
+            return "输入书名"
         }
         return "没有找到可用封面"
     }
@@ -375,6 +377,7 @@ struct BookCoverSearchView: View {
             searchVM.cancel()
             return
         }
+        searchedKeyword = trimmedKeyword
         searchVM.search(sources: searchSources)
     }
 

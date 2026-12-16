@@ -39,10 +39,14 @@ enum BookCoverSearchPolicy {
         return nil
     }
 
-    static func candidates(from results: [RemoteSearchSourceResult]) -> [BookCoverCandidate] {
+    static func candidates(from results: [RemoteSearchSourceResult],
+                           keyword: String) -> [BookCoverCandidate] {
+        let query = SearchTextNormalizer.normalize(keyword)
+        guard !query.isEmpty else { return [] }
         var seen = Set<String>()
         var output: [BookCoverCandidate] = []
-        for hit in MultiSourceSearchEngine.hits(from: results) {
+        for hit in MultiSourceSearchEngine.hits(from: results)
+        where SearchTextNormalizer.normalize(hit.book.name) == query {
             guard let coverURL = resolvedCoverURL(raw: hit.book.coverURL,
                                                   bookURL: hit.book.bookURL,
                                                   sourceURL: hit.sourceURL),
