@@ -405,7 +405,8 @@ final class BookSourceService {
                                            timeout: BookSourceRuntime.shared.catalogTimeout,
                                            context: detailContext)
         let document = HTMLDocument.parse(response.text)
-        let context = LegadoRuleContext(source: source, baseURL: response.finalURL,
+        let detailBase = resolutionBase(for: response, source: source)
+        let context = LegadoRuleContext(source: source, baseURL: detailBase,
                                         book: ["name": book.name, "author": book.author,
                                                "bookUrl": book.bookURL, "origin": book.bookURL])
         let info = source.ruleDictionary("ruleBookInfo")
@@ -442,7 +443,7 @@ final class BookSourceService {
 
         if !includeCatalog {
             return RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
-                                    coverURL: resolve(coverRaw, base: response.finalURL),
+                                    coverURL: resolve(coverRaw, base: detailBase),
                                     lastChapter: lastChapter,
                                     chapters: [])
         }
@@ -532,7 +533,7 @@ final class BookSourceService {
         chapters = TocMerger.finalOrder(chapters, descending: descendingTOC)
 
         return RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
-                                coverURL: resolve(coverRaw, base: response.finalURL),
+                                coverURL: resolve(coverRaw, base: detailBase),
                                 lastChapter: lastChapter,
                                 chapters: chapters,
                                 tocIssue: chapters.isEmpty ? tocIssue : nil,
@@ -1872,7 +1873,8 @@ final class BookSourceService {
         let bookListRule = (rule["bookList"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !bookListRule.isEmpty else { throw BookSourceServiceError.noExploreRule }
 
-        let context = LegadoRuleContext(source: source, baseURL: response.finalURL)
+        let base = resolutionBase(for: response, source: source)
+        let context = LegadoRuleContext(source: source, baseURL: base)
         let trimmedText = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 1) JSON 列表：`$.data.list[*]`；响应为 JSON 时 `data.books` 这类
@@ -1889,7 +1891,7 @@ final class BookSourceService {
             }
             let books = items.compactMap { item -> RemoteBook? in
                 makeBook(fromJSON: item, rule: rule, context: context, source: source,
-                         base: response.finalURL)
+                         base: base)
             }
             if !books.isEmpty { return books }
         }
@@ -1905,7 +1907,7 @@ final class BookSourceService {
             if !pipeline.nodes.isEmpty {
                 books = pipeline.nodes.compactMap { node in
                     makeBook(fromNode: node, rule: rule, context: context,
-                             source: source, base: response.finalURL)
+                             source: source, base: base)
                 }
             }
             for fragment in pipeline.fragments
@@ -1915,7 +1917,7 @@ final class BookSourceService {
                     let parsed = HTMLDocument.parse(fragment)
                     for node in parsed.topLevelElements {
                         if let book = makeBook(fromNode: node, rule: rule, context: context,
-                                               source: source, base: response.finalURL) {
+                                               source: source, base: base) {
                             books.append(book)
                         }
                     }
@@ -1923,14 +1925,14 @@ final class BookSourceService {
                 }
                 if let dict = object as? [String: Any] {
                     if let book = makeBook(fromJSON: dict, rule: rule, context: context,
-                                           source: source, base: response.finalURL) {
+                                           source: source, base: base) {
                         books.append(book)
                     }
                 } else if let array = object as? [Any] {
                     for element in array {
                         if let dict = element as? [String: Any],
                            let book = makeBook(fromJSON: dict, rule: rule, context: context,
-                                               source: source, base: response.finalURL) {
+                                               source: source, base: base) {
                             books.append(book)
                         }
                     }
@@ -1944,7 +1946,7 @@ final class BookSourceService {
         guard !nodes.isEmpty else { throw BookSourceServiceError.emptyResult }
         return nodes.compactMap { node in
             makeBook(fromNode: node, rule: rule, context: context,
-                     source: source, base: response.finalURL)
+                     source: source, base: base)
         }
     }
 
@@ -2201,6 +2203,18 @@ final class BookSourceService {
         if trimmed.hasPrefix("//") { return "https:" + trimmed }
         guard let base else { return trimmed }
         return URL(string: trimmed, relativeTo: base)?.absoluteString ?? trimmed
+    }
+
+    private func resolutionBase(for response: BookSourceResponse,
+                                source: BookSource) -> URL {
+        let scheme = response.finalURL.scheme?.lowercased()
+        if scheme == "http" || scheme == "https" { return response.finalURL }
+        if let sourceURL = URL(string: source.sourceURL),
+           let sourceScheme = sourceURL.scheme?.lowercased(),
+           sourceScheme == "http" || sourceScheme == "https" {
+            return sourceURL
+        }
+        return response.finalURL
     }
 
     /// 解析书源请求头。`header` 既可以是 JSON，也可以是返回 JSON 字符串的 JS（阅读 3.0 允许）。

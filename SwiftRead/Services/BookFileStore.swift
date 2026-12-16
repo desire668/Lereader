@@ -7,8 +7,15 @@ enum BookFileStore {
     }
 
     static func coverURL(for book: Book) -> URL? {
+        if let url = customCoverURL(for: book) { return url }
         guard let name = book.coverFileName else { return nil }
         let url = AppPaths.covers.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    static func customCoverURL(for book: Book) -> URL? {
+        guard let name = book.customCoverFileName else { return nil }
+        let url = AppPaths.customCovers.appendingPathComponent(name)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
@@ -18,19 +25,26 @@ enum BookFileStore {
 
     static func saveCover(_ image: UIImage, bookID: UUID) -> String? {
         guard let data = image.jpegData(compressionQuality: 0.9) else { return nil }
-        let name = "\(bookID.uuidString).jpg"
-        let url = AppPaths.covers.appendingPathComponent(name)
-        do {
-            try data.write(to: url, options: .atomic)
-            return name
-        } catch {
-            return nil
-        }
+        return BookCoverStorage.saveOriginalData(data, bookID: bookID)
     }
 
     static func saveCoverData(_ data: Data, bookID: UUID) -> String? {
         guard let image = UIImage(data: data) else { return nil }
         return saveCover(image, bookID: bookID)
+    }
+
+    static func saveCustomCover(_ image: UIImage, bookID: UUID) -> String? {
+        guard let data = normalizedCoverData(image) else { return nil }
+        return BookCoverStorage.saveCustomData(data, bookID: bookID)
+    }
+
+    static func saveCustomCoverData(_ data: Data, bookID: UUID) -> String? {
+        guard let image = UIImage(data: data) else { return nil }
+        return saveCustomCover(image, bookID: bookID)
+    }
+
+    static func deleteCustomCover(named name: String) -> Bool {
+        BookCoverStorage.deleteFile(named: name, root: AppPaths.customCovers)
     }
 
     static func deleteFiles(for book: Book) {
@@ -40,9 +54,9 @@ enum BookFileStore {
                                                                   isRemote: book.isRemote) {
             try? FileManager.default.removeItem(at: fileURL)
         }
-        if let cover = BookFilePathSafety.coverDeletionURL(coverFileName: book.coverFileName ?? "") {
-            try? FileManager.default.removeItem(at: cover)
-        }
+        BookCoverStorage.deleteBookCovers(bookID: book.id,
+                                          customCoverFileName: book.customCoverFileName,
+                                          coverFileName: book.coverFileName)
         TXTIndexStore.remove(bookID: book.id)
         ChapterLayoutStore.remove(bookID: book.id)
         RemoteCatalogStore.remove(bookID: book.id)
@@ -55,6 +69,27 @@ enum BookFileStore {
                 ComicImageLoader.shared.removeDiskCache(sourceURL: link.sourceURL, comicID: comicID)
             }
         }
+    }
+
+    private static func normalizedCoverData(_ image: UIImage) -> Data? {
+        let pixelSize = CGSize(width: image.size.width * image.scale,
+                               height: image.size.height * image.scale)
+        let longest = max(pixelSize.width, pixelSize.height)
+        let maxPixel: CGFloat = 1600
+        guard longest > maxPixel, longest > 0 else {
+            return image.jpegData(compressionQuality: 0.9)
+        }
+
+        let ratio = maxPixel / longest
+        let target = CGSize(width: max(1, floor(pixelSize.width * ratio)),
+                            height: max(1, floor(pixelSize.height * ratio)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let resized = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return resized.jpegData(compressionQuality: 0.9)
     }
 }
 

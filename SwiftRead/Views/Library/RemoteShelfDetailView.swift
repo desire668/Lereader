@@ -6,6 +6,13 @@ import SwiftData
 /// 只读：不写 `Book`、不改阅读进度。唯一的写操作发生在用户主动点「书籍来源」
 /// 进入 M16 的换源流程，那里的事务、匹配与回滚都由既有实现负责。
 struct RemoteShelfDetailView: View {
+    private enum PresentedSheet: String, Identifiable {
+        case sourceSwitch
+        case cover
+
+        var id: String { rawValue }
+    }
+
     @Bindable var book: Book
 
     @Environment(\.dismiss) private var dismiss
@@ -19,8 +26,7 @@ struct RemoteShelfDetailView: View {
     @State private var detailIntro: String?
     @State private var isLoadingSummary = false
     @State private var summaryExpanded = false
-    /// 打开半屏换源 Sheet（与阅读器「更多 - 换源」同一个界面）。
-    @State private var showSourceSwitch = false
+    @State private var activeSheet: PresentedSheet?
     /// 换源返回后自增，触发重新读取来源与目录。
     @State private var reloadToken = 0
     /// 打开完整目录页。
@@ -97,11 +103,17 @@ struct RemoteShelfDetailView: View {
                                startChapterKey: target.chapterKey,
                                startOffset: target.offset)
             }
-            .sheet(isPresented: $showSourceSwitch) {
-                RemoteBookSourceSearchSheet(book: book) {
-                    reloadToken += 1
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .sourceSwitch:
+                    RemoteBookSourceSearchSheet(book: book) {
+                        reloadToken += 1
+                    }
+                    .environmentObject(appSettings)
+                case .cover:
+                    BookCoverSearchView(book: book)
+                        .environmentObject(appSettings)
                 }
-                .environmentObject(appSettings)
             }
         }
         .tint(accent)
@@ -114,7 +126,8 @@ struct RemoteShelfDetailView: View {
                          isLoadingSummary: isLoadingSummary,
                          accent: accent,
                          themeText: themeText,
-                         summaryExpanded: $summaryExpanded) {
+                         summaryExpanded: $summaryExpanded,
+                         onCoverTap: { activeSheet = .cover }) {
             displayKindRow
         }
     }
@@ -286,7 +299,7 @@ struct RemoteShelfDetailView: View {
 
     private var sourceSection: some View {
         Button {
-            showSourceSwitch = true
+            activeSheet = .sourceSwitch
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "antenna.radiowaves.left.and.right")

@@ -6,7 +6,7 @@ import SwiftData
 /// 数据全部来自现有模型与文件：`Book` 的元信息、落盘文件大小、文档目录。
 /// 不写库、不更新阅读进度、不触发导入。
 struct BookDetailView: View {
-    let book: Book
+    @Bindable var book: Book
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appSettings: AppSettings
@@ -16,6 +16,7 @@ struct BookDetailView: View {
     @State private var pendingReaderTarget: LocalReaderTarget?
     @State private var readerTarget: LocalReaderTarget?
     @State private var summaryExpanded = false
+    @State private var showCoverSearch = false
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
     private var themeText: Color { accent.legibleOnDark(colorScheme == .dark) }
@@ -71,6 +72,10 @@ struct BookDetailView: View {
                                startChapterKey: target.chapterKey,
                                startOffset: target.offset)
             }
+            .sheet(isPresented: $showCoverSearch) {
+                BookCoverSearchView(book: book)
+                    .environmentObject(appSettings)
+            }
         }
         .tint(accent)
     }
@@ -83,7 +88,8 @@ struct BookDetailView: View {
                          isLoadingSummary: vm.isLoadingCatalog,
                          accent: accent,
                          themeText: themeText,
-                         summaryExpanded: $summaryExpanded) {
+                         summaryExpanded: $summaryExpanded,
+                         onCoverTap: { showCoverSearch = true }) {
             EmptyView()
         }
     }

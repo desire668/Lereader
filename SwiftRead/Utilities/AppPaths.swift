@@ -27,6 +27,13 @@ enum AppPaths {
         return url
     }
 
+    /// 用户手动指定的封面（随 App 备份，不与可再生成的缓存一起清理）。
+    static var customCovers: URL {
+        let url = library.appendingPathComponent("CustomCovers", isDirectory: true)
+        ensure(url)
+        return url
+    }
+
     /// EPUB 解压缓存目录（可被系统回收，丢失后会自动重新解压）。
     static var epubCache: URL {
         let url = applicationSupport.appendingPathComponent("EPUBCache", isDirectory: true)

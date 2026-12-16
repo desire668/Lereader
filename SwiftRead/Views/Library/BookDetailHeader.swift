@@ -14,6 +14,7 @@ struct BookDetailHeader<TypeControl: View>: View {
     let accent: Color
     let themeText: Color
     @Binding var summaryExpanded: Bool
+    var onCoverTap: (() -> Void)? = nil
     @ViewBuilder var typeControl: () -> TypeControl
 
     private let coverWidth: CGFloat = 108
@@ -63,8 +64,21 @@ struct BookDetailHeader<TypeControl: View>: View {
         .glassSurface(corner: 18)
     }
 
-    /// 原始封面按比例完整展示；没有封面时复用书架默认占位图。
+    @ViewBuilder
     private var cover: some View {
+        if let onCoverTap {
+            Button(action: onCoverTap) {
+                coverContent
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("更换封面")
+        } else {
+            coverContent
+        }
+    }
+
+    /// 原始封面按比例完整展示；没有封面时复用书架默认占位图。
+    private var coverContent: some View {
         Group {
             if let image = CoverImageCache.image(for: book) {
                 Image(uiImage: image)

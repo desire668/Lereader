@@ -61,6 +61,8 @@ final class Book {
     var storedFileName: String
     var formatRaw: String
     var coverFileName: String?
+    /// 用户手动选择的封面。旧数据没有该字段时为 nil，原封面字段保持不变。
+    var customCoverFileName: String?
     var totalProgress: Double
     var lastReadDate: Date?
     var lastReadChapter: Int
@@ -104,6 +106,7 @@ final class Book {
         self.storedFileName = storedFileName
         self.formatRaw = format.rawValue
         self.coverFileName = coverFileName
+        self.customCoverFileName = nil
         self.totalProgress = 0
         self.lastReadDate = nil
         self.lastReadChapter = 0

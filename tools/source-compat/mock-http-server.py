@@ -157,6 +157,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if path == "/image-check":
+            referer = self.headers.get("Referer", "")
+            cookie = self.headers.get("Cookie", "")
+            if referer == "https://cover.example/book/1" and "sid=scope-a" in cookie:
+                body = b"\x89PNG\r\n\x1a\nMOCK-COVER"
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+            else:
+                body = b"forbidden"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/slow":
             time.sleep(3)
             self._echo()

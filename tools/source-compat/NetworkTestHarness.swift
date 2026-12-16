@@ -114,6 +114,20 @@ struct NetworkTestHarness {
         }
 
         do {
+            _ = try await network.fetch(urlString: base + "/set-cookie",
+                                        retry: 0, cookieScope: "image-source")
+            let response = try await network.fetchBinary(
+                urlString: base + "/image-check",
+                headers: ["Referer": "https://cover.example/book/1"],
+                cookieScope: "image-source")
+            check("图片 Referer 与 Cookie 正常下载",
+                  response.statusCode == 200 && response.data.starts(with: Data([0x89, 0x50, 0x4E, 0x47]))
+                    ? "ok" : "failed", "ok")
+        } catch {
+            check("图片 Referer 与 Cookie 请求", "error:\(error)", "success")
+        }
+
+        do {
             let response = try await network.fetch(
                 urlString: base + "/redirect302", method: "POST", body: "a=1",
                 headers: ["Content-Type": "application/x-www-form-urlencoded"],
