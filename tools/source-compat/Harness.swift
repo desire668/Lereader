@@ -263,8 +263,15 @@ struct Harness {
             return Outcome(value: value, error: nil, reason: nil,
                            ms: Int(Date().timeIntervalSince(start) * 1000))
         } catch {
+            let message: String
+            if let network = error as? BookSourceNetworkError,
+               network.httpFailure != nil {
+                message = network.diagnosticDescription
+            } else {
+                message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
             return Outcome(value: nil,
-                           error: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription,
+                           error: message,
                            reason: classify(error),
                            ms: Int(Date().timeIntervalSince(start) * 1000))
         }
@@ -279,42 +286,7 @@ struct Harness {
 
     /// 与 App 内 BookSourceDiagnostics.classify 保持一致的归因规则。
     static func classify(_ error: Error) -> String {
-        if let net = error as? BookSourceNetworkError {
-            switch net {
-            case .cancelled: return "cancelled"
-            case .timeout: return "timeout"
-            case .httpStatus(let code): return (code == 403 || code == 429) ? "blocked" : "site"
-            case .emptyResponse, .decodingFailed: return "site"
-            case .invalidURL: return "engine"
-            case .transport(let message):
-                let lower = message.lowercased()
-                if lower.contains("certificate") || lower.contains("ssl") || lower.contains("tls") {
-                    return "certificate"
-                }
-                return "network"
-            }
-        }
-        if let service = error as? BookSourceServiceError {
-            switch service {
-            case .noExploreRule, .noSearchRule, .noContentRule, .unsupported, .webContextUnavailable:
-                return "unsupported"
-            case .emptyResult: return "engine"
-            case .paidChapter: return "paid"
-            case .rateLimited: return "rate_limited"
-            case .loginRequired: return "login_required"
-            case .ruleFailed(let message):
-                let lower = message.lowercased()
-                if lower.contains("超时") { return "timeout" }
-                if lower.contains("http 4") { return "site" }
-                if lower.contains("证书") { return "certificate" }
-                if lower.contains("网络请求失败") { return "network" }
-                return "engine"
-            }
-        }
-        let text = error.localizedDescription.lowercased()
-        if text.contains("超时") || text.contains("timed out") { return "timeout" }
-        if text.contains("certificate") { return "certificate" }
-        return "engine"
+        BookSourceFailureAttribution.classify(error)
     }
 
     static func withTimeout<T>(_ seconds: TimeInterval,
@@ -326,10 +298,7 @@ struct Harness {
                     let value = try await operation()
                     if box.claim() { continuation.resume(returning: value) }
                 } catch {
-                    if box.claim() {
-                        continuation.resume(throwing: BookSourceServiceError.ruleFailed(
-                            (error as? LocalizedError)?.errorDescription ?? error.localizedDescription))
-                    }
+                    if box.claim() { continuation.resume(throwing: error) }
                 }
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {

@@ -94,29 +94,12 @@ actor ComicImageLoader {
     private let maxConcurrent = 4
     private var inflight: [String: Task<Outcome, Never>] = [:]
     private var activeCount = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [ComicImageSlotWaiter] = []
     /// 预取代际号。每次取消 +1，正在跑的预取循环发现代数变了就退出。
     ///
     /// 不用 `Task` 句柄：预取由 `nonisolated` 方法起独立任务，
     /// 句柄拿不到 actor 内；用代数做「取消信号」更简单也更可靠。
     private var prefetchGeneration = 0
-
-    /// 图片专用会话：**不读系统 Cookie 库**。
-    ///
-    /// 共享会话会把上一个书源（或网页登录）写进 `HTTPCookieStorage` 的 Cookie
-    /// 自动带到任意同域图片请求上，不同书源之间就会互相污染；
-    /// 这里用 ephemeral 会话 + 关闭 Cookie 存储，图片只带当前书源规则里的请求头。
-    private let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.httpCookieAcceptPolicy = .never
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.urlCache = nil
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 60
-        return URLSession(configuration: config)
-    }()
 
     init(directory: URL? = nil) {
         let caches = FileManager.default.cachesDirectory
@@ -178,14 +161,11 @@ actor ComicImageLoader {
 
         let task = Task<Outcome, Never> { [weak self] in
             guard let self else { return .cancelled }
-            await self.acquireSlot()
-            defer { Task { await self.releaseSlot() } }
-            if Task.isCancelled { return .cancelled }
-            return await self.download(url: url,
-                                       chapterKey: chapterKey,
-                                       key: key,
-                                       sourceID: sourceID,
-                                       referer: referer)
+            return await self.performDownload(url: url,
+                                              chapterKey: chapterKey,
+                                              key: key,
+                                              sourceID: sourceID,
+                                              referer: referer)
         }
         inflight[key] = task
         let outcome = await task.value
@@ -236,14 +216,49 @@ actor ComicImageLoader {
 
     // MARK: - 并发闸门
 
-    private func acquireSlot() async {
+    private func performDownload(url: String,
+                                 chapterKey: String,
+                                 key: String,
+                                 sourceID: UUID?,
+                                 referer: String?) async -> Outcome {
+        do {
+            try await acquireSlot()
+        } catch {
+            return .cancelled
+        }
+        defer { releaseSlot() }
+        if Task.isCancelled { return .cancelled }
+        return await download(url: url,
+                              chapterKey: chapterKey,
+                              key: key,
+                              sourceID: sourceID,
+                              referer: referer)
+    }
+
+    private func acquireSlot() async throws {
         if activeCount < maxConcurrent {
             activeCount += 1
             return
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+        let waiter = ComicImageSlotWaiter()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                waiter.attach(continuation)
+                waiters.append(waiter)
+            }
+        } onCancel: {
+            Task { await self.cancel(waiter) }
         }
+    }
+
+    private func cancel(_ waiter: ComicImageSlotWaiter) {
+        guard let index = waiters.firstIndex(where: { $0 === waiter }) else { return }
+        waiters.remove(at: index)
+        waiter.resume(throwing: CancellationError())
     }
 
     private func releaseSlot() {
@@ -270,13 +285,22 @@ actor ComicImageLoader {
         var sourceHeaders: [String: String] = [:]
         var sourceURLString = ""
         var sourceReferer = referer
+        var sourceScope: String?
         if let sourceID {
             // 书源请求头（含动态 header 求值结果：UA / Accept-Language / Cookie）。
             let source = await MainActor.run { BookSourceStore.shared.source(id: sourceID) }
             if let source {
                 sourceHeaders = await MainActor.run { BookSourceService.shared.resolvedHeadersCached(for: source) }
                 sourceURLString = source.sourceURL
+                sourceScope = source.sourceURL
                 sourceReferer = referer ?? source.sourceURL
+            }
+        }
+        if let sourceScope, !sourceScope.isEmpty {
+            let stored = BookSourceCookieStore.shared.cookieHeader(for: parsed, scope: sourceScope)
+            let explicit = BookSourceHTTPHeaderPolicy.value(named: "Cookie", in: sourceHeaders)
+            if let merged = BookSourceHTTPHeaderPolicy.mergeCookieHeader(existing: explicit, stored: stored) {
+                BookSourceNetwork.setHeader("Cookie", value: merged, in: &sourceHeaders)
             }
         }
         // 请求头与重试方案统一交给策略层：补齐 Accept / 语言 / UA，跨域不带 Cookie。
@@ -287,35 +311,24 @@ actor ComicImageLoader {
 
         var lastFailure = "网络请求失败"
         for attempt in 0..<ComicImageRequestPolicy.maxAttempts {
-            var request = URLRequest(url: parsed)
-            request.timeoutInterval = TimeInterval(max(BookSourceRuntime.shared.contentTimeout, 15))
-            // Cookie 已在策略层决定（同域才带），这里不允许系统再补一次。
-            request.httpShouldHandleCookies = false
-            for (name, value) in attempt == 0 ? plan.headers : plan.retryHeaders {
-                request.setValue(value, forHTTPHeaderField: name)
-            }
-
             do {
-                let (data, response) = try await session.data(for: request)
+                let response = try await BookSourceNetwork.shared.fetchBinary(
+                    urlString: url,
+                    headers: attempt == 0 ? plan.headers : plan.retryHeaders,
+                    referer: nil,
+                    timeout: max(BookSourceRuntime.shared.contentTimeout, 15),
+                    retry: 0,
+                    cookieScope: nil)
                 if Task.isCancelled { return .cancelled }
-                let http = response as? HTTPURLResponse
-                let status = http?.statusCode ?? 0
-                let mime = http?.mimeType?.lowercased() ?? ""
-                if !(200..<400).contains(status) {
-                    lastFailure = "HTTP \(status)"
-                    if ComicImageRequestPolicy.shouldRetry(statusCode: status, error: nil),
-                       attempt < ComicImageRequestPolicy.maxAttempts - 1 {
-                        try? await Task.sleep(nanoseconds: 300_000_000)
-                        continue
-                    }
-                    return .failure(lastFailure)
-                }
+                let data = response.data
+                let mime = BookSourceHTTPHeaderPolicy.value(named: "Content-Type",
+                                                            in: response.headers)?.lowercased() ?? ""
                 guard !data.isEmpty else { return .failure("图片内容为空") }
                 // 反盗链的典型形态：200 + HTML。
                 if ComicImageRequestPolicy.isHTMLResponse(mimeType: mime, bodyPrefix: data) {
                     lastFailure = "返回内容不是图片"
                     if attempt < ComicImageRequestPolicy.maxAttempts - 1 {
-                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        try? await Task.sleep(nanoseconds: 350_000_000)
                         continue
                     }
                     return .failure(lastFailure)
@@ -327,12 +340,20 @@ actor ComicImageLoader {
                 return .image(image)
             } catch is CancellationError {
                 return .cancelled
-            } catch let error as URLError {
-                if error.code == .cancelled { return .cancelled }
-                lastFailure = error.code == .timedOut ? "请求超时" : "网络请求失败"
-                if ComicImageRequestPolicy.shouldRetry(statusCode: nil, error: error),
-                   attempt < ComicImageRequestPolicy.maxAttempts - 1 {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+            } catch let error as BookSourceNetworkError {
+                if case .cancelled = error { return .cancelled }
+                if case .emptyResponse = error { return .failure("图片内容为空") }
+                if let status = error.statusCode {
+                    lastFailure = "HTTP \(status)"
+                } else if case .timeout = error {
+                    lastFailure = "请求超时"
+                } else {
+                    lastFailure = "网络请求失败"
+                }
+                if BookSourceRetryPolicy.canRetry(error, method: "GET"),
+                   attempt < ComicImageRequestPolicy.maxAttempts - 1,
+                   let delay = BookSourceRetryPolicy.delay(attempt: attempt + 1, error: error) {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     continue
                 }
                 return .failure(lastFailure)
@@ -474,6 +495,44 @@ actor ComicImageLoader {
             _ = await image(for: url, chapterKey: chapterKey,
                             sourceID: sourceID, referer: referer)
         }
+    }
+}
+
+/// 可取消的图片并发槽等待者，续体只恢复一次。
+private final class ComicImageSlotWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var finished = false
+
+    func attach(_ continuation: CheckedContinuation<Void, Error>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func resume() {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume()
+    }
+
+    func resume(throwing error: Error) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(throwing: error)
     }
 }
 

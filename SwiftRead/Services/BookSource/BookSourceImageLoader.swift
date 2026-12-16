@@ -105,21 +105,33 @@ final class BookSourceImageLoader {
         var headers: [String: String] = [:]
         var sourceReferer = referer
         var sourceHost = ""
+        var sourceScope: String?
         if let sourceID {
             let source = await MainActor.run { BookSourceStore.shared.source(id: sourceID) }
             if let source {
                 headers = BookSourceService.shared.resolvedHeaders(for: source)
                 sourceReferer = referer ?? source.sourceURL
                 sourceHost = URL(string: source.sourceURL)?.host ?? ""
+                sourceScope = source.sourceURL
             }
         }
-        if headers["User-Agent"] == nil {
+        if BookSourceHTTPHeaderPolicy.value(named: "User-Agent", in: headers) == nil {
             headers["User-Agent"] = Self.defaultUserAgent
         }
         // 只对同站图片带 Referer/Cookie，跨域图片不带，避免凭据泄漏到第三方图床。
-        let sameSite = !sourceHost.isEmpty && (url.host == sourceHost || (url.host?.hasSuffix("." + sourceHost) ?? false))
-        if let sourceReferer, sameSite || sourceHost.isEmpty {
+        let sameSite = sourceHost.isEmpty
+            || ComicImageRequestPolicy.isSameSite(sourceHost: sourceHost,
+                                                  requestHost: url.host ?? "")
+        if let sourceReferer, sameSite {
             headers["Referer"] = sourceReferer
+        }
+        let scope = sameSite ? sourceScope : nil
+        if let scope {
+            let stored = BookSourceCookieStore.shared.cookieHeader(for: url, scope: scope)
+            let explicit = BookSourceHTTPHeaderPolicy.value(named: "Cookie", in: headers)
+            if let merged = BookSourceHTTPHeaderPolicy.mergeCookieHeader(existing: explicit, stored: stored) {
+                BookSourceNetwork.setHeader("Cookie", value: merged, in: &headers)
+            }
         }
 
         var lastFailure: Failure = .transport
@@ -127,21 +139,22 @@ final class BookSourceImageLoader {
         var lastBytes = 0
         // 第一轮带上下文，第二轮去掉 Referer 再试（部分站点对错误 Referer 反而更严格）。
         for attempt in 0..<2 {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = TimeInterval(BookSourceRuntime.shared.searchTimeout)
-            request.httpShouldHandleCookies = sameSite
             var attemptHeaders = headers
-            if attempt == 1, !sameSite, attemptHeaders["Referer"] != nil {
-                attemptHeaders.removeValue(forKey: "Referer")
-            }
-            for (name, value) in attemptHeaders {
-                request.setValue(value, forHTTPHeaderField: name)
+            if attempt == 1 {
+                BookSourceNetwork.setHeader("Referer", value: nil, in: &attemptHeaders)
             }
 
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                let mime = (response as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
+                let response = try await BookSourceNetwork.shared.fetchBinary(
+                    urlString: url.absoluteString,
+                    headers: attemptHeaders,
+                    timeout: BookSourceRuntime.shared.searchTimeout,
+                    retry: 0,
+                    cookieScope: scope)
+                let data = response.data
+                let status = response.statusCode
+                let mime = BookSourceHTTPHeaderPolicy.value(named: "Content-Type",
+                                                            in: response.headers)?.lowercased() ?? ""
                 lastStatus = status
                 lastBytes = data.count
                 if status >= 400 {
@@ -159,10 +172,35 @@ final class BookSourceImageLoader {
                     return Result(image: image, statusCode: status, bytes: data.count)
                 }
                 lastFailure = .decode
-            } catch let error as URLError {
-                lastFailure = error.code == .timedOut ? .timeout : .transport
+            } catch let error as BookSourceNetworkError {
+                lastStatus = error.statusCode ?? lastStatus
+                switch error {
+                case .timeout:
+                    lastFailure = .timeout
+                case .httpStatus, .httpResponse:
+                    lastFailure = .http
+                case .cancelled:
+                    return Result(failure: .transport, statusCode: lastStatus, bytes: lastBytes)
+                case .tlsFailure, .connectionLost, .cannotConnect, .dnsFailure,
+                     .offline, .redirectFailed, .transport, .invalidURL,
+                     .emptyResponse, .decodingFailed:
+                    lastFailure = .transport
+                }
+                guard BookSourceRetryPolicy.canRetry(error, method: "GET"),
+                      let delay = BookSourceRetryPolicy.delay(attempt: attempt + 1, error: error)
+                else {
+                    return Result(failure: lastFailure,
+                                  statusCode: lastStatus,
+                                  bytes: lastBytes)
+                }
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
             } catch {
                 lastFailure = .transport
+                if attempt < 1 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
             }
         }
         return Result(failure: lastFailure, statusCode: lastStatus, bytes: lastBytes)
@@ -175,8 +213,7 @@ final class BookSourceImageLoader {
         return trimmed.hasPrefix("<!doctype") || trimmed.hasPrefix("<html") || trimmed.contains("<head>")
     }
 
-    static let defaultUserAgent =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    static let defaultUserAgent = ComicImageRequestPolicy.defaultUserAgent
 
     // MARK: - 磁盘缓存
 

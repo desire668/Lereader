@@ -179,19 +179,24 @@ final class WebContextService {
         let pool = WebContextPool.shared
         return try await pool.withSession(for: sourceKey, policy: context.securityPolicy) { session in
             // 1) 凭证种子：只灌入本书源域的 Cookie（`WebContextCookieStore` 的同源策略）。
-            let seeded = WebContextCookieStore.seed(for: page, source: context.source)
+            let seeded = WebContextCookieStore.seed(for: page,
+                                                    source: context.source,
+                                                    store: BookSourceCookieStore.shared)
             if !seeded.isEmpty { await session.applyCookies(seeded) }
 
             // 2) 页面加载（同页复用；内容进程终止时重建重试一次）。
+            let headers = context.source.map { BookSourceService.shared.resolvedHeadersCached(for: $0) } ?? [:]
             try await session.loadIfNeeded(urlString: page.absoluteString,
                                            referer: context.referer,
+                                           headers: headers,
                                            timeout: context.pageTimeout)
 
             // 3) 页面加载后站点常会续期凭证：只回灌本书源域的 Cookie，
             //    第三方域（广告 / 统计）的 Cookie 留在 WebView 里，不进 App 请求头。
             let pageCookies = await session.snapshotCookies()
             if !pageCookies.isEmpty {
-                WebContextCookieStore.commit(pageCookies, source: context.source)
+                WebContextCookieStore.commit(pageCookies, source: context.source,
+                                             store: BookSourceCookieStore.shared)
             }
             // 脚本可见范围同样只限本书源域：`java.getCookie()` 读不到别的书源的凭证。
             let cookies = WebContextCookieStore.visible(WebCookieJar.merge(seeded, pageCookies),
@@ -199,7 +204,6 @@ final class WebContextService {
 
             // 4) 书源变量（jsLib 常把 token / 站点地址存在这里）。
             let variables = Self.variableSnapshot(for: context.source, extra: context.variables)
-            let headers = context.source.map { BookSourceService.shared.resolvedHeadersCached(for: $0) } ?? [:]
 
             // 5) 同步请求回放循环。
             var cache: [String: WebBridgeResponse] = [:]
@@ -241,7 +245,10 @@ final class WebContextService {
                 lastEnvelope = envelope
                 allLogs.append(contentsOf: envelope.logs)
                 // 副作用每轮落地：脚本可能先写变量再发请求，第二轮依赖这份变量。
-                Self.apply(envelope, source: context.source)
+                let writtenCookies = Self.apply(envelope, source: context.source)
+                if !writtenCookies.isEmpty {
+                    await session.applyCookies(writtenCookies)
+                }
 
                 if let error = envelope.error, !error.isEmpty {
                     throw WebContextError.scriptFailed(error)
@@ -289,7 +296,8 @@ final class WebContextService {
     }
 
     /// 把信封里的副作用（变量 / Cookie / 日志）落到真实存储。
-    private static func apply(_ envelope: WebScriptEnvelope, source: BookSource?) {
+    private static func apply(_ envelope: WebScriptEnvelope, source: BookSource?) -> [WebCookie] {
+        var appliedCookies: [WebCookie] = []
         if let source {
             let scope = source.sourceURL
             for (key, value) in envelope.puts {
@@ -308,7 +316,9 @@ final class WebContextService {
             }
             if !cookies.isEmpty {
                 // 脚本写的 Cookie 同样只回灌本书源域。
-                WebContextCookieStore.commit(cookies, source: source)
+                WebContextCookieStore.commit(cookies, source: source,
+                                             store: BookSourceCookieStore.shared)
+                appliedCookies = WebContextCookieStore.syncable(cookies, source: source)
             }
         }
         if !envelope.logs.isEmpty {
@@ -316,6 +326,7 @@ final class WebContextService {
                 LegadoExecutionLog.shared.append("[webjs] \(line)")
             }
         }
+        return appliedCookies
     }
 
     /// 执行一条页面发起的原生请求（`java.ajax` / `java.get` / `java.post`）。
@@ -361,7 +372,9 @@ final class WebContextService {
                 charset: spec.charset ?? source?.string("charset"),
                 referer: referer,
                 timeout: Int(WebBridgeProtocol.callTimeout.rounded()),
-                retry: spec.retry)
+                retry: spec.retry,
+                cookieScope: source?.sourceURL,
+                allowUnsafeMethodRetry: spec.retry != nil)
             var body = response.text
             if let bodyJs = spec.bodyJs,
                let source,
@@ -375,6 +388,15 @@ final class WebContextService {
             return WebBridgeResponse(code: response.statusCode,
                                      body: WebContextSecurityPolicy.truncated(body),
                                      headers: [:])
+        } catch let error as BookSourceNetworkError {
+            if let failure = error.httpFailure {
+                return WebBridgeResponse(code: failure.statusCode,
+                                         body: WebContextSecurityPolicy.truncated(
+                                            failure.responseBody ?? ""),
+                                         headers: [:])
+            }
+            return WebBridgeResponse(code: -1, body: "", headers: [:],
+                                     error: error.localizedDescription)
         } catch {
             return WebBridgeResponse(code: -1, body: "", headers: [:], error: error.localizedDescription)
         }

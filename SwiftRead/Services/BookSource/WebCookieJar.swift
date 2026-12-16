@@ -5,7 +5,7 @@ import Foundation
 /// 不直接复用 `HTTPCookie`：`HTTPCookie` 缺 host-only 语义、无法区分「Domain 缺省」
 /// 与「显式 Domain=host」，而这两者在域匹配上行为不同；也不能方便地构造测试用例。
 /// 这里用自己的模型，再与 `HTTPCookie` 双向转换。
-struct WebCookie: Equatable, Hashable {
+struct WebCookie: Codable, Equatable, Hashable {
     var name: String
     var value: String
     /// 归一化后的域（无前导点、小写）。`hostOnly` 为 true 时只匹配该主机本身。

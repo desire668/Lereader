@@ -466,7 +466,9 @@ final class LegadoJavaScriptEngine {
                                                                              headers: headers,
                                                                              charset: charset,
                                                                              referer: referer,
-                                                                             retry: spec.retry)
+                                                                             retry: spec.retry,
+                                                                             cookieScope: source?.sourceURL,
+                                                                             allowUnsafeMethodRetry: spec.retry != nil)
                 if let bodyJs = spec.bodyJs, let source {
                     var bodyContext = context ?? LegadoRuleContext(source: source,
                                                                    baseURL: response.finalURL)
@@ -477,6 +479,11 @@ final class LegadoJavaScriptEngine {
                     }
                 }
                 return response.text
+            } catch let error as BookSourceNetworkError {
+                if let failure = error.httpFailure {
+                    return failure.responseBody ?? ""
+                }
+                return ""
             } catch {
                 return ""
             }
@@ -497,9 +504,21 @@ final class LegadoJavaScriptEngine {
                                                                              method: method,
                                                                              body: body.isEmpty ? nil : body,
                                                                              headers: headers,
-                                                                             referer: referer)
+                                                                             referer: referer,
+                                                                             cookieScope: source?.sourceURL)
                 payload["code"] = response.statusCode
                 payload["body"] = response.text
+                payload["headers"] = response.headers
+            } catch let error as BookSourceNetworkError {
+                payload["headers"] = [String: String]()
+                if let failure = error.httpFailure {
+                    payload["code"] = failure.statusCode
+                    payload["body"] = failure.responseBody ?? ""
+                } else {
+                    payload["body"] = ""
+                    payload["code"] = -1
+                    payload["error"] = error.localizedDescription
+                }
             } catch {
                 payload["body"] = ""
                 payload["code"] = -1

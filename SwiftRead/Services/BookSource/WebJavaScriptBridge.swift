@@ -20,6 +20,8 @@ final class WebJavaScriptBridge: NSObject, WKScriptMessageHandlerWithReply {
     var perform: (@Sendable (WebBridgeRequest) async -> WebBridgeResponse)?
 
     private let pending = WebPendingBridgeCalls()
+    private let taskLock = NSLock()
+    private var performTasks: [String: WebBridgeTaskSlot] = [:]
 
     /// 未完成的调用数（诊断 / 测试用）。
     var pendingCount: Int { pending.pendingCount }
@@ -47,13 +49,67 @@ final class WebJavaScriptBridge: NSObject, WKScriptMessageHandlerWithReply {
         let timeoutTask = Task {
             try? await Task.sleep(nanoseconds: UInt64(WebBridgeProtocol.callTimeout * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            self.pending.finish(id: id, response: .timeout)
+            if self.pending.finish(id: id, response: .timeout) {
+                self.cancelTask(id: id)
+            }
         }
-        Task {
+        let slot = WebBridgeTaskSlot()
+        taskLock.lock()
+        performTasks[id] = slot
+        taskLock.unlock()
+        let work = Task {
             let response = await perform(request)
             timeoutTask.cancel()
-            self.pending.finish(id: id, response: response)
+            _ = self.pending.finish(id: id, response: response)
+            self.removeTask(id: id)
+            slot.finish()
         }
+        slot.set(work)
+    }
+
+    private func cancelTask(id: String) {
+        taskLock.lock()
+        let slot = performTasks.removeValue(forKey: id)
+        taskLock.unlock()
+        slot?.cancel()
+    }
+
+    private func removeTask(id: String) {
+        taskLock.lock()
+        performTasks.removeValue(forKey: id)
+        taskLock.unlock()
+    }
+}
+
+private final class WebBridgeTaskSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+    private var finished = false
+
+    func set(_ task: Task<Void, Never>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        self.task = task
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        let task = task
+        self.task = nil
+        lock.unlock()
+        task?.cancel()
+    }
+
+    func finish() {
+        lock.lock()
+        finished = true
+        task = nil
+        lock.unlock()
     }
 }
 #endif

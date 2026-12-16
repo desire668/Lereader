@@ -37,11 +37,12 @@ final class WebContextSession {
     private var webView: WKWebView?
     private var bridge: WebJavaScriptBridge?
     private var lastLoadedKey: String?
+    private var lastLoadedHeaderFingerprint = ""
     private var idleTask: Task<Void, Never>?
 
     private var locked = false
     private var closed = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [WebContextWaiter] = []
 
     init(sourceKey: String, policy: WebContextSecurityPolicy = .standard) {
         self.sourceKey = sourceKey
@@ -75,12 +76,33 @@ final class WebContextSession {
             locked = true
             return
         }
-        await withCheckedContinuation { waiters.append($0) }
+        let waiter = WebContextWaiter()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                waiter.attach(continuation)
+                waiters.append(waiter)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self, weak waiter] in
+                guard let self, let waiter else { return }
+                self.cancel(waiter)
+            }
+        }
         // 醒来时锁由 release() 直接移交，保持 locked = true。
         if closed {
             release()
             throw WebJSError.scriptFailed("网页上下文已释放，请重试")
         }
+    }
+
+    private func cancel(_ waiter: WebContextWaiter) {
+        guard let index = waiters.firstIndex(where: { $0 === waiter }) else { return }
+        waiters.remove(at: index)
+        waiter.resume(throwing: CancellationError())
     }
 
     private func release() {
@@ -101,20 +123,23 @@ final class WebContextSession {
     /// 不重试的话用户会看到「取正文一直失败」，直到重启 App 才恢复。
     func loadIfNeeded(urlString: String,
                       referer: String?,
+                      headers: [String: String] = [:],
                       timeout: TimeInterval = 30) async throws {
         guard let url = URL(string: urlString) else { throw WebJSError.invalidURL(urlString) }
         guard policy.allowsNavigation(to: url) else {
             throw WebJSError.blockedURL(urlString)
         }
+        let headerFingerprint = Self.headerFingerprint(headers)
         if WebContextPage.shouldReuse(loaded: lastLoadedKey, requested: url.absoluteString),
+           lastLoadedHeaderFingerprint == headerFingerprint,
            let view = webView, view.url?.absoluteString == url.absoluteString, !view.isLoading {
             return
         }
         do {
-            try await performLoad(url: url, referer: referer, timeout: timeout)
+            try await performLoad(url: url, referer: referer, headers: headers, timeout: timeout)
         } catch WebJSError.processTerminated {
             dropWebView()
-            try await performLoad(url: url, referer: referer, timeout: timeout)
+            try await performLoad(url: url, referer: referer, headers: headers, timeout: timeout)
         }
     }
 
@@ -129,24 +154,32 @@ final class WebContextSession {
         }
         defer { timeoutTask.cancel() }
 
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Any?, Error>) in
-                holder.attach(continuation)
-                view.callAsyncJavaScript(script,
-                                         arguments: [:],
-                                         in: nil,
-                                         in: .page,
-                                         completionHandler: { result in
-                    switch result {
-                    case .success(let value):
-                        holder.succeed(value is NSNull ? nil : value)
-                    case .failure(let error):
-                        holder.fail(WebJSError.scriptFailed(error.localizedDescription))
-                    }
-                })
+        do {
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Any?, Error>) in
+                    holder.attach(continuation)
+                    view.callAsyncJavaScript(script,
+                                             arguments: [:],
+                                             in: nil,
+                                             in: .page,
+                                             completionHandler: { result in
+                        switch result {
+                        case .success(let value):
+                            holder.succeed(value is NSNull ? nil : value)
+                        case .failure(let error):
+                            holder.fail(WebJSError.scriptFailed(error.localizedDescription))
+                        }
+                    })
+                }
+            } onCancel: {
+                Task { @MainActor in holder.fail(CancellationError()) }
             }
-        } onCancel: {
-            Task { @MainActor in holder.fail(CancellationError()) }
+        } catch {
+            // 超时或被取消后无法中断页面里已经开始的同步脚本。
+            // 清掉复用标记，下一次调用强制重新加载页面，避免在脏上下文上继续执行。
+            lastLoadedKey = nil
+            lastLoadedHeaderFingerprint = ""
+            throw error
         }
     }
 
@@ -163,7 +196,9 @@ final class WebContextSession {
 
     /// 把 Cookie 灌进 WebView（登录态、书源 header 里拿到的凭证）。
     func applyCookies(_ cookies: [WebCookie]) async {
-        guard let store = webView?.configuration.websiteDataStore.httpCookieStore else { return }
+        guard !cookies.isEmpty else { return }
+        // 上下文使用 nonPersistent 数据存储，必须在创建 WebView 后再写入种子 Cookie。
+        let store = reusableWebView().configuration.websiteDataStore.httpCookieStore
         for cookie in cookies {
             guard let http = WebCookieJar.httpCookie(from: cookie) else { continue }
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -195,7 +230,7 @@ final class WebContextSession {
         idleTask = nil
     }
 
-    /// 释放 WebView。Cookie 在 `WKWebsiteDataStore.default()` 里，不会因释放而丢失。
+    /// 释放 WebView。书源 Cookie 已由 `BookSourceCookieStore` 按 scope 持久化，不会因释放而丢失。
     ///
     /// 释放后唤醒所有排队者：它们会拿到「上下文已释放」并立即返回，
     /// 而不是永远卡在互斥队列里。
@@ -204,7 +239,7 @@ final class WebContextSession {
         closed = true
         dropWebView()
         while !waiters.isEmpty {
-            waiters.removeFirst().resume()
+            waiters.removeFirst().resume(throwing: WebJSError.scriptFailed("网页上下文已释放，请重试"))
         }
     }
 
@@ -220,6 +255,7 @@ final class WebContextSession {
         webView = nil
         bridge = nil
         lastLoadedKey = nil
+        lastLoadedHeaderFingerprint = ""
     }
 
     private static let mobileUserAgent =
@@ -229,10 +265,9 @@ final class WebContextSession {
     private func reusableWebView() -> WKWebView {
         if let webView { return webView }
         let config = WKWebViewConfiguration()
-        // 默认持久化 Cookie 存储：书源的阅读凭证存在 Cookie 里，后续章节与下次启动
-        // 都能复用。跨源污染由 `WebContextCookieStore` 在「读写两侧」过滤，
-        // 而不是靠给每个书源换一个空存储（那会丢掉持久登录态）。
-        config.websiteDataStore = .default()
+        // 每个 WebContext 使用独立的临时数据存储，页面 DOM 与 Cookie 不会跨书源共享。
+        // 需要持久化的登录态由 BookSourceCookieStore 按书源 scope 保存，并在加载前显式灌入。
+        config.websiteDataStore = .nonPersistent()
         // 关闭页面自身的脚本执行。
         //
         // 章节页常塞满广告 / 埋点脚本（含长轮询与重排循环），在 WKWebView 里跑完
@@ -263,13 +298,24 @@ final class WebContextSession {
         return view
     }
 
-    private func performLoad(url: URL, referer: String?, timeout: TimeInterval) async throws {
+    private func performLoad(url: URL,
+                             referer: String?,
+                             headers: [String: String],
+                             timeout: TimeInterval) async throws {
         let view = reusableWebView()
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
-        request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
-        if let referer, !referer.isEmpty {
-            request.setValue(referer, forHTTPHeaderField: "Referer")
+        var merged = BookSourceHTTPHeaderPolicy.merged(base: headers)
+        let userAgent = BookSourceHTTPHeaderPolicy.value(named: "User-Agent", in: merged)
+            ?? Self.mobileUserAgent
+        BookSourceNetwork.setHeader("User-Agent", value: userAgent, in: &merged)
+        view.customUserAgent = userAgent
+        if let referer, !referer.isEmpty,
+           BookSourceHTTPHeaderPolicy.value(named: "Referer", in: merged) == nil {
+            merged["Referer"] = referer
+        }
+        for (key, value) in BookSourceHTTPHeaderPolicy.sanitizedForRequest(merged) {
+            request.setValue(value, forHTTPHeaderField: key)
         }
 
         let waiter = SessionNavigationWaiter(policy: policy)
@@ -282,9 +328,63 @@ final class WebContextSession {
             waiter.fail(WebJSError.timeout("页面加载超时（\(Int(timeout))s）"))
         }
         defer { timeoutTask.cancel() }
-        try await waiter.wait()
-        lastLoadedKey = WebContextPage.reuseKey(url.absoluteString)
-        lastUsedAt = Date()
+        do {
+            try await waiter.wait()
+            lastLoadedKey = WebContextPage.reuseKey(url.absoluteString)
+            lastLoadedHeaderFingerprint = Self.headerFingerprint(headers)
+            lastUsedAt = Date()
+        } catch {
+            view.stopLoading()
+            view.navigationDelegate = nil
+            lastLoadedKey = nil
+            lastLoadedHeaderFingerprint = ""
+            throw error
+        }
+    }
+
+    private static func headerFingerprint(_ headers: [String: String]) -> String {
+        let canonical = headers
+            .map { ($0.key.lowercased(), $0.value) }
+            .sorted { $0.0 < $1.0 }
+            .map { "\($0.0)=\($0.1)" }
+            .joined(separator: "\n")
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in canonical.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return String(hash, radix: 16)
+    }
+}
+
+/// 可被取消的独占锁等待者。续体只会被恢复一次。
+@MainActor
+private final class WebContextWaiter {
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var finished = false
+
+    func attach(_ continuation: CheckedContinuation<Void, Error>) {
+        if finished {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.continuation = continuation
+    }
+
+    func resume() {
+        guard !finished else { return }
+        finished = true
+        let continuation = continuation
+        self.continuation = nil
+        continuation?.resume()
+    }
+
+    func resume(throwing error: Error) {
+        guard !finished else { return }
+        finished = true
+        let continuation = continuation
+        self.continuation = nil
+        continuation?.resume(throwing: error)
     }
 }
 
@@ -326,14 +426,19 @@ private final class SessionNavigationWaiter: NSObject, WKNavigationDelegate {
     private let policy: WebContextSecurityPolicy
     private var continuation: CheckedContinuation<Void, Error>?
     private var finished = false
+    private var result: Result<Void, Error>?
 
     init(policy: WebContextSecurityPolicy) {
         self.policy = policy
     }
 
     func wait() async throws {
-        if finished { return }
+        if let result { return try result.get() }
         try await withCheckedThrowingContinuation { continuation in
+            if let result = self.result {
+                continuation.resume(with: result)
+                return
+            }
             self.continuation = continuation
         }
     }
@@ -343,6 +448,7 @@ private final class SessionNavigationWaiter: NSObject, WKNavigationDelegate {
     private func complete(_ result: Result<Void, Error>) {
         guard !finished else { return }
         finished = true
+        self.result = result
         let pending = continuation
         continuation = nil
         switch result {
@@ -365,6 +471,20 @@ private final class SessionNavigationWaiter: NSObject, WKNavigationDelegate {
                 decisionHandler(.cancel)
                 complete(.failure(WebJSError.blockedURL(url.absoluteString)))
                 return
+            }
+            if let currentURL = webView.url, !BookSourceRedirectPolicy.sameOrigin(currentURL, url) {
+                let original = navigationAction.request.allHTTPHeaderFields ?? [:]
+                let sanitized = BookSourceRedirectPolicy.sanitizedHeaders(
+                    original, from: currentURL, to: url)
+                if sanitized != original {
+                    // 跨域跳转不把书源 Cookie / Authorization 带到第三方域名。
+                    // 取消当前导航后以净化后的请求重新加载，避免把敏感头交给网页进程。
+                    decisionHandler(.cancel)
+                    var request = navigationAction.request
+                    BookSourceHTTPHeaderPolicy.apply(sanitized, to: &request)
+                    webView.load(request)
+                    return
+                }
             }
         }
         decisionHandler(.allow)

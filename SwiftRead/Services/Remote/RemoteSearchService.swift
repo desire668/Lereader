@@ -11,6 +11,7 @@ enum SearchSourceFailure: String, Sendable {
     case timeout
     case dns
     case offline
+    case network
     case http
     case blocked
     case authenticationRequired
@@ -25,6 +26,7 @@ enum SearchSourceFailure: String, Sendable {
         case .timeout: return "请求超时"
         case .dns: return "域名解析失败"
         case .offline: return "网络不可用"
+        case .network: return "网络连接失败"
         case .http: return "服务器返回错误"
         case .blocked: return "被站点拦截"
         case .authenticationRequired: return "需要登录"
@@ -41,10 +43,12 @@ enum SearchSourceFailure: String, Sendable {
             switch urlError.code {
             case .cancelled: return .cancelled
             case .timedOut: return .timeout
-            case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost:
+            case .cannotFindHost, .dnsLookupFailed:
                 return .dns
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+            case .notConnectedToInternet, .dataNotAllowed:
                 return .offline
+            case .cannotConnectToHost, .networkConnectionLost:
+                return .network
             case .secureConnectionFailed, .serverCertificateUntrusted,
                  .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
                  .serverCertificateNotYetValid:
@@ -56,15 +60,23 @@ enum SearchSourceFailure: String, Sendable {
             switch network {
             case .cancelled: return .cancelled
             case .timeout: return .timeout
+            case .dnsFailure: return .dns
+            case .offline: return .offline
+            case .tlsFailure: return .certificate
+            case .connectionLost, .cannotConnect, .redirectFailed, .transport:
+                return .network
             case .httpStatus(let code):
                 if code == 401 || code == 407 { return .authenticationRequired }
                 if code == 403 || code == 429 { return .blocked }
                 return .http
-            case .transport(let message):
-                let lowered = message.lowercased()
-                if lowered.contains("certificate") || lowered.contains("ssl") { return .certificate }
-                if lowered.contains("offline") { return .offline }
-                return .unknown
+            case .httpResponse(let failure):
+                if failure.statusCode == 401 || failure.statusCode == 407 {
+                    return .authenticationRequired
+                }
+                if failure.statusCode == 403 || failure.statusCode == 429 {
+                    return .blocked
+                }
+                return .http
             case .invalidURL: return .rule
             case .emptyResponse: return .empty
             case .decodingFailed: return .unknown

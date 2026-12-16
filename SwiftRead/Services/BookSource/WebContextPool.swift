@@ -24,6 +24,9 @@ final class WebContextPool {
     let idleInterval: TimeInterval
 
     private var sessions: [String: WebContextSession] = [:]
+    /// 每个书源当前正在执行的工作数。新建会话尚未进入 `withExclusive` 的瞬间也在租约内，
+    /// 不允许被容量淘汰误删。
+    private var leases: [String: Int] = [:]
 
     init(maxSessions: Int = 2, idleInterval: TimeInterval = 60) {
         self.maxSessions = max(1, maxSessions)
@@ -45,6 +48,9 @@ final class WebContextPool {
             return existing
         }
         sessions.removeValue(forKey: key)
+        // 先为即将创建的会话腾出空间，再插入。若现有会话都在忙，允许短暂超过上限，
+        // 等租约结束后由 `evictIfNeeded` 回收，而不是淘汰刚创建且尚未加锁的新会话。
+        evictIfNeeded(reservingNewSession: true)
         let created = WebContextSession(sourceKey: key, policy: policy)
         created.onIdleRelease = { [weak self] in
             guard let self else { return }
@@ -55,7 +61,6 @@ final class WebContextPool {
             }
         }
         sessions[key] = created
-        evictIfNeeded()
         return created
     }
 
@@ -64,7 +69,18 @@ final class WebContextPool {
                         policy: WebContextSecurityPolicy = .standard,
                         _ body: (WebContextSession) async throws -> T) async throws -> T {
         let session = session(for: sourceKey, policy: policy)
-        defer { session.scheduleIdleTeardown(after: idleInterval) }
+        let key = Self.normalizedKey(sourceKey)
+        leases[key, default: 0] += 1
+        defer {
+            let remaining = max(0, (leases[key] ?? 1) - 1)
+            if remaining == 0 {
+                leases.removeValue(forKey: key)
+            } else {
+                leases[key] = remaining
+            }
+            session.scheduleIdleTeardown(after: idleInterval)
+            evictIfNeeded()
+        }
         return try await session.withExclusive { try await body(session) }
     }
 
@@ -88,7 +104,7 @@ final class WebContextPool {
 
     /// 内存告警：只回收空闲上下文，正在执行的保留。
     func handleMemoryPressure() {
-        for (key, session) in sessions where session.isIdle {
+        for (key, session) in sessions where session.isIdle && (leases[key] ?? 0) == 0 {
             sessions.removeValue(forKey: key)
             session.onIdleRelease = nil
             session.tearDown()
@@ -96,10 +112,11 @@ final class WebContextPool {
     }
 
     /// 超过上限时，回收「最久未用且空闲」的上下文。
-    private func evictIfNeeded() {
-        while sessions.count > maxSessions {
+    private func evictIfNeeded(reservingNewSession: Bool = false) {
+        let target = reservingNewSession ? maxSessions - 1 : maxSessions
+        while sessions.count > target {
             let candidate = sessions
-                .filter { $0.value.isIdle }
+                .filter { $0.value.isIdle && (leases[$0.key] ?? 0) == 0 }
                 .min { $0.value.lastUsedAt < $1.value.lastUsedAt }
             guard let candidate else { return }
             sessions.removeValue(forKey: candidate.key)

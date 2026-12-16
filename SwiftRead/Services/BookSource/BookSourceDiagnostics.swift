@@ -185,7 +185,7 @@ final class BookSourceDiagnostics: ObservableObject {
             stages.append(Self.stage(key: .books,
                                 ok: !books.isEmpty,
                                 detail: books.isEmpty
-                                    ? (outcome.error?.localizedDescription ?? "0 本")
+                                    ? Self.errorText(outcome.error, fallback: "0 本")
                                     : "\(books.count) 本，首本：\(books.first?.name ?? "")",
                                 count: books.count,
                                 ms: outcome.ms,
@@ -242,7 +242,7 @@ final class BookSourceDiagnostics: ObservableObject {
             stages.append(Self.stage(key: .search,
                                 ok: !hits.isEmpty,
                                 detail: hits.isEmpty
-                                    ? (outcome.error?.localizedDescription ?? "0 条结果")
+                                    ? Self.errorText(outcome.error, fallback: "0 条结果")
                                     : "关键词「\(query)」→ \(hits.count) 条，首条：\(hits.first?.name ?? "")",
                                 count: hits.count,
                                 ms: outcome.ms,
@@ -259,7 +259,7 @@ final class BookSourceDiagnostics: ObservableObject {
                                 ok: detail != nil,
                                 detail: detail.map {
                                     "书名 \($0.name) · 作者 \($0.author.isEmpty ? "空" : $0.author) · 简介 \($0.intro.count) 字"
-                                } ?? (detailOutcome.error?.localizedDescription ?? "详情为空"),
+                                } ?? Self.errorText(detailOutcome.error, fallback: "详情为空"),
                                 count: detail?.intro.count ?? 0,
                                 ms: detailOutcome.ms,
                                 reason: Self.classify(detailOutcome.error)))
@@ -288,7 +288,7 @@ final class BookSourceDiagnostics: ObservableObject {
                 let ok = !text.isEmpty && quality.verdict != .fail
                 let detail: String
                 if text.isEmpty {
-                    detail = contentOutcome.error?.localizedDescription ?? "正文为空"
+                    detail = Self.errorText(contentOutcome.error, fallback: "正文为空")
                 } else {
                     detail = "\(quality.characters) 字 / \(quality.paragraphs) 段 · 质量 \(quality.score) 分"
                         + (quality.issues.isEmpty ? "" : " · " + quality.summary)
@@ -351,6 +351,15 @@ final class BookSourceDiagnostics: ObservableObject {
     // MARK: - 工具
 
     nonisolated private static var service: BookSourceService { BookSourceService.shared }
+
+    nonisolated private static func errorText(_ error: Error?, fallback: String) -> String {
+        guard let error else { return fallback }
+        if let network = error as? BookSourceNetworkError,
+           network.httpFailure != nil {
+            return network.diagnosticDescription
+        }
+        return error.localizedDescription
+    }
 
     private struct Outcome<T> {
         var value: T?
@@ -455,61 +464,7 @@ final class BookSourceDiagnostics: ObservableObject {
     /// 这一步的意义是：报告不能把站点 403、证书无效算成引擎缺陷，
     /// 也不能把引擎的选择器缺陷说成「站点结构变化」。
     nonisolated static func classify(_ error: Error?) -> String {
-        guard let error else { return "engine" }
-        if let net = error as? BookSourceNetworkError {
-            switch net {
-            case .cancelled:
-                return "cancelled"
-            case .timeout:
-                return "timeout"
-            case .httpStatus(let code):
-                if code == 403 || code == 429 { return "blocked" }
-                return "site"
-            case .emptyResponse, .decodingFailed:
-                return "site"
-            case .invalidURL:
-                return "engine"
-            case .transport(let message):
-                let lower = message.lowercased()
-                if lower.contains("certificate") || lower.contains("ssl") || lower.contains("tls") {
-                    return "certificate"
-                }
-                if lower.contains("hostname") || lower.contains("offline")
-                    || lower.contains("connection") || lower.contains("network") {
-                    return "network"
-                }
-                return "network"
-            }
-        }
-        if let service = error as? BookSourceServiceError {
-            switch service {
-            case .noExploreRule, .noSearchRule, .noContentRule:
-                return "unsupported"
-            case .unsupported, .webContextUnavailable:
-                return "unsupported"
-            case .emptyResult:
-                return "engine"
-            case .paidChapter:
-                // 付费章节不是故障：单独归类，避免被当成书源解析失败。
-                return "paid"
-            case .rateLimited:
-                // 站点限流是临时状态，单独归类便于提示「稍后重试」。
-                return "rate_limited"
-            case .loginRequired:
-                return "login_required"
-            case .ruleFailed(let message):
-                let lower = message.lowercased()
-                if lower.contains("超时") { return "timeout" }
-                if lower.contains("http 4") { return "site" }
-                if lower.contains("证书") { return "certificate" }
-                if lower.contains("网络请求失败") { return "network" }
-                return "engine"
-            }
-        }
-        let text = error.localizedDescription.lowercased()
-        if text.contains("超时") || text.contains("timed out") { return "timeout" }
-        if text.contains("certificate") { return "certificate" }
-        return "engine"
+        BookSourceFailureAttribution.classify(error)
     }
 
     // MARK: - 导出

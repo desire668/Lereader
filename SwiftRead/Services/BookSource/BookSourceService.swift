@@ -1379,12 +1379,18 @@ final class BookSourceService {
     static func isRetryableTOCFailure(_ error: Error) -> Bool {
         guard let network = error as? BookSourceNetworkError else { return true }
         switch network {
-        case .timeout, .transport, .emptyResponse:
+        case .timeout, .transport, .emptyResponse, .connectionLost,
+             .cannotConnect, .dnsFailure, .offline:
             return true
         case .invalidURL, .decodingFailed, .cancelled:
             return false
+        case .tlsFailure, .redirectFailed:
+            return false
         case .httpStatus(let code):
             return code >= 500 || code == 408 || code == 429
+        case .httpResponse(let failure):
+            return failure.statusCode >= 500 || failure.statusCode == 408
+                || failure.statusCode == 429
         }
     }
 
@@ -2066,7 +2072,10 @@ final class BookSourceService {
             charset: spec.charset ?? source.string("charset"),
             referer: referer,
             timeout: timeout,
-            retry: spec.retry
+            retry: spec.retry,
+            cookieScope: source.sourceURL,
+            // 搜索、详情、目录、正文都属于只读书源请求，允许网络层按有限策略重试 POST。
+            allowUnsafeMethodRetry: true
         )
         return applyBodyJs(spec.bodyJs, to: response, source: source, context: context)
     }
@@ -2089,7 +2098,9 @@ final class BookSourceService {
         return BookSourceResponse(data: Data(output.utf8),
                                   text: output,
                                   finalURL: response.finalURL,
-                                  statusCode: response.statusCode)
+                                  statusCode: response.statusCode,
+                                  headers: response.headers,
+                                  redirectChain: response.redirectChain)
     }
 
     private func fetchPage(url: String,
@@ -2207,7 +2218,7 @@ final class BookSourceService {
 
     // MARK: - 请求头缓存（供 JS 桥复用）
 
-    private var headerCache: [UUID: (date: Date, headers: [String: String])] = [:]
+    private var headerCache: [UUID: (date: Date, revision: Int, headers: [String: String])] = [:]
     private let headerCacheLifetime: TimeInterval = 60
     private let headerLock = NSLock()
     private var headerResolving: Set<UUID> = []
@@ -2223,8 +2234,10 @@ final class BookSourceService {
     /// 2. 检测到重入时退回原始 JSON 解析，绝不递归求值。
     func resolvedHeadersCached(for source: BookSource) -> [String: String] {
         headerLock.lock()
+        let cookieRevision = BookSourceCookieStore.shared.revision
         if let cached = headerCache[source.id],
-           Date().timeIntervalSince(cached.date) < headerCacheLifetime {
+           Date().timeIntervalSince(cached.date) < headerCacheLifetime,
+           cached.revision == cookieRevision {
             headerLock.unlock()
             return cached.headers
         }
@@ -2240,7 +2253,7 @@ final class BookSourceService {
 
         headerLock.lock()
         headerResolving.remove(source.id)
-        headerCache[source.id] = (Date(), headers)
+        headerCache[source.id] = (Date(), cookieRevision, headers)
         headerLock.unlock()
         return headers
     }

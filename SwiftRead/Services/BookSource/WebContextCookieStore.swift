@@ -61,6 +61,17 @@ enum WebContextCookieStore {
         return stored.filter { !$0.isExpired(at: now) && belongs($0, to: hosts) }
     }
 
+    /// 新网络层的书源隔离 Cookie 种子。
+    static func seed(for url: URL,
+                     source: BookSource?,
+                     store: BookSourceCookieStore,
+                     now: Date = Date()) -> [WebCookie] {
+        let hosts = hosts(for: source)
+        guard !hosts.isEmpty else { return [] }
+        let stored = store.all(scope: source?.sourceURL, now: now)
+        return stored.filter { !$0.isExpired(at: now) && belongs($0, to: hosts) }
+    }
+
     /// 页面加载后允许回灌到普通 HTTP 链路的 Cookie。
     ///
     /// 这里同时做「过期过滤」与「同源过滤」：站点把跟踪 Cookie 写在第三方域上时，
@@ -92,6 +103,17 @@ enum WebContextCookieStore {
         return WebCookieJar.store(allowed, storage: storage, now: now)
     }
 
+    /// 写入书源隔离 Cookie 存储。
+    @discardableResult
+    static func commit(_ cookies: [WebCookie],
+                       source: BookSource?,
+                       store: BookSourceCookieStore,
+                       now: Date = Date()) -> Int {
+        let allowed = syncable(cookies, source: source, now: now)
+        guard !allowed.isEmpty else { return 0 }
+        return store.store(allowed, scope: source?.sourceURL, now: now)
+    }
+
     /// 清掉本书源域的 Cookie（书源被删除 / 用户点「退出登录」时用）。
     @discardableResult
     static func forget(source: BookSource?,
@@ -106,6 +128,15 @@ enum WebContextCookieStore {
             removed += 1
         }
         return removed
+    }
+
+    @discardableResult
+    static func forget(source: BookSource?,
+                       store: BookSourceCookieStore) -> Int {
+        guard let source else { return 0 }
+        let before = store.all(scope: source.sourceURL).count
+        store.remove(scope: source.sourceURL)
+        return before
     }
 
     /// 诊断摘要：本书源域的 Cookie 数量与名字（值不输出，避免泄漏凭证）。
