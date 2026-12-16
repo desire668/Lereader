@@ -104,6 +104,17 @@ enum BookSourceMaintenance {
         result.id = existing.id
         result.importedAt = existing.importedAt
         result.enabled = existing.enabled
+        let incomingWeight = incoming.jsonObject.isEmpty
+            ? nil
+            : BookSourceWeightRules.nativeWeight(in: incoming.jsonObject)
+        if let incomingWeight {
+            result.weight = incomingWeight
+        } else if let existingWeight = BookSourceWeightRules.nativeWeight(of: existing) {
+            // 更新定义没有写 weight 时保留旧原生权重，避免更新书源把权重悄悄清零。
+            result.weight = existingWeight
+            result.rawJSON = BookSourceWeightRules.injectingNativeWeight(existingWeight,
+                                                                         into: incoming.rawJSON)
+        }
         if result.collectionName == nil || result.collectionName?.isEmpty == true {
             result.collectionName = existing.collectionName
         }
@@ -125,6 +136,10 @@ enum BookSourceMaintenance {
             if !source.group.isEmpty { object["bookSourceGroup"] = source.group }
             if !source.sourceURL.isEmpty { object["bookSourceUrl"] = source.sourceURL }
             object["enabled"] = source.enabled
+            if object["weight"] == nil,
+               let native = BookSourceWeightRules.nativeWeight(of: source) {
+                object["weight"] = native
+            }
             return object
         }
         guard !objects.isEmpty else {

@@ -164,6 +164,7 @@ final class BookSourceService {
         }
         let raw = source.exploreURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return [] }
+        let started = Date()
 
         if LegadoExplore.isScript(raw) {
             guard let code = LegadoRuleEngine.jsBody(raw) else { return [] }
@@ -171,13 +172,32 @@ final class BookSourceService {
                 let items = parseCategoryObjects(object, source: source)
                 if !items.isEmpty {
                     categoryCache[source.id] = (Date(), items)
+                    BookSourceHealthManager.shared.recordSuccess(
+                        sourceID: source.id,
+                        feature: .explore,
+                        latencyMs: healthLatency(since: started))
                     return items
                 }
             }
+            BookSourceHealthManager.shared.recordFailure(
+                sourceID: source.id,
+                feature: .explore,
+                category: .ruleMismatch)
             return []
         }
 
         let items = categories(for: source)
+        if items.isEmpty {
+            BookSourceHealthManager.shared.recordFailure(
+                sourceID: source.id,
+                feature: .explore,
+                category: .ruleMismatch)
+        } else {
+            BookSourceHealthManager.shared.recordSuccess(
+                sourceID: source.id,
+                feature: .explore,
+                latencyMs: healthLatency(since: started))
+        }
         return items
     }
 
@@ -232,6 +252,7 @@ final class BookSourceService {
         guard let spec = prepareRequest(category.url, source: source, page: page) else {
             throw BookSourceServiceError.ruleFailed("分类地址为空")
         }
+        let started = Date()
         let response: BookSourceResponse
         do {
             let context = LegadoRuleContext(source: source,
@@ -247,11 +268,31 @@ final class BookSourceService {
             response = BookSourceResponse(data: Data(), text: "",
                                           finalURL: URL(string: spec.url) ?? (URL(string: source.sourceURL) ?? URL(fileURLWithPath: "/")),
                                           statusCode: 200)
+        } catch {
+            BookSourceHealthManager.shared.record(
+                error: error,
+                sourceID: source.id,
+                feature: .explore,
+                latencyMs: healthLatency(since: started))
+            throw error
         }
-        let books = try parseBooks(response: response, rule: ruleExplore, source: source)
-        guard !books.isEmpty else { throw BookSourceServiceError.emptyResult }
-        listCache[cacheKey] = (Date(), books)
-        return books
+        do {
+            let books = try parseBooks(response: response, rule: ruleExplore, source: source)
+            guard !books.isEmpty else { throw BookSourceServiceError.emptyResult }
+            listCache[cacheKey] = (Date(), books)
+            BookSourceHealthManager.shared.recordSuccess(
+                sourceID: source.id,
+                feature: .explore,
+                latencyMs: healthLatency(since: started))
+            return books
+        } catch {
+            BookSourceHealthManager.shared.record(
+                error: error,
+                sourceID: source.id,
+                feature: .explore,
+                latencyMs: healthLatency(since: started))
+            throw error
+        }
     }
 
     // MARK: - 搜索
@@ -342,6 +383,35 @@ final class BookSourceService {
     func search(keyword: String,
                 source: BookSource,
                 page: Int = 1) async throws -> [RemoteBook] {
+        let started = Date()
+        do {
+            let books = try await performSearch(keyword: keyword, source: source, page: page)
+            let latency = healthLatency(since: started)
+            if books.isEmpty {
+                BookSourceHealthManager.shared.record(
+                    sourceID: source.id,
+                    feature: .search,
+                    outcome: .ignored(.emptyContent))
+            } else {
+                BookSourceHealthManager.shared.recordSuccess(
+                    sourceID: source.id,
+                    feature: .search,
+                    latencyMs: latency)
+            }
+            return books
+        } catch {
+            BookSourceHealthManager.shared.record(
+                error: error,
+                sourceID: source.id,
+                feature: .search,
+                latencyMs: healthLatency(since: started))
+            throw error
+        }
+    }
+
+    private func performSearch(keyword: String,
+                               source: BookSource,
+                               page: Int) async throws -> [RemoteBook] {
         let spec = try await searchRequestAsync(keyword: keyword, source: source, page: page)
 
         // 搜索规则可能整段写在 ruleSearch 里，也可能只写了分类规则；缺字段时回退到 ruleExplore。
@@ -393,23 +463,40 @@ final class BookSourceService {
                                                                 base: book.requestSpec) else {
             throw BookSourceServiceError.ruleFailed("书籍地址为空")
         }
+        let contentKind = BookContentKindDetector.detectCached(source).kind
+        let detailFeature: BookSourceFeature = contentKind == .comic ? .comicDetail : .bookInfo
+        let tocFeature: BookSourceFeature = contentKind == .comic ? .comicToc : .toc
+        let detailStarted = Date()
         let detailContext = LegadoRuleContext(
             source: source,
             baseURL: URL(string: spec.url),
             book: ["name": book.name, "author": book.author,
                    "bookUrl": book.bookURL, "origin": book.bookURL]
         )
-        let response = try await fetchPage(spec: spec,
+        let response: BookSourceResponse
+        do {
+            response = try await fetchPage(spec: spec,
                                            source: source,
                                            referer: source.sourceURL,
                                            timeout: BookSourceRuntime.shared.catalogTimeout,
                                            context: detailContext)
+        } catch {
+            BookSourceHealthManager.shared.record(
+                error: error,
+                sourceID: source.id,
+                feature: detailFeature,
+                latencyMs: healthLatency(since: detailStarted))
+            throw error
+        }
         let document = HTMLDocument.parse(response.text)
         let detailBase = resolutionBase(for: response, source: source)
         let context = LegadoRuleContext(source: source, baseURL: detailBase,
                                         book: ["name": book.name, "author": book.author,
                                                "bookUrl": book.bookURL, "origin": book.bookURL])
         let info = source.ruleDictionary("ruleBookInfo")
+        let detailRuleCount = ["name", "author", "kind", "intro", "coverUrl", "lastChapter"]
+            .filter { !(info[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .count
 
         // 详情响应可能是 JSON（APP 接口型书源），规则里的 `$.name` 直接在对象上求值，
         // 不能指望 HTML 解析器把 JSON 当成页面文本。`ruleBookInfo.init` 是阅读 3.0
@@ -424,22 +511,48 @@ final class BookSourceService {
 
         // 详情字段也可能写成 `@webjs:`（站点把书名 / 简介放在页面脚本里算）。
         // 统一走异步入口：非网页上下文规则的行为完全不变。
-        let name = await detailValueAsync(info["name"], json: jsonRoot, document: document,
-                                          context: context, fallback: book.name, book: book)
-        let author = await detailValueAsync(info["author"], json: jsonRoot, document: document,
-                                            context: context, fallback: book.author, book: book)
-        let kind = await detailValueAsync(info["kind"], json: jsonRoot, document: document,
-                                          context: context, fallback: book.kind, book: book)
-        let intro = await detailValueAsync(info["intro"], json: jsonRoot, document: document,
-                                           context: context, fallback: book.intro, book: book)
-        var coverRaw = await detailValueAsync(info["coverUrl"], json: jsonRoot, document: document,
-                                              context: context, fallback: book.coverURL, book: book)
+        let nameResult = await detailValueAsync(info["name"], json: jsonRoot, document: document,
+                                                context: context, fallback: book.name, book: book)
+        let authorResult = await detailValueAsync(info["author"], json: jsonRoot, document: document,
+                                                  context: context, fallback: book.author, book: book)
+        let kindResult = await detailValueAsync(info["kind"], json: jsonRoot, document: document,
+                                                context: context, fallback: book.kind, book: book)
+        let introResult = await detailValueAsync(info["intro"], json: jsonRoot, document: document,
+                                                 context: context, fallback: book.intro, book: book)
+        let coverResult = await detailValueAsync(info["coverUrl"], json: jsonRoot, document: document,
+                                                 context: context, fallback: book.coverURL, book: book)
+        let lastChapterResult = await detailValueAsync(info["lastChapter"], json: jsonRoot,
+                                                       document: document, context: context,
+                                                       fallback: book.lastChapter, book: book)
+        let name = nameResult.value
+        let author = authorResult.value
+        let kind = kindResult.value
+        let intro = introResult.value
+        var coverRaw = coverResult.value
         if coverRaw.isEmpty {
             // 部分书源没有配封面规则，站点一般会提供 og:image，这里做一次通用兜底。
             coverRaw = LegadoRuleEngine.value("[property=\"og:image\"]@content", in: document, context: context)
         }
-        let lastChapter = await detailValueAsync(info["lastChapter"], json: jsonRoot, document: document,
-                                                 context: context, fallback: book.lastChapter, book: book)
+        let lastChapter = lastChapterResult.value
+
+        let detailMatched = [nameResult, authorResult, kindResult, introResult,
+                             coverResult, lastChapterResult].contains { $0.matched }
+        if detailMatched {
+            BookSourceHealthManager.shared.recordSuccess(
+                sourceID: source.id,
+                feature: detailFeature,
+                latencyMs: healthLatency(since: detailStarted))
+        } else if detailRuleCount > 0 {
+            BookSourceHealthManager.shared.recordFailure(
+                sourceID: source.id,
+                feature: detailFeature,
+                category: .ruleMismatch)
+        } else {
+            BookSourceHealthManager.shared.record(
+                sourceID: source.id,
+                feature: detailFeature,
+                outcome: .ignored(.invalidConfiguration))
+        }
 
         if !includeCatalog {
             return RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
@@ -449,6 +562,7 @@ final class BookSourceService {
         }
 
         // 目录可能在本页，也可能在单独一页（ruleBookInfo.tocUrl 给出跳转地址）。
+        let tocStarted = Date()
         var tocDocument = document
         var tocBase = response.finalURL
         var tocJSON = jsonRoot
@@ -532,6 +646,43 @@ final class BookSourceService {
         // 倒序目录在「全部页合并完之后」一次性倒转，保证跨页顺序正确。
         chapters = TocMerger.finalOrder(chapters, descending: descendingTOC)
 
+        let tocLatency = healthLatency(since: tocStarted)
+        if !chapters.isEmpty {
+            BookSourceHealthManager.shared.recordSuccess(
+                sourceID: source.id,
+                feature: tocFeature,
+                latencyMs: tocLatency)
+        } else if let tocFailure {
+            BookSourceHealthManager.shared.record(
+                error: tocFailure,
+                sourceID: source.id,
+                feature: tocFeature,
+                latencyMs: tocLatency)
+        } else {
+            switch tocIssue {
+            case .noRule?, .requestNotSent?:
+                BookSourceHealthManager.shared.record(
+                    sourceID: source.id,
+                    feature: tocFeature,
+                    outcome: .ignored(.invalidConfiguration))
+            case .requestFailed?:
+                BookSourceHealthManager.shared.recordFailure(
+                    sourceID: source.id,
+                    feature: tocFeature,
+                    category: .network)
+            case .parseFailed?, .emptyList?, .fieldMapping?:
+                BookSourceHealthManager.shared.recordFailure(
+                    sourceID: source.id,
+                    feature: tocFeature,
+                    category: .ruleMismatch)
+            case .empty?, nil:
+                BookSourceHealthManager.shared.recordFailure(
+                    sourceID: source.id,
+                    feature: tocFeature,
+                    category: .emptyContent)
+            }
+        }
+
         return RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
                                 coverURL: resolve(coverRaw, base: detailBase),
                                 lastChapter: lastChapter,
@@ -552,17 +703,18 @@ final class BookSourceService {
                                   document: HTMLDocument,
                                   context: LegadoRuleContext,
                                   fallback: String,
-                                  book: RemoteBook) async -> String {
+                                  book: RemoteBook) async -> (value: String, matched: Bool) {
         guard let rule = rule?.trimmingCharacters(in: .whitespacesAndNewlines), !rule.isEmpty else {
-            return fallback
+            return (fallback, false)
         }
         guard let webRule = WebContextRule.parse(rule) else {
             let value = ruleValue(rule, json: json, document: document, context: context)
-            return value.isEmpty ? fallback : value
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed.isEmpty ? fallback : value, !trimmed.isEmpty)
         }
         guard let pageURL = WebContextPage.resolve(bookURL: book.bookURL,
                                                    sourceURL: context.source.sourceURL) else {
-            return fallback
+            return (fallback, false)
         }
         let runContext = WebContextRunContext(pageURL: pageURL,
                                               referer: context.source.sourceURL,
@@ -573,10 +725,10 @@ final class BookSourceService {
                                               scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
                                               totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20)
         guard let output = try? await WebContextService.shared.execute(rule: webRule, context: runContext) else {
-            return fallback
+            return (fallback, false)
         }
         let value = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? fallback : value
+        return (value.isEmpty ? fallback : value, !value.isEmpty)
     }
 
     /// 详情字段求值：JSON 根存在时优先按 JSONPath 走，否则按 HTML 规则。
@@ -1460,6 +1612,27 @@ final class BookSourceService {
     func content(for chapter: RemoteChapter,
                  book: RemoteBook,
                  source: BookSource) async throws -> RemoteChapterContent {
+        let started = Date()
+        do {
+            let result = try await performContent(for: chapter, book: book, source: source)
+            BookSourceHealthManager.shared.recordSuccess(
+                sourceID: source.id,
+                feature: .content,
+                latencyMs: healthLatency(since: started))
+            return result
+        } catch {
+            BookSourceHealthManager.shared.record(
+                error: error,
+                sourceID: source.id,
+                feature: .content,
+                latencyMs: healthLatency(since: started))
+            throw error
+        }
+    }
+
+    private func performContent(for chapter: RemoteChapter,
+                                book: RemoteBook,
+                                source: BookSource) async throws -> RemoteChapterContent {
         let rule = source.ruleDictionary("ruleContent")
         let contentRule = rule["content"] ?? ""
         guard !contentRule.isEmpty else { throw BookSourceServiceError.noContentRule }
@@ -2153,6 +2326,10 @@ final class BookSourceService {
     }
 
     // MARK: - 辅助
+
+    private func healthLatency(since started: Date) -> Int {
+        max(0, Int(Date().timeIntervalSince(started) * 1000))
+    }
 
     func expandPage(_ url: String, page: Int, source: BookSource) -> String {
         var result = url

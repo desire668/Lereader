@@ -17,9 +17,10 @@ enum BookCoverSearchPolicy {
     @MainActor
     static func novelSources(_ sources: [BookSource],
                              kindStore: BookSourceContentKindStore) -> [BookSource] {
-        sources.filter { source in
+        let filtered = sources.filter { source in
             BookSourceMaintenance.canSearch(source, kind: kindStore.kind(of: source))
         }
+        return BookSourceScheduler.ordered(filtered, feature: .search)
     }
 
     static func resolvedCoverURL(raw: String,

@@ -45,6 +45,7 @@ cp "$ROOT/tools/source-compat/tests/TXTIndexerTestStubs.swift" "$WORK/"
 cp "$ROOT/SwiftRead/EPUBParser/HTMLTokenizer.swift" "$WORK/"
 cp "$ROOT/SwiftRead/EPUBParser/OPFParser.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{LegadoCompat,XPathEngine,JsoupBridge,BookSourceVariableStore,BookSourceRuntime,ContentQuality,HTMLEngine,LegadoRuleEngine,LegadoJavaScriptEngine,LegadoJavaRuntime,BookSourceNetworkSupport,BookSourceNetwork,BookSourceService,BookSourceMaintenance,BookSourceParser,BookSourceStore,BookSourceDiagnosticReport,BookSourceBatchOperations,BookSourceImporter}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{BookSourceWeights,BookSourceHealth,BookSourceScheduler,BookSourceHealthProbe}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/"{BookCoverSupport,BookCoverApplicationService}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/"{ReaderPerformanceSettings,ReaderPerformanceStore}.swift "$WORK/"
 # 书籍删除隔离测试：真实模型 + LibraryStore + 路径安全层，BookFileStore 用测试替身。
@@ -67,4 +68,5 @@ cp "$ROOT/tools/source-compat/tests/BookFileStoreTestStub.swift" "$WORK/"
 cp "$ROOT/tools/source-compat/tests/UnitTests.swift" "$WORK/"
 
 swiftc -Onone -disable-sandbox -o "$WORK/tests" "$WORK"/*.swift
+export SWIFTREAD_STATE_DIR="$WORK/state"
 SRC_FIXTURES="$ROOT/tools/source-compat/fixtures" "$WORK/tests"

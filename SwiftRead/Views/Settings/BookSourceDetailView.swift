@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import Combine
 
 /// 书源详情：规则概览与原始 JSON。
 struct BookSourceDetailView: View {
@@ -14,6 +15,9 @@ struct BookSourceDetailView: View {
     @State private var showExporter = false
     @State private var exportDocument: BookSourceArchiveDocument?
     @State private var exportMessage: String?
+    @State private var isProbing = false
+    @State private var probeMessage: String?
+    @State private var stateRevision = 0
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
 
@@ -28,6 +32,7 @@ struct BookSourceDetailView: View {
     }
 
     var body: some View {
+        let _ = stateRevision
         NavigationStack {
             List {
                 Section("基本信息") {
@@ -37,6 +42,9 @@ struct BookSourceDetailView: View {
                     labeled("来源", live.collectionName.map { "集合：\($0)" } ?? "单条书源")
                     labeled("状态", live.enabled ? "已启用" : "已禁用")
                 }
+
+                weightSection
+                healthSection
 
                 Section {
                     labeled("发现分类", "\(BookSourceService.shared.categories(for: live).count) 个")
@@ -90,6 +98,12 @@ struct BookSourceDetailView: View {
             }
             .navigationTitle(live.name)
             .navigationBarTitleDisplayMode(.inline)
+            .onReceive(NotificationCenter.default.publisher(for: BookSourceHealthManager.didChangeNotification)) { _ in
+                stateRevision &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: BookSourceWeightStore.didChangeNotification)) { _ in
+                stateRevision &+= 1
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
@@ -126,6 +140,164 @@ struct BookSourceDetailView: View {
             }
         }
         .tint(accent)
+    }
+
+    // MARK: - 权重
+
+    private var weightPreference: BookSourceWeightPreference {
+        BookSourceWeightStore.shared.preference(for: live.id)
+    }
+
+    private var effectiveWeight: Int {
+        BookSourceWeightStore.shared.effectiveWeight(for: live)
+    }
+
+    private var weightModeBinding: Binding<BookSourceWeightMode> {
+        Binding(get: { weightPreference.mode },
+                set: { BookSourceWeightStore.shared.setMode($0, for: live.id) })
+    }
+
+    private var customWeightBinding: Binding<Int> {
+        Binding(get: { weightPreference.customWeight },
+                set: { BookSourceWeightStore.shared.setCustomWeight($0, for: live.id) })
+    }
+
+    private var nativeWeightText: String {
+        BookSourceWeightRules.nativeWeight(of: live).map { "\($0)" } ?? "未设置"
+    }
+
+    private var weightSection: some View {
+        Section("调度权重") {
+            labeled("书源原生权重", nativeWeightText)
+            labeled("当前有效权重", "\(effectiveWeight)")
+            Picker("权重来源", selection: weightModeBinding) {
+                ForEach(BookSourceWeightMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            if weightPreference.mode == .custom {
+                Stepper("自定义权重 \(weightPreference.customWeight)",
+                        value: customWeightBinding,
+                        in: BookSourceWeightRules.range)
+            }
+            if weightPreference.mode != .native {
+                Button("恢复默认权重") {
+                    BookSourceWeightStore.shared.reset(live.id)
+                }
+            }
+        }
+    }
+
+    // MARK: - 健康度
+
+    private var healthRecord: BookSourceHealthRecord? {
+        BookSourceHealthManager.shared.record(for: live.id)
+    }
+
+    private var currentHealth: BookSourceHealthStatus {
+        BookSourceHealthManager.shared.overallStatus(sourceID: live.id,
+                                                     enabled: live.enabled)
+    }
+
+    private var totalSuccesses: Int {
+        healthRecord?.features.values.reduce(0) { $0 + $1.successes } ?? 0
+    }
+
+    private var totalFailures: Int {
+        healthRecord?.features.values.reduce(0) { $0 + $1.failures } ?? 0
+    }
+
+    private var recentSuccesses: Int {
+        healthRecord?.features.values.reduce(0) { $0 + $1.recentSuccessCount } ?? 0
+    }
+
+    private var recentFailures: Int {
+        healthRecord?.features.values.reduce(0) { $0 + $1.recentFailureCount } ?? 0
+    }
+
+    private var lastSuccessText: String {
+        let dates = healthRecord?.features.values.compactMap(\.lastSuccessAt) ?? []
+        guard let latest = dates.max() else { return "无" }
+        return latest.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits).hour().minute())
+    }
+
+    private var lastRequestText: String {
+        let dates = healthRecord?.features.values.compactMap(\.lastRequestAt) ?? []
+        guard let latest = dates.max() else { return "无" }
+        return latest.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits).hour().minute())
+    }
+
+    private var healthSection: some View {
+        Section("健康度") {
+            labeled("当前状态", currentHealth.title)
+            labeled("累计成功 / 失败", "\(totalSuccesses) / \(totalFailures)")
+            labeled("近期成功 / 失败", "\(recentSuccesses) / \(recentFailures)")
+            labeled("最近成功", lastSuccessText)
+            labeled("最近请求", lastRequestText)
+            if let error = healthRecord?.latestError {
+                labeled("最近错误", error.title)
+            }
+            ForEach(BookSourceFeature.allCases, id: \.self) { feature in
+                let health = healthRecord?.features[feature]
+                let status = health?.status(at: Date()) ?? .unknown
+                HStack(spacing: 8) {
+                    Text(feature.title)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 72, alignment: .leading)
+                    Text(status.title)
+                        .font(.system(size: 13))
+                        .foregroundStyle(healthColor(status))
+                    Spacer(minLength: 0)
+                    Text("\(health?.successes ?? 0) / \(health?.failures ?? 0)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+            if let probeMessage {
+                labeled("检测结果", probeMessage)
+            }
+            Button {
+                probe()
+            } label: {
+                HStack(spacing: 8) {
+                    if isProbing {
+                        ProgressView().controlSize(.small)
+                    }
+                    Label("重新检测", systemImage: "waveform.path.ecg")
+                }
+            }
+            .disabled(isProbing || live.sourceURL.isEmpty)
+            Button("重置健康记录", role: .destructive) {
+                BookSourceHealthManager.shared.reset(sourceID: live.id)
+                probeMessage = nil
+            }
+            .disabled(healthRecord == nil)
+        }
+    }
+
+    private func healthColor(_ status: BookSourceHealthStatus) -> Color {
+        switch status {
+        case .healthy: return .green
+        case .degraded: return .orange
+        case .coolingDown: return .red
+        case .unknown, .disabled: return .secondary
+        }
+    }
+
+    private func probe() {
+        guard !isProbing else { return }
+        isProbing = true
+        probeMessage = nil
+        let target = live
+        Task { @MainActor in
+            let result = await BookSourceHealthProbe.probe(source: target)
+            isProbing = false
+            probeMessage = result.success
+                ? "连接正常（\(result.latencyMs) ms）"
+                : "检测失败：\(result.message)"
+        }
     }
 
     private func capabilityRow(_ title: String, _ configured: Bool) -> some View {

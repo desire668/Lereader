@@ -55,6 +55,8 @@ struct SwiftReadApp: App {
                     // 避免「刚导入 13 个、切走就杀进程」丢掉最后一批书源。
                     if phase == .background {
                         BookSourceStore.shared.flush()
+                        BookSourceWeightStore.shared.flush()
+                        BookSourceHealthManager.shared.flush()
                     }
                     // 回前台时按策略清理过期缓存。
                     // 内部有 6 小时间隔节流，不会每次切前台都全量扫描；

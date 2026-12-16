@@ -86,7 +86,42 @@ final class BookSourceImageLoader {
         lock.lock()
         inflight[key] = nil
         lock.unlock()
+        if let sourceID, !result.fromCache {
+            recordHealth(result, sourceID: sourceID)
+        }
         return result
+    }
+
+    private func recordHealth(_ result: Result, sourceID: UUID) {
+        let outcome: BookSourceHealthOutcome
+        if result.image != nil {
+            outcome = .success(latencyMs: 0)
+        } else if let failure = result.failure {
+            switch failure {
+            case .timeout:
+                outcome = .failure(.timeout)
+            case .transport:
+                outcome = .failure(.network)
+            case .antiLeech:
+                outcome = .failure(.ruleMismatch)
+            case .decode:
+                outcome = .failure(.emptyContent)
+            case .http:
+                let category = BookSourceHealthClassifier.category(forStatusCode: result.statusCode)
+                if category == .unknown {
+                    outcome = .failure(.http4xx)
+                } else {
+                    outcome = category.isNeutral ? .ignored(category) : .failure(category)
+                }
+            case .emptyURL, .badURL:
+                outcome = .ignored(.invalidConfiguration)
+            }
+        } else {
+            outcome = .failure(.unknown)
+        }
+        BookSourceHealthManager.shared.record(sourceID: sourceID,
+                                              feature: .image,
+                                              outcome: outcome)
     }
 
     func clearMemory() { memory.removeAllObjects() }

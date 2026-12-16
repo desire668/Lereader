@@ -48,6 +48,15 @@ struct ComicContentService {
     func content(for chapter: RemoteChapter,
                  book: RemoteBook,
                  source: BookSource) async -> ComicContentResult {
+        let started = Date()
+        let result = await performContent(for: chapter, book: book, source: source)
+        recordHealth(result, source: source, started: started)
+        return result
+    }
+
+    private func performContent(for chapter: RemoteChapter,
+                                book: RemoteBook,
+                                source: BookSource) async -> ComicContentResult {
         // 稳定键只要求「同一本书 / 同一章得到同一个键」，不对地址形态做任何假设。
         let comicKey = ComicSourceKind.stableComicKey(bookURL: book.bookURL)
         let chapterKey = ComicSourceKind.stableChapterKey(chapter)
@@ -152,6 +161,35 @@ struct ComicContentService {
                                                               imageURLs: images,
                                                               isLocked: locked,
                                                               lockedNotice: notice))
+    }
+
+    private func recordHealth(_ result: ComicContentResult,
+                              source: BookSource,
+                              started: Date) {
+        let latency = max(0, Int(Date().timeIntervalSince(started) * 1000))
+        let outcome: BookSourceHealthOutcome
+        if let error = result.error {
+            switch error {
+            case .locked:
+                outcome = .ignored(.authentication)
+            case .chapterNotFound:
+                outcome = .ignored(.emptyContent)
+            case .requestFailed(let detail):
+                outcome = BookSourceHealthClassifier.outcome(forMessage: detail,
+                                                             feature: .comicContent)
+            case .missingComicId, .missingChapterId:
+                outcome = .failure(.ruleMismatch)
+            case .invalidResponse, .emptyImageList:
+                outcome = .failure(.emptyContent)
+            }
+        } else if result.content?.isLocked == true {
+            outcome = .ignored(.authentication)
+        } else {
+            outcome = .success(latencyMs: latency)
+        }
+        BookSourceHealthManager.shared.record(sourceID: source.id,
+                                              feature: .comicContent,
+                                              outcome: outcome)
     }
 
     // MARK: - 规则求值

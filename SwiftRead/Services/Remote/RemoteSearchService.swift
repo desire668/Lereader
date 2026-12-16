@@ -168,12 +168,17 @@ enum MultiSourceSearchEngine {
                     sources: [BookSource],
                     limitPerSource: Int = 30,
                     maxConcurrent: Int = 4,
+                    orderByScheduler: Bool = true,
                     searcher: @escaping Searcher,
                     onSourceFinished: (@Sendable (RemoteSearchSourceResult) async -> Void)? = nil) async -> MultiSourceSearchSummary {
         var summary = MultiSourceSearchSummary()
-        let candidates = candidates(from: sources)
+        let filtered = candidates(from: sources)
+        let candidates = orderByScheduler
+            ? BookSourceScheduler.ordered(filtered, feature: .search)
+            : filtered
         summary.total = candidates.count
         guard !candidates.isEmpty else { return summary }
+        let order = Dictionary(uniqueKeysWithValues: candidates.enumerated().map { ($1.id, $0) })
 
         let limit = max(1, limitPerSource)
         let width = max(1, maxConcurrent)
@@ -244,7 +249,9 @@ enum MultiSourceSearchEngine {
             }
         }
 
-        summary.results.sort { $0.sourceName.localizedStandardCompare($1.sourceName) == .orderedAscending }
+        summary.results.sort {
+            (order[$0.sourceID] ?? Int.max) < (order[$1.sourceID] ?? Int.max)
+        }
         return summary
     }
 

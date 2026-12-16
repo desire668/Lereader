@@ -134,9 +134,10 @@ final class GlobalSearchViewModel: ObservableObject {
         phase = .searching
         kindMap = SourceKindMap(sources: candidates)
 
-        // 置顶类型优先下发：引擎按数组顺序分配并发位，置顶类型的书源先发请求、先返回。
+        // 调度器先按健康度 / 权重排序，再叠加置顶类型优先下发。
         // 未置顶的书源仍在同一个候选列表里，随后补齐 —— 不做任何过滤。
-        let dispatch = SearchPriority.ordered(candidates, pinned: settings.pinnedSourceTypes)
+        let scheduled = BookSourceScheduler.ordered(candidates, feature: .search)
+        let dispatch = SearchPriority.ordered(scheduled, pinned: settings.pinnedSourceTypes)
 
         task = Task { [weak self] in
             let summary = await MultiSourceSearchEngine.run(
@@ -144,6 +145,7 @@ final class GlobalSearchViewModel: ObservableObject {
                 sources: dispatch,
                 limitPerSource: 30,
                 maxConcurrent: maxConcurrent(),
+                orderByScheduler: false,
                 searcher: searcher,
                 onSourceFinished: { [weak self] result in
                     await MainActor.run {

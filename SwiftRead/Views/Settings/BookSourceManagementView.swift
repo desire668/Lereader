@@ -1,6 +1,25 @@
 import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
+import Combine
+
+enum BookSourceSortMode: String, CaseIterable, Identifiable {
+    case smart
+    case weight
+    case name
+    case health
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .smart: return "智能排序"
+        case .weight: return "按权重排序"
+        case .name: return "按名称排序"
+        case .health: return "按健康状态排序"
+        }
+    }
+}
 
 /// 书源管理：列表、搜索、启用禁用、编辑、删除、导入与导出。
 ///
@@ -18,6 +37,8 @@ struct BookSourceManagementView: View {
     @State private var showFileImporter = false
     @State private var showURLInput = false
     @State private var urlText = ""
+    @AppStorage("booksource.management.sort") private var sortModeRaw = BookSourceSortMode.smart.rawValue
+    @State private var stateRevision = 0
     @State private var detailSource: BookSource?
     @State private var editingSource: BookSource?
     @State private var deleteTarget: BookSource?
@@ -36,13 +57,47 @@ struct BookSourceManagementView: View {
     @State private var showDetectSummary = false
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
+    private var sortMode: BookSourceSortMode {
+        BookSourceSortMode(rawValue: sortModeRaw) ?? .smart
+    }
 
     private var filtered: [BookSource] {
-        guard !searchText.isEmpty else { return store.sources }
-        return store.sources.filter {
-            $0.name.localizedCaseInsensitiveContains(searchText)
-                || $0.sourceURL.localizedCaseInsensitiveContains(searchText)
-                || $0.group.localizedCaseInsensitiveContains(searchText)
+        _ = stateRevision
+        let base: [BookSource]
+        if searchText.isEmpty {
+            base = store.sources
+        } else {
+            base = store.sources.filter {
+                $0.name.localizedCaseInsensitiveContains(searchText)
+                    || $0.sourceURL.localizedCaseInsensitiveContains(searchText)
+                    || $0.group.localizedCaseInsensitiveContains(searchText)
+            }
+        }
+        switch sortMode {
+        case .smart:
+            return BookSourceScheduler.orderedForManagement(base, feature: nil)
+        case .weight:
+            return base.sorted { lhs, rhs in
+                let lw = effectiveWeight(for: lhs)
+                let rw = effectiveWeight(for: rhs)
+                if lw != rw { return lw > rw }
+                let lh = overallHealth(for: lhs).scheduleRank
+                let rh = overallHealth(for: rhs).scheduleRank
+                if lh != rh { return lh < rh }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        case .name:
+            return base.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .health:
+            return base.sorted { lhs, rhs in
+                let lh = overallHealth(for: lhs).scheduleRank
+                let rh = overallHealth(for: rhs).scheduleRank
+                if lh != rh { return lh < rh }
+                let lw = effectiveWeight(for: lhs)
+                let rw = effectiveWeight(for: rhs)
+                if lw != rw { return lw > rw }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
         }
     }
 
@@ -119,6 +174,12 @@ struct BookSourceManagementView: View {
             // 书源集合发生变化（导入覆盖、外部删除）后，清掉已不存在的选中状态。
             selectedIDs = BookSourceBatchOperations.prunedSelection(current: selectedIDs,
                                                                     existingIDs: Set(newValue.map(\.id)))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: BookSourceHealthManager.didChangeNotification)) { _ in
+            stateRevision &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: BookSourceWeightStore.didChangeNotification)) { _ in
+            stateRevision &+= 1
         }
         .toolbar { toolbarContent }
         .safeAreaInset(edge: .bottom) {
@@ -215,6 +276,18 @@ struct BookSourceManagementView: View {
                     .disabled(filtered.isEmpty)
             }
         } else {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Picker("排序方式", selection: $sortModeRaw) {
+                        ForEach(BookSourceSortMode.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+                .accessibilityLabel("排序方式")
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
@@ -444,9 +517,19 @@ struct BookSourceManagementView: View {
                         .truncationMode(.middle)
                 }
 
+                HStack(spacing: 6) {
+                    tag(weightTagText(for: source), color: .secondary)
+                    tag("有效 \(effectiveWeight(for: source))", color: accent)
+                    tag(overallHealth(for: source).title, color: healthColor(for: source))
+                }
+
                 Text(statusText(for: source))
                     .font(.system(size: 11))
                     .foregroundStyle(source.enabled ? accent : Color.secondary)
+
+                Text(lastSuccessText(for: source))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
 
             Spacer(minLength: 4)
@@ -515,6 +598,10 @@ struct BookSourceManagementView: View {
                 Text(source.enabled ? "已启用" : "已禁用")
                     .font(.system(size: 11))
                     .foregroundStyle(source.enabled ? accent : Color.secondary)
+
+                Text("权重 \(effectiveWeight(for: source)) · \(overallHealth(for: source).title)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
 
             Spacer(minLength: 4)
@@ -533,6 +620,40 @@ struct BookSourceManagementView: View {
         if capabilities.canSearch { parts.append("可搜索") }
         if parts.count == 1 { parts.append("未配置发现与搜索规则") }
         return parts.joined(separator: " · ")
+    }
+
+    private func effectiveWeight(for source: BookSource) -> Int {
+        BookSourceWeightStore.shared.effectiveWeight(for: source)
+    }
+
+    private func weightTagText(for source: BookSource) -> String {
+        if let native = BookSourceWeightRules.nativeWeight(of: source) {
+            return "原生 \(native)"
+        }
+        return "原生 —"
+    }
+
+    private func overallHealth(for source: BookSource) -> BookSourceHealthStatus {
+        BookSourceHealthManager.shared.overallStatus(sourceID: source.id,
+                                                     enabled: source.enabled)
+    }
+
+    private func healthColor(for source: BookSource) -> Color {
+        switch overallHealth(for: source) {
+        case .healthy: return .green
+        case .degraded: return .orange
+        case .coolingDown: return .red
+        case .unknown: return .secondary
+        case .disabled: return .secondary
+        }
+    }
+
+    private func lastSuccessText(for source: BookSource) -> String {
+        let dates = BookSourceHealthManager.shared.record(for: source.id)?
+            .features.values.compactMap(\.lastSuccessAt) ?? []
+        guard let latest = dates.max() else { return "最近成功 无" }
+        return "最近成功 " + latest.formatted(.dateTime.month(.twoDigits)
+            .day(.twoDigits).hour().minute())
     }
 
     private func tag(_ text: String, color: Color) -> some View {

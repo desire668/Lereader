@@ -162,7 +162,7 @@ final class BookSourceImporter: ObservableObject {
                        searchURL: sourceField(item.rawJSON, "searchUrl"),
                        header: sourceField(item.rawJSON, "header"),
                        comment: sourceField(item.rawJSON, "bookSourceComment"),
-                       weight: 0,
+                       weight: BookSourceWeightRules.nativeWeight(inJSON: item.rawJSON) ?? 0,
                        lastUpdateTime: 0,
                        importedAt: Date(),
                        collectionName: preview.kind == .collection ? preview.collectionName : nil,

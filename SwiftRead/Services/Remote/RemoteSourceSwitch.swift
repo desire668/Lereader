@@ -125,9 +125,9 @@ struct RemoteSourceSwitchPlan: Sendable {
 enum RemoteSourceSwitchService {
     /// 可选的目标书源：已启用、文本书源、有搜索规则、且不是当前来源。
     static func candidateSources(all: [BookSource], excludingSourceURL: String) -> [BookSource] {
-        all.filter { BookSourceMaintenance.canSearch($0) }
+        let filtered = all.filter { BookSourceMaintenance.canSearch($0) }
             .filter { $0.sourceURL != excludingSourceURL }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return BookSourceScheduler.ordered(filtered, feature: .toc)
     }
 
     /// 拉取目标详情与完整目录，并计算章节匹配。**不修改原书**。

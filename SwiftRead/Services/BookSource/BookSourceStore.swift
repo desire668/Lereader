@@ -55,10 +55,14 @@ final class BookSourceStore: ObservableObject {
     /// 每次重新 filter 200 个书源 + 逐个判类型会让切页掉帧。
     private var discoverableCache: [BookSource]?
     var discoverableSources: [BookSource] {
-        if let discoverableCache { return discoverableCache }
-        let result = sources.filter { $0.enabled && $0.supportsDiscovery && $0.hasExploreEntry }
-        discoverableCache = result
-        return result
+        let filtered: [BookSource]
+        if let discoverableCache {
+            filtered = discoverableCache
+        } else {
+            filtered = sources.filter { $0.enabled && $0.supportsDiscovery && $0.hasExploreEntry }
+            discoverableCache = filtered
+        }
+        return BookSourceScheduler.ordered(filtered, feature: .explore)
     }
 
     var discoverableCount: Int { discoverableSources.count }
@@ -221,14 +225,22 @@ final class BookSourceStore: ObservableObject {
         let removed = sources.filter { $0.id == id }
         sources.removeAll { $0.id == id }
         // 书源删掉后它的变量空间（token、动态域名等）不应继续留在磁盘上。
-        removed.forEach { BookSourceVariableStore.shared.clear(for: $0.sourceURL) }
+        removed.forEach {
+            BookSourceVariableStore.shared.clear(for: $0.sourceURL)
+            BookSourceHealthManager.shared.remove(sourceID: $0.id)
+            BookSourceWeightStore.shared.remove($0.id)
+        }
         persist()
     }
 
     func delete(ids: Set<UUID>) {
         let removed = sources.filter { ids.contains($0.id) }
         sources.removeAll { ids.contains($0.id) }
-        removed.forEach { BookSourceVariableStore.shared.clear(for: $0.sourceURL) }
+        removed.forEach {
+            BookSourceVariableStore.shared.clear(for: $0.sourceURL)
+            BookSourceHealthManager.shared.remove(sourceID: $0.id)
+            BookSourceWeightStore.shared.remove($0.id)
+        }
         persist()
     }
 

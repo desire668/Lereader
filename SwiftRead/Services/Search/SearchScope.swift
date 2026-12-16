@@ -56,7 +56,9 @@ enum SearchScopeResolver {
         switch scope {
         case .allEnabled:
             // 复用 M15-B 的候选筛选：停用、非文本、没有搜索规则的都不参与。
-            let candidates = MultiSourceSearchEngine.candidates(from: all)
+            let candidates = BookSourceScheduler.ordered(
+                MultiSourceSearchEngine.candidates(from: all),
+                feature: .search)
             return SearchScopeResolution(sources: candidates,
                                          issue: candidates.isEmpty ? .noSources : nil)
 
