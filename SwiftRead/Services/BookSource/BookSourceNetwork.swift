@@ -141,6 +141,7 @@ final class BookSourceNetwork {
                allowChallengeRetry: Bool = true,
                retry: Int? = nil,
                cookieScope: String? = nil,
+               sourceName: String? = nil,
                allowUnsafeMethodRetry: Bool = false) async throws -> BookSourceResponse {
         try await performFetch(urlString: urlString,
                                method: method,
@@ -153,6 +154,7 @@ final class BookSourceNetwork {
                                allowChallengeRetry: allowChallengeRetry,
                                retry: retry,
                                cookieScope: cookieScope,
+                               sourceName: sourceName,
                                allowUnsafeMethodRetry: allowUnsafeMethodRetry,
                                decodeText: true)
     }
@@ -166,7 +168,8 @@ final class BookSourceNetwork {
                      referer: String? = nil,
                      timeout: Int? = nil,
                      retry: Int? = nil,
-                     cookieScope: String? = nil) async throws -> BookSourceResponse {
+                     cookieScope: String? = nil,
+                     sourceName: String? = nil) async throws -> BookSourceResponse {
         try await performFetch(urlString: urlString,
                                method: method,
                                body: body,
@@ -178,6 +181,7 @@ final class BookSourceNetwork {
                                allowChallengeRetry: false,
                                retry: retry,
                                cookieScope: cookieScope,
+                               sourceName: sourceName,
                                allowUnsafeMethodRetry: false,
                                decodeText: false)
     }
@@ -193,6 +197,7 @@ final class BookSourceNetwork {
                               allowChallengeRetry: Bool,
                               retry: Int?,
                               cookieScope: String?,
+                              sourceName: String?,
                               allowUnsafeMethodRetry: Bool,
                               decodeText: Bool) async throws -> BookSourceResponse {
         if decodeText, let local = Self.decodeDataURL(urlString) {
@@ -219,6 +224,7 @@ final class BookSourceNetwork {
                                                    timeout: timeout,
                                                    allowChallengeRetry: allowChallengeRetry,
                                                    cookieScope: cookieScope,
+                                                   sourceName: sourceName,
                                                    decodeText: decodeText)
                 logCompletion(source: cookieScope, url: response.finalURL,
                               method: normalizedMethod, started: started,
@@ -262,8 +268,22 @@ final class BookSourceNetwork {
                            timeout: Int?,
                            allowChallengeRetry: Bool,
                            cookieScope: String?,
+                           sourceName: String?,
                            decodeText: Bool) async throws -> BookSourceResponse {
+        let started = Date()
         guard let url = Self.makeURL(urlString) else {
+            let invalid = NSError(
+                domain: NSURLErrorDomain,
+                code: NSURLErrorBadURL,
+                userInfo: [NSLocalizedDescriptionKey: "无效的地址"])
+            logDiagnostic(BookSourceNetworkErrorMapper.diagnostic(
+                for: invalid,
+                sourceName: sourceName,
+                sourceURL: cookieScope,
+                requestURL: urlString,
+                method: method,
+                channel: .urlSession,
+                durationMs: Self.elapsedMilliseconds(since: started)))
             throw BookSourceNetworkError.invalidURL(urlString)
         }
         let httpMethod = method == "POST" ? "POST" : "GET"
@@ -379,7 +399,8 @@ final class BookSourceNetwork {
                                                bodyData: bodyData, headers: headers,
                                                charset: charset, referer: referer,
                                                timeout: timeout, allowChallengeRetry: false,
-                                               cookieScope: cookieScope, decodeText: decodeText)
+                                               cookieScope: cookieScope, sourceName: sourceName,
+                                               decodeText: decodeText)
                 }
 
                 return BookSourceResponse(data: data, text: text, finalURL: finalURL,
@@ -390,10 +411,41 @@ final class BookSourceNetwork {
         } catch let error as BookSourceNetworkError {
             throw error
         } catch is CancellationError {
+            let cancelled = NSError(
+                domain: NSURLErrorDomain,
+                code: NSURLErrorCancelled,
+                userInfo: [NSLocalizedDescriptionKey: "请求已取消"])
+            logDiagnostic(BookSourceNetworkErrorMapper.diagnostic(
+                for: cancelled,
+                sourceName: sourceName,
+                sourceURL: cookieScope,
+                requestURL: urlString,
+                method: method,
+                channel: .urlSession,
+                durationMs: Self.elapsedMilliseconds(since: started),
+                redirectChain: redirectChain))
             throw BookSourceNetworkError.cancelled
         } catch let error as URLError {
+            logDiagnostic(BookSourceNetworkErrorMapper.diagnostic(
+                for: error,
+                sourceName: sourceName,
+                sourceURL: cookieScope,
+                requestURL: urlString,
+                method: method,
+                channel: .urlSession,
+                durationMs: Self.elapsedMilliseconds(since: started),
+                redirectChain: redirectChain))
             throw BookSourceNetworkErrorMapper.map(error)
         } catch {
+            logDiagnostic(BookSourceNetworkErrorMapper.diagnostic(
+                for: error,
+                sourceName: sourceName,
+                sourceURL: cookieScope,
+                requestURL: urlString,
+                method: method,
+                channel: .urlSession,
+                durationMs: Self.elapsedMilliseconds(since: started),
+                redirectChain: redirectChain))
             throw BookSourceNetworkError.transport(error.localizedDescription)
         }
     }
@@ -503,17 +555,17 @@ final class BookSourceNetwork {
         logger.debug("[BookSourceRequest] source=\(safeSource, privacy: .public) requestURL=\(Self.logSafeURL(url), privacy: .public) method=\(method, privacy: .public) durationMs=\(duration, privacy: .public) status=\(status, privacy: .public) redirects=\(redirects, privacy: .public) cookieScope=\(source == nil ? "none" : "isolated", privacy: .public) retry=\(retries, privacy: .public) error=\(category, privacy: .public) result=\(result, privacy: .public)")
     }
 
+    private func logDiagnostic(_ diagnostic: BookSourceNetworkDiagnostic) {
+        logger.error("[BookSourceRequest] \(diagnostic.logSummary, privacy: .public)")
+    }
+
+    private static func elapsedMilliseconds(since started: Date) -> Int {
+        max(0, Int(Date().timeIntervalSince(started) * 1000))
+    }
+
     private static func logSafeURL(_ url: URL?) -> String {
         guard let url else { return "-" }
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return "-"
-        }
-        components.user = nil
-        components.password = nil
-        if let items = components.queryItems {
-            components.queryItems = items.map { URLQueryItem(name: $0.name, value: "<redacted>") }
-        }
-        return components.string ?? "-"
+        return BookSourceURLSanitizer.safe(url)
     }
 
     private static func errorCategory(_ error: BookSourceNetworkError) -> String {
@@ -621,6 +673,7 @@ final class BookSourceNetwork {
                            referer: String? = nil,
                            retry: Int? = nil,
                            cookieScope: String? = nil,
+                           sourceName: String? = nil,
                            allowUnsafeMethodRetry: Bool = false) throws -> BookSourceResponse {
         let box = BookSourceSyncResultBox()
         let semaphore = DispatchSemaphore(value: 0)
@@ -635,6 +688,7 @@ final class BookSourceNetwork {
                                                                         referer: referer,
                                                                         retry: retry,
                                                                         cookieScope: cookieScope,
+                                                                        sourceName: sourceName,
                                                                         allowUnsafeMethodRetry: allowUnsafeMethodRetry)
                 box.store(.success(response))
             } catch {
@@ -821,9 +875,13 @@ final class BookSourceNetwork {
             }
             return url
         }
-        if let url = URL(string: trimmed), url.scheme != nil { return url }
+        if let url = URL(string: trimmed), url.scheme != nil {
+            return BookSourceURLValidator.validated(url)
+        }
         let unescaped = unescapeMarkdown(trimmed)
-        if unescaped != trimmed, let url = URL(string: unescaped), url.scheme != nil { return url }
+        if unescaped != trimmed, let url = URL(string: unescaped), url.scheme != nil {
+            return BookSourceURLValidator.validated(url)
+        }
         // 没有 scheme 时按相对地址补全，交由调用方拼接。
         return nil
     }
@@ -853,9 +911,17 @@ final class BookSourceNetwork {
 
     static func resolve(_ path: String, base: URL) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") { return trimmed }
-        if trimmed.hasPrefix("//") { return (base.scheme ?? "https") + ":" + trimmed }
-        return URL(string: trimmed, relativeTo: base)?.absoluteString ?? trimmed
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.lowercased().hasPrefix("data:") {
+            return makeURL(trimmed)?.absoluteString ?? ""
+        }
+        if let absolute = makeURL(trimmed) { return absolute.absoluteString }
+        if trimmed.hasPrefix("//") {
+            let scheme = base.scheme ?? "https"
+            return makeURL(scheme + ":" + trimmed)?.absoluteString ?? ""
+        }
+        return URL(string: trimmed, relativeTo: base)
+            .flatMap(BookSourceURLValidator.validated)?.absoluteString ?? ""
     }
 
     static func decode(_ data: Data, charset: String?, response: URLResponse?) -> String {

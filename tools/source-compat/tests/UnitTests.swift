@@ -657,6 +657,204 @@ struct UnitTests {
         }
     }
 
+    static func runM19NetTests() async {
+        print("\n—— M19-NET 通用网络兼容 ——")
+
+        let baseSource = BookSource(
+            id: UUID(), name: "通用示例源", group: "",
+            sourceURL: "https://www.example.com", type: 0,
+            enabled: true, enabledExplore: true,
+            exploreURL: "", searchURL: "", header: "", comment: "",
+            weight: 0, lastUpdateTime: 0, importedAt: Date(),
+            collectionName: nil, rawJSON: Data("{}".utf8))
+
+        // 1) 阅读 3.0 分类分组：显式空 url 只作分隔，不能回退成书源首页。
+        let jsonCategories = LegadoExplore.categories(
+            from: #"[{"title":"分组","url":""},{"title":"分类","url":"/list/{{page}}"}]"#,
+            source: baseSource)
+        check("M19 空 URL 分组保留为空", jsonCategories.first?.url ?? "nil", "")
+        check("M19 真实分类地址保留", jsonCategories.last?.url ?? "", "/list/{{page}}")
+
+        let jsSource = BookSource(
+            id: UUID(), name: "JS分类源", group: "",
+            sourceURL: "https://www.example.com", type: 0,
+            enabled: true, enabledExplore: true,
+            exploreURL: #"@js:[{"title":"分组","url":""},{"title":"分类","url":"/list"}]"#,
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: Data("{}".utf8))
+        let jsCategories = await BookSourceService.shared.categoriesAsync(for: jsSource)
+        check("M19 JS 分类空 URL 分组保留", jsCategories.first?.url ?? "nil", "")
+        check("M19 JS 分类真实地址保留", jsCategories.last?.url ?? "", "/list")
+
+        actor M19CallCounter {
+            private var calls = 0
+            func note() { calls += 1 }
+            var count: Int { calls }
+        }
+
+        let counter = M19CallCounter()
+        let browseSource = BookSource(
+            id: UUID(), name: "发现页测试源", group: "",
+            sourceURL: "https://www.example.com", type: 0,
+            enabled: true, enabledExplore: true,
+            exploreURL: "", searchURL: "", header: "", comment: "",
+            weight: 0, lastUpdateTime: 0, importedAt: Date(),
+            collectionName: nil, rawJSON: Data("{}".utf8))
+        let browseVM = await MainActor.run {
+            SourceBrowseViewModel(
+                source: browseSource,
+                defaults: UserDefaults(suiteName: "M19-browse-\(UUID().uuidString)")!,
+                categoriesLoader: { _ in
+                    [BookSourceCategory(name: "分组", url: ""),
+                     BookSourceCategory(name: "分类", url: "https://www.example.com/list")]
+                },
+                booksLoader: { _, _, _, _ in
+                    await counter.note()
+                    return [RemoteBook(sourceID: browseSource.id, name: "示例书", author: "作者",
+                                       kind: "", intro: "", coverURL: "",
+                                       bookURL: "https://www.example.com/book/1",
+                                       lastChapter: "")]
+                })
+        }
+        await browseVM.start()
+        let pickedCategory = await browseVM.selectedCategory?.name ?? "nil"
+        check("M19 跳过分组标题选择真实分类", pickedCategory, "分类")
+        let browseCalls = await counter.count
+        check("M19 仅真实分类触发列表请求", "\(browseCalls)", "1")
+
+        let groupOnlyCounter = M19CallCounter()
+        let groupOnlyVM = await MainActor.run {
+            SourceBrowseViewModel(
+                source: browseSource,
+                defaults: UserDefaults(suiteName: "M19-group-\(UUID().uuidString)")!,
+                categoriesLoader: { _ in [BookSourceCategory(name: "分组", url: "")] },
+                booksLoader: { _, _, _, _ in
+                    await groupOnlyCounter.note()
+                    return []
+                })
+        }
+        await groupOnlyVM.start()
+        let groupOnlyCalls = await groupOnlyCounter.count
+        check("M19 只有分组标题时不发请求", "\(groupOnlyCalls)", "0")
+        let groupOnlySelected = await groupOnlyVM.selectedCategory?.name ?? "nil"
+        check("M19 只有分组标题时无选中分类", groupOnlySelected, "nil")
+
+        // 2) 严格主机名校验：畸形备注不能再变成“合法”IDNA 域名。
+        check("M19 畸形主机名被拒绝",
+              BookSourceNetwork.makeURL("https://www.example.com（自编+修复）") == nil ? "nil" : "ok",
+              "nil")
+        check("M19 合法 HTTPS 保留",
+              BookSourceNetwork.makeURL("https://www.example.com/a?b=1")?.absoluteString ?? "",
+              "https://www.example.com/a?b=1")
+        check("M19 合法 IDN 域名保留",
+              BookSourceNetwork.makeURL("https://例子.测试/") != nil ? "ok" : "nil", "ok")
+        check("M19 合法 IPv6 地址保留",
+              BookSourceNetwork.makeURL("https://[2001:db8::1]/") != nil ? "ok" : "nil", "ok")
+        check("M19 合法 IPv4 地址保留",
+              BookSourceNetwork.makeURL("https://192.0.2.1/") != nil ? "ok" : "nil", "ok")
+        check("M19 非法 IPv4 地址被拒绝",
+              BookSourceNetwork.makeURL("https://999.1.1.1/") == nil ? "nil" : "ok", "nil")
+        check("M19 缺少主机名的 HTTPS 被拒绝",
+              BookSourceNetwork.makeURL("https:///path") == nil ? "nil" : "ok", "nil")
+
+        let malformedSource = BookSource(
+            id: UUID(), name: "畸形地址源", group: "",
+            sourceURL: "https://www.example.com（备注）", type: 0,
+            enabled: true, enabledExplore: true,
+            exploreURL: "", searchURL: "", header: "", comment: "",
+            weight: 0, lastUpdateTime: 0, importedAt: Date(),
+            collectionName: nil, rawJSON: Data("{}".utf8))
+        check("M19 畸形书源地址不能作为请求基址",
+              BookSourceService.shared.prepareRequest("/book/1", source: malformedSource) == nil
+                ? "nil" : "ok",
+              "nil")
+        let prepared = BookSourceService.shared.prepareRequest("/book/1", source: baseSource)
+        check("M19 合法书源地址支持相对解析",
+              prepared?.url ?? "", "https://www.example.com/book/1")
+
+        // 3) 结构化诊断：保留 NSError 细节，区分 TLS / 证书 / DNS / 超时，且日志脱敏。
+        let tlsError = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorSecureConnectionFailed,
+            userInfo: [
+                NSLocalizedDescriptionKey: "A TLS error caused the secure connection to fail.",
+                NSURLErrorFailingURLStringErrorKey: "https://www.example.com/?token=SECRET"
+            ])
+        let tlsDiag = BookSourceNetworkErrorMapper.diagnostic(
+            for: tlsError,
+            sourceName: "通用示例源",
+            sourceURL: "https://www.example.com（备注）",
+            requestURL: "https://www.example.com/?token=SECRET",
+            method: "GET",
+            channel: .urlSession,
+            durationMs: 12)
+        check("M19 诊断保留 NSError domain", tlsDiag.errorDomain ?? "", NSURLErrorDomain)
+        check("M19 诊断保留 NSError code", "\(tlsDiag.errorCode ?? 0)", "-1200")
+        check("M19 诊断 TLS 握手未完成",
+              "\(tlsDiag.tlsHandshakeCompleted ?? true)", "false")
+        check("M19 -1200 不误判为证书验证失败",
+              "\(tlsDiag.isCertificateFailure)", "false")
+        check("M19 TLS 诊断阶段", tlsDiag.failureStage, "tls")
+        check("M19 TLS 诊断不伪造 HTTP 状态",
+              tlsDiag.httpStatus == nil ? "nil" : "\(tlsDiag.httpStatus ?? 0)", "nil")
+        check("M19 诊断日志不泄露令牌",
+              tlsDiag.logSummary.contains("SECRET") ? "leak" : "safe", "safe")
+
+        let cfError = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorSecureConnectionFailed,
+            userInfo: [
+                NSLocalizedDescriptionKey: "TLS failed",
+                "_kCFStreamErrorDomainKey": 3,
+                "_kCFStreamErrorCodeKey": -9816
+            ])
+        let cfDiag = BookSourceNetworkErrorMapper.diagnostic(
+            for: cfError,
+            requestURL: "https://www.example.com/",
+            method: "GET")
+        check("M19 诊断保留 CFStream 底层错误",
+              (cfDiag.underlyingError ?? "").contains("-9816") ? "ok" : "missing", "ok")
+
+        let dnsDiag = BookSourceNetworkErrorMapper.diagnostic(
+            for: NSError(domain: NSURLErrorDomain, code: NSURLErrorDNSLookupFailed),
+            requestURL: "https://www.example.com/",
+            method: "GET")
+        check("M19 DNS 诊断标志", "\(dnsDiag.isDNSFailure)", "true")
+        check("M19 DNS 诊断阶段", dnsDiag.failureStage, "dns")
+
+        let timeoutDiag = BookSourceNetworkErrorMapper.diagnostic(
+            for: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut),
+            requestURL: "https://www.example.com/",
+            method: "GET")
+        check("M19 超时诊断标志", "\(timeoutDiag.isTimeout)", "true")
+
+        let certDiag = BookSourceNetworkErrorMapper.diagnostic(
+            for: NSError(domain: NSURLErrorDomain,
+                         code: NSURLErrorServerCertificateUntrusted),
+            requestURL: "https://www.example.com/",
+            method: "GET")
+        check("M19 证书错误独立标志", "\(certDiag.isCertificateFailure)", "true")
+        check("M19 证书错误 TLS 阶段", certDiag.failureStage, "tls")
+
+        let navDiag = BookSourceNetworkErrorMapper.diagnostic(
+            for: tlsError,
+            sourceName: "通用示例源",
+            sourceURL: "https://www.example.com",
+            requestURL: "https://www.example.com/",
+            method: "GET",
+            channel: .webView,
+            durationMs: 34,
+            finalURL: "https://www.example.com/",
+            navigationPhase: "didFailProvisionalNavigation",
+            redirectedURL: "https://m.example.com/")
+        check("M19 WebView 诊断通道", navDiag.requestChannel.rawValue, "WKWebView")
+        check("M19 WebView 诊断阶段标记",
+              navDiag.navigationPhase ?? "", "didFailProvisionalNavigation")
+        check("M19 WebView 诊断保留重定向地址",
+              navDiag.redirectedURL ?? "", "https://m.example.com/")
+    }
+
     static func main() async {
         let document = HTMLDocument.parse(html)
         let source = BookSource.placeholder
@@ -9609,6 +9807,7 @@ struct UnitTests {
         BookSourceWeightStore.shared.reset(switchHigh.id)
         BookSourceWeightStore.shared.reset(switchLow.id)
 
+        await runM19NetTests()
         await runM18NetTests()
 
         print("\n结果：\(passed) 通过，\(failed) 失败")

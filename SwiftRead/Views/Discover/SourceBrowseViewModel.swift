@@ -101,13 +101,18 @@ final class SourceBrowseViewModel: ObservableObject {
         // 分组标题（url 为空）只作分隔，不能作为请求分类。
         let requestable = loaded.filter { !$0.url.isEmpty }
         let storedName = defaults.string(forKey: categoryKey)
-        let restored = storedName.flatMap { name in loaded.first { $0.name == name } }
-        guard let category = restored ?? requestable.first ?? loaded.first else { return }
+        let restored = storedName.flatMap { name in requestable.first { $0.name == name } }
+        guard let category = restored ?? requestable.first else {
+            selectedCategory = nil
+            books = []
+            return
+        }
         await activate(category)
     }
 
     /// 分类切换：只换当前分类，不动书源。
     func select(_ category: BookSourceCategory) async {
+        guard !category.url.isEmpty else { return }
         guard !isUnavailable, selectedCategory?.name != category.name else { return }
         await activate(category)
     }

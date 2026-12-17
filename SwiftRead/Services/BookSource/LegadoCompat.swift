@@ -260,10 +260,14 @@ enum LegadoExplore {
             for element in array {
                 if let dict = element as? [String: Any] {
                     let title = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
-                    let rawURL = (dict["url"] as? String) ?? ""
                     guard !title.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-                    // url 为空/null 表示「首页 / 全部」，按阅读 3.0 语义落到书源根地址。
-                    let url = rawURL.trimmingCharacters(in: .whitespaces).isEmpty ? source.sourceURL : rawURL
+                    // 阅读 3.0 中显式空 url 是分组标题，只作分隔，不能当作书源首页请求。
+                    let url: String
+                    if let rawURL = dict["url"] as? String {
+                        url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        url = source.sourceURL
+                    }
                     items.append(BookSourceCategory(name: title, url: url))
                 } else if element is [Any] {
                     collectCategories(element, into: &items, source: source)
@@ -271,9 +275,13 @@ enum LegadoExplore {
             }
         } else if let dict = node as? [String: Any] {
             let title = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
-            let rawURL = (dict["url"] as? String) ?? ""
             if !title.isEmpty {
-                let url = rawURL.trimmingCharacters(in: .whitespaces).isEmpty ? source.sourceURL : rawURL
+                let url: String
+                if let rawURL = dict["url"] as? String {
+                    url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    url = source.sourceURL
+                }
                 items.append(BookSourceCategory(name: title, url: url))
             }
         }

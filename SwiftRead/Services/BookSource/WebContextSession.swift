@@ -1,6 +1,7 @@
 #if canImport(WebKit)
 import Foundation
 import WebKit
+import os
 
 /// 一个书源的网页上下文（一个隐藏的 WKWebView）。
 ///
@@ -124,8 +125,11 @@ final class WebContextSession {
     func loadIfNeeded(urlString: String,
                       referer: String?,
                       headers: [String: String] = [:],
+                      sourceName: String? = nil,
                       timeout: TimeInterval = 30) async throws {
-        guard let url = URL(string: urlString) else { throw WebJSError.invalidURL(urlString) }
+        guard let url = BookSourceNetwork.makeURL(urlString) else {
+            throw WebJSError.invalidURL(urlString)
+        }
         guard policy.allowsNavigation(to: url) else {
             throw WebJSError.blockedURL(urlString)
         }
@@ -136,10 +140,12 @@ final class WebContextSession {
             return
         }
         do {
-            try await performLoad(url: url, referer: referer, headers: headers, timeout: timeout)
+            try await performLoad(url: url, referer: referer, headers: headers,
+                                  sourceName: sourceName, timeout: timeout)
         } catch WebJSError.processTerminated {
             dropWebView()
-            try await performLoad(url: url, referer: referer, headers: headers, timeout: timeout)
+            try await performLoad(url: url, referer: referer, headers: headers,
+                                  sourceName: sourceName, timeout: timeout)
         }
     }
 
@@ -301,6 +307,7 @@ final class WebContextSession {
     private func performLoad(url: URL,
                              referer: String?,
                              headers: [String: String],
+                             sourceName: String?,
                              timeout: TimeInterval) async throws {
         let view = reusableWebView()
         var request = URLRequest(url: url)
@@ -318,7 +325,10 @@ final class WebContextSession {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
-        let waiter = SessionNavigationWaiter(policy: policy)
+        let waiter = SessionNavigationWaiter(policy: policy,
+                                             requestedURL: url,
+                                             sourceName: sourceName,
+                                             sourceURL: sourceKey)
         view.navigationDelegate = waiter
         view.load(request)
 
@@ -424,12 +434,25 @@ private final class AnyContinuationHolder {
 @MainActor
 private final class SessionNavigationWaiter: NSObject, WKNavigationDelegate {
     private let policy: WebContextSecurityPolicy
+    private let requestedURL: URL
+    private let sourceName: String?
+    private let sourceURL: String?
+    private let startedAt = Date()
+    private let logger = Logger(subsystem: "com.swiftread.app", category: "BookSourceWebContext")
     private var continuation: CheckedContinuation<Void, Error>?
     private var finished = false
     private var result: Result<Void, Error>?
+    private var responseStatus: Int?
+    private var redirectedURL: String?
 
-    init(policy: WebContextSecurityPolicy) {
+    init(policy: WebContextSecurityPolicy,
+         requestedURL: URL,
+         sourceName: String?,
+         sourceURL: String?) {
         self.policy = policy
+        self.requestedURL = requestedURL
+        self.sourceName = sourceName
+        self.sourceURL = sourceURL
     }
 
     func wait() async throws {
@@ -467,6 +490,10 @@ private final class SessionNavigationWaiter: NSObject, WKNavigationDelegate {
         }
         // 只校验主框架导航：iframe / 图片 / 脚本等子资源保持默认策略，否则页面会残缺。
         if navigationAction.targetFrame?.isMainFrame ?? true {
+            if url.absoluteString != requestedURL.absoluteString,
+               redirectedURL == nil {
+                redirectedURL = url.absoluteString
+            }
             guard policy.allowsNavigation(to: url) else {
                 decisionHandler(.cancel)
                 complete(.failure(WebJSError.blockedURL(url.absoluteString)))
@@ -490,12 +517,27 @@ private final class SessionNavigationWaiter: NSObject, WKNavigationDelegate {
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse {
+            responseStatus = http.statusCode
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        redirectedURL = webView.url?.absoluteString ?? redirectedURL
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         complete(.success(()))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        complete(.failure(WebJSError.navigationFailed(error.localizedDescription)))
+        completeNavigationFailure(error, webView: webView, phase: "didFail")
     }
 
     func webView(_ webView: WKWebView,
@@ -504,11 +546,34 @@ private final class SessionNavigationWaiter: NSObject, WKNavigationDelegate {
         // -999 是「被新导航取消」，属于正常替换，不当失败。
         let ns = error as NSError
         if ns.code == NSURLErrorCancelled { return }
-        complete(.failure(WebJSError.navigationFailed(error.localizedDescription)))
+        completeNavigationFailure(error, webView: webView,
+                                  phase: "didFailProvisionalNavigation")
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         complete(.failure(WebJSError.processTerminated))
+    }
+
+    private func completeNavigationFailure(_ error: Error,
+                                           webView: WKWebView,
+                                           phase: String) {
+        let diagnostic = BookSourceNetworkErrorMapper.diagnostic(
+            for: error,
+            sourceName: sourceName,
+            sourceURL: sourceURL,
+            requestURL: requestedURL.absoluteString,
+            method: "GET",
+            channel: .webView,
+            durationMs: max(0, Int(Date().timeIntervalSince(startedAt) * 1000)),
+            httpStatus: responseStatus,
+            finalURL: webView.url?.absoluteString,
+            navigationPhase: phase,
+            navigationResponseStatus: responseStatus,
+            redirectedURL: redirectedURL)
+        logger.error("[BookSourceRequest] \(diagnostic.logSummary, privacy: .public)")
+        let ns = error as NSError
+        complete(.failure(WebJSError.navigationFailed(
+            "\(ns.localizedDescription)（\(ns.domain) \(ns.code)）")))
     }
 }
 

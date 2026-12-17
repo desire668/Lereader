@@ -1,10 +1,229 @@
 import Foundation
+import os
 
 /// 一次重定向跳转。用于诊断与回归测试，不包含请求头或 Cookie 原文。
 struct BookSourceRedirectHop: Equatable, Codable, Sendable {
     let fromURL: String
     let toURL: String
     let statusCode: Int
+}
+
+/// 请求实际经过的通道。
+enum BookSourceRequestChannel: String, Codable, Sendable {
+    case urlSession = "URLSession"
+    case webView = "WKWebView"
+}
+
+/// 结构化网络诊断。只保存定位问题所需的元数据，不包含请求头、Cookie 或令牌。
+///
+/// `actualRequestURL` 保留实际请求地址；写入日志时统一经过 `BookSourceURLSanitizer`
+/// 去除 userinfo 与查询参数值，避免把签名/令牌打进普通日志。
+struct BookSourceNetworkDiagnostic: Codable, Equatable, Sendable {
+    let sourceName: String?
+    let sourceURL: String?
+    let actualRequestURL: String
+    let requestMethod: String
+    let requestChannel: BookSourceRequestChannel
+    let errorDomain: String?
+    let errorCode: Int?
+    let localizedDescription: String
+    let underlyingError: String?
+    let failingURL: String?
+    let httpStatus: Int?
+    let finalURL: String?
+    let redirectChain: [BookSourceRedirectHop]
+    let tlsHandshakeCompleted: Bool?
+    let durationMs: Int
+    let isDNSFailure: Bool
+    let isTimeout: Bool
+    let isCertificateFailure: Bool
+    let isTLSFailure: Bool
+    let failureStage: String
+    let navigationPhase: String?
+    let navigationResponseStatus: Int?
+    let redirectedURL: String?
+
+    init(sourceName: String? = nil,
+         sourceURL: String? = nil,
+         actualRequestURL: String,
+         requestMethod: String,
+         requestChannel: BookSourceRequestChannel,
+         errorDomain: String? = nil,
+         errorCode: Int? = nil,
+         localizedDescription: String = "",
+         underlyingError: String? = nil,
+         failingURL: String? = nil,
+         httpStatus: Int? = nil,
+         finalURL: String? = nil,
+         redirectChain: [BookSourceRedirectHop] = [],
+         tlsHandshakeCompleted: Bool? = nil,
+         durationMs: Int = 0,
+         isDNSFailure: Bool = false,
+         isTimeout: Bool = false,
+         isCertificateFailure: Bool = false,
+         isTLSFailure: Bool = false,
+         failureStage: String = "unknown",
+         navigationPhase: String? = nil,
+         navigationResponseStatus: Int? = nil,
+         redirectedURL: String? = nil) {
+        self.sourceName = sourceName
+        self.sourceURL = sourceURL
+        self.actualRequestURL = actualRequestURL
+        self.requestMethod = requestMethod
+        self.requestChannel = requestChannel
+        self.errorDomain = errorDomain
+        self.errorCode = errorCode
+        self.localizedDescription = localizedDescription
+        self.underlyingError = underlyingError
+        self.failingURL = failingURL
+        self.httpStatus = httpStatus
+        self.finalURL = finalURL
+        self.redirectChain = redirectChain
+        self.tlsHandshakeCompleted = tlsHandshakeCompleted
+        self.durationMs = durationMs
+        self.isDNSFailure = isDNSFailure
+        self.isTimeout = isTimeout
+        self.isCertificateFailure = isCertificateFailure
+        self.isTLSFailure = isTLSFailure
+        self.failureStage = failureStage
+        self.navigationPhase = navigationPhase
+        self.navigationResponseStatus = navigationResponseStatus
+        self.redirectedURL = redirectedURL
+    }
+
+    /// 单行日志摘要。URL 与错误信息均已脱敏，不输出 Cookie / Authorization / Token。
+    var logSummary: String {
+        var parts: [String] = [
+            "channel=\(requestChannel.rawValue)",
+            "source=\(sourceName ?? "-")",
+            "sourceURL=\(BookSourceURLSanitizer.safe(sourceURL))",
+            "requestURL=\(BookSourceURLSanitizer.safe(actualRequestURL))",
+            "method=\(requestMethod)",
+            "durationMs=\(durationMs)",
+            "stage=\(failureStage)"
+        ]
+        if let errorDomain, let errorCode {
+            parts.append("error=\(errorDomain) \(errorCode)")
+        }
+        if !localizedDescription.isEmpty {
+            parts.append("message=\(localizedDescription)")
+        }
+        if let underlyingError, !underlyingError.isEmpty {
+            parts.append("underlying=\(underlyingError)")
+        }
+        if let failingURL {
+            parts.append("failingURL=\(BookSourceURLSanitizer.safe(failingURL))")
+        }
+        if let httpStatus {
+            parts.append("http=\(httpStatus)")
+        }
+        if let finalURL {
+            parts.append("finalURL=\(BookSourceURLSanitizer.safe(finalURL))")
+        }
+        if !redirectChain.isEmpty {
+            let hops = redirectChain.map {
+                "\($0.statusCode):\(BookSourceURLSanitizer.safe($0.fromURL))->\(BookSourceURLSanitizer.safe($0.toURL))"
+            }.joined(separator: ",")
+            parts.append("redirects=\(hops)")
+        }
+        if let tlsHandshakeCompleted {
+            parts.append("tlsHandshake=\(tlsHandshakeCompleted ? "completed" : "failed")")
+        }
+        if isDNSFailure { parts.append("dnsFailure=true") }
+        if isTimeout { parts.append("timeout=true") }
+        if isCertificateFailure { parts.append("certificateFailure=true") }
+        if isTLSFailure { parts.append("tlsFailure=true") }
+        if let navigationPhase { parts.append("navigationPhase=\(navigationPhase)") }
+        if let navigationResponseStatus { parts.append("navigationResponse=\(navigationResponseStatus)") }
+        if let redirectedURL {
+            parts.append("redirectedURL=\(BookSourceURLSanitizer.safe(redirectedURL))")
+        }
+        return parts.joined(separator: " | ")
+    }
+}
+
+/// 日志 URL 脱敏：移除 userinfo，并把查询参数值替换为 `<redacted>`。
+enum BookSourceURLSanitizer {
+    static func safe(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "-" }
+        guard let url = URL(string: raw) else { return "<invalid>" }
+        return safe(url)
+    }
+
+    static func safe(_ url: URL) -> String {
+        if url.scheme?.lowercased() == "data" { return "data:<redacted>" }
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return "<invalid>"
+        }
+        components.user = nil
+        components.password = nil
+        if let items = components.queryItems {
+            components.queryItems = items.map {
+                URLQueryItem(name: $0.name, value: "<redacted>")
+            }
+        }
+        return components.string ?? "<invalid>"
+    }
+}
+
+/// 严格的主机名校验。
+///
+/// Foundation 会对主机名做 IDNA 转换，书源配置里的中文备注可能被静默编码成
+/// 含 `(` `)` `+` 的“合法”URL（例如 `example.com（备注）`），随后 URLSession
+/// 才在 TLS 阶段报 `-1200`。这里在进入网络层前拒绝这类无效主机名，让问题回到
+/// URL 解析阶段，而不是伪装成服务器证书/TLS 故障。
+enum BookSourceURLValidator {
+    static func validated(_ url: URL) -> URL? {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else { return nil }
+        if scheme == "http" || scheme == "https" {
+            guard let host = url.host, isValidHost(host) else { return nil }
+        }
+        return url
+    }
+
+    static func isValidHost(_ host: String) -> Bool {
+        guard !host.isEmpty else { return false }
+        // IPv6 字面量由 Foundation 解析时完成语法校验；URL.host 可能带也可能不带方括号。
+        if host.contains(":") {
+            let inner: String
+            if host.hasPrefix("[") && host.hasSuffix("]") {
+                inner = String(host.dropFirst().dropLast())
+            } else {
+                inner = host
+            }
+            guard !inner.isEmpty, inner.contains(":") else { return false }
+            let allowed = CharacterSet(
+                charactersIn: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:._%-")
+            return inner.unicodeScalars.allSatisfy { allowed.contains($0) }
+        }
+        var name = host
+        if name.hasSuffix(".") { name.removeLast() }
+        guard !name.isEmpty, name.utf8.count <= 253 else { return false }
+
+        // IPv4 必须四段、每段 0...255，避免 999.1.1.1 之类被当成域名继续请求。
+        if name.unicodeScalars.allSatisfy({ ($0.value >= 48 && $0.value <= 57) || $0 == "." }) {
+            let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 4 else { return false }
+            return parts.allSatisfy { part in
+                guard let value = Int(part), String(value) == String(part) else { return false }
+                return (0...255).contains(value)
+            }
+        }
+
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+        for label in labels {
+            guard !label.isEmpty, label.utf8.count <= 63 else { return false }
+            guard label.first != "-", label.last != "-" else { return false }
+            for byte in label.utf8 {
+                let isLetter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+                let isDigit = byte >= 48 && byte <= 57
+                let isHyphenOrUnderscore = byte == 45 || byte == 95
+                guard isLetter || isDigit || isHyphenOrUnderscore else { return false }
+            }
+        }
+        return true
+    }
 }
 
 /// HTTP 失败的业务分类。网络层只负责识别，不替调用方决定是否提示登录或限流。
@@ -359,6 +578,118 @@ enum BookSourceRetryPolicy {
 
 /// 网络错误映射与 403 / 429 / 5xx 诊断特征提取。
 enum BookSourceNetworkErrorMapper {
+    /// 把任意底层错误整理成结构化诊断；不修改错误分类，也不丢弃 NSError 原始信息。
+    static func diagnostic(for error: Error,
+                           sourceName: String? = nil,
+                           sourceURL: String? = nil,
+                           requestURL: String,
+                           method: String,
+                           channel: BookSourceRequestChannel = .urlSession,
+                           durationMs: Int = 0,
+                           redirectChain: [BookSourceRedirectHop] = [],
+                           httpStatus: Int? = nil,
+                           finalURL: String? = nil,
+                           navigationPhase: String? = nil,
+                           navigationResponseStatus: Int? = nil,
+                           redirectedURL: String? = nil) -> BookSourceNetworkDiagnostic {
+        let ns = error as NSError
+        let flags = failureFlags(for: ns)
+        let failingURL = (ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String)
+            ?? (ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString
+        let stage: String
+        if httpStatus != nil {
+            stage = "http"
+        } else if flags.stage != "unknown" {
+            stage = flags.stage
+        } else if navigationPhase != nil {
+            stage = "navigation"
+        } else {
+            stage = "unknown"
+        }
+        let tlsHandshakeCompleted: Bool?
+        if httpStatus != nil {
+            let target = finalURL ?? requestURL
+            tlsHandshakeCompleted = URL(string: target)?.scheme?.lowercased() == "https" ? true : nil
+        } else if flags.tls {
+            tlsHandshakeCompleted = false
+        } else {
+            tlsHandshakeCompleted = nil
+        }
+        return BookSourceNetworkDiagnostic(
+            sourceName: sourceName,
+            sourceURL: sourceURL,
+            actualRequestURL: requestURL,
+            requestMethod: method,
+            requestChannel: channel,
+            errorDomain: ns.domain,
+            errorCode: ns.code,
+            localizedDescription: ns.localizedDescription,
+            underlyingError: underlyingDescription(of: ns),
+            failingURL: failingURL,
+            httpStatus: httpStatus,
+            finalURL: finalURL,
+            redirectChain: redirectChain,
+            tlsHandshakeCompleted: tlsHandshakeCompleted,
+            durationMs: durationMs,
+            isDNSFailure: flags.dns,
+            isTimeout: flags.timeout,
+            isCertificateFailure: flags.certificate,
+            isTLSFailure: flags.tls,
+            failureStage: stage,
+            navigationPhase: navigationPhase,
+            navigationResponseStatus: navigationResponseStatus,
+            redirectedURL: redirectedURL)
+    }
+
+    private static func failureFlags(for error: NSError)
+        -> (dns: Bool, timeout: Bool, certificate: Bool, tls: Bool, stage: String) {
+        guard error.domain == NSURLErrorDomain else {
+            return (false, false, false, false, "unknown")
+        }
+        switch URLError.Code(rawValue: error.code) {
+        case .dnsLookupFailed, .cannotFindHost:
+            return (true, false, false, false, "dns")
+        case .timedOut:
+            return (false, true, false, false, "timeout")
+        case .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+             .clientCertificateRejected, .clientCertificateRequired:
+            return (false, false, true, true, "tls")
+        case .secureConnectionFailed:
+            // -1200 表示 TLS 握手失败，不一定是证书链问题；不能笼统归为证书无效。
+            return (false, false, false, true, "tls")
+        case .cancelled:
+            return (false, false, false, false, "cancelled")
+        case .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet,
+             .dataNotAllowed, .internationalRoamingOff:
+            return (false, false, false, false, "tcp")
+        case .httpTooManyRedirects, .redirectToNonExistentLocation:
+            return (false, false, false, false, "redirect")
+        case .badURL, .unsupportedURL:
+            return (false, false, false, false, "url")
+        default:
+            return (false, false, false, false, "network")
+        }
+    }
+
+    private static func underlyingDescription(of error: NSError) -> String? {
+        var parts: [String] = []
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            parts.append("\(underlying.domain) \(underlying.code): \(underlying.localizedDescription)")
+            if let nested = underlying.userInfo[NSUnderlyingErrorKey] as? NSError {
+                parts.append("\(nested.domain) \(nested.code): \(nested.localizedDescription)")
+            }
+        }
+        let streamDomain = error.userInfo["_kCFStreamErrorDomainKey"]
+        let streamCode = error.userInfo["_kCFStreamErrorCodeKey"]
+        if streamDomain != nil || streamCode != nil {
+            let domain = streamDomain.map { "\($0)" } ?? "-"
+            let code = streamCode.map { "\($0)" } ?? "-"
+            parts.append("CFStream(domain=\(domain), code=\(code))")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " <- ")
+    }
+
     static func map(_ error: URLError) -> BookSourceNetworkError {
         switch error.code {
         case .cancelled:

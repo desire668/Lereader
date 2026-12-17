@@ -214,9 +214,15 @@ final class BookSourceService {
         for item in array {
             guard let dict = item as? [String: Any] else { continue }
             let title = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
-            let rawURL = (dict["url"] as? String) ?? ""
             guard !title.isEmpty else { continue }
-            let url = rawURL.trimmingCharacters(in: .whitespaces).isEmpty ? source.sourceURL : rawURL
+            // 显式 `url: ""` 是阅读 3.0 的分组标题，只作分隔，不能回退成书源首页；
+            // 只有字段缺失/非字符串时才保留旧的首页回退语义。
+            let url: String
+            if let rawURL = dict["url"] as? String {
+                url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                url = source.sourceURL
+            }
             // 保留 {{page}} / <首页,后续页> 模板，翻页时由 prepareRequest 按页展开；
             // 在这里提前按第 1 页展开会把页码烧死，第二页就再也请求不到。
             items.append(BookSourceCategory(name: title, url: url))
@@ -249,7 +255,11 @@ final class BookSourceService {
             throw BookSourceServiceError.noExploreRule
         }
 
-        guard let spec = prepareRequest(category.url, source: source, page: page) else {
+        let categoryURL = category.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !categoryURL.isEmpty else {
+            throw BookSourceServiceError.ruleFailed("分类地址为空")
+        }
+        guard let spec = prepareRequest(categoryURL, source: source, page: page) else {
             throw BookSourceServiceError.ruleFailed("分类地址为空")
         }
         let started = Date()
@@ -1770,7 +1780,7 @@ final class BookSourceService {
         // 章节地址可能是 POST 模板：先按书源规则展开成真实地址（不联网），
         // 再交给统一页面选择：章节页 → 详情页 → 书源首页。
         let chapterURL = prepareRequest(chapter.url, source: source, base: chapter.requestSpec)?.url
-            ?? resolve(chapter.url, base: URL(string: source.sourceURL))
+            ?? resolve(chapter.url, base: BookSourceNetwork.makeURL(source.sourceURL))
         guard let pageURL = WebContextPage.resolve(chapterURL: chapterURL,
                                                    bookURL: book.bookURL,
                                                    sourceURL: source.sourceURL) else {
@@ -2249,6 +2259,7 @@ final class BookSourceService {
             timeout: timeout,
             retry: spec.retry,
             cookieScope: source.sourceURL,
+            sourceName: source.name,
             // 搜索、详情、目录、正文都属于只读书源请求，允许网络层按有限策略重试 POST。
             allowUnsafeMethodRetry: true
         )
@@ -2353,8 +2364,8 @@ final class BookSourceService {
 
     private func absoluteURL(_ path: String, source: BookSource, baseURL: URL? = nil) -> URL? {
         if let url = BookSourceNetwork.makeURL(path) { return url }
-        guard let base = baseURL ?? URL(string: source.sourceURL) else { return nil }
-        return URL(string: path, relativeTo: base)
+        guard let base = baseURL ?? BookSourceNetwork.makeURL(source.sourceURL) else { return nil }
+        return URL(string: path, relativeTo: base).flatMap(BookSourceURLValidator.validated)
     }
 
     private func resolveTOCURL(_ value: String, base: URL) -> URL? {
@@ -2364,29 +2375,37 @@ final class BookSourceService {
             return BookSourceNetwork.makeURL(trimmed)
         }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-            return URL(string: trimmed)
+            return BookSourceNetwork.makeURL(trimmed)
         }
         guard trimmed.contains("/") || trimmed.contains(".htm") || trimmed.contains(".php") else {
             return nil
         }
-        return URL(string: trimmed, relativeTo: base)
+        return URL(string: trimmed, relativeTo: base).flatMap(BookSourceURLValidator.validated)
     }
 
     func resolve(_ path: String, base: URL?) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         if trimmed.lowercased().hasPrefix("data:") { return trimmed }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") { return trimmed }
-        if trimmed.hasPrefix("//") { return "https:" + trimmed }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return BookSourceNetwork.makeURL(trimmed)?.absoluteString ?? ""
+        }
+        if trimmed.hasPrefix("//") {
+            return BookSourceNetwork.makeURL("https:" + trimmed)?.absoluteString ?? ""
+        }
         guard let base else { return trimmed }
-        return URL(string: trimmed, relativeTo: base)?.absoluteString ?? trimmed
+        return URL(string: trimmed, relativeTo: base)
+            .flatMap(BookSourceURLValidator.validated)?.absoluteString ?? ""
     }
 
     private func resolutionBase(for response: BookSourceResponse,
                                 source: BookSource) -> URL {
         let scheme = response.finalURL.scheme?.lowercased()
-        if scheme == "http" || scheme == "https" { return response.finalURL }
-        if let sourceURL = URL(string: source.sourceURL),
+        if scheme == "http" || scheme == "https",
+           let valid = BookSourceURLValidator.validated(response.finalURL) {
+            return valid
+        }
+        if let sourceURL = BookSourceNetwork.makeURL(source.sourceURL),
            let sourceScheme = sourceURL.scheme?.lowercased(),
            sourceScheme == "http" || sourceScheme == "https" {
             return sourceURL
@@ -2496,7 +2515,7 @@ final class BookSourceService {
         // 页码必须进上下文：`{{page}}` / `{{page-1}}` / `{{page == 1 ? ...}}`
         // 这类模板由 expandTemplates 按 JS 求值，上下文里写死 page=1
         // 会让所有翻页请求塌缩成第一页（expandPage 再替换时占位符已经没了）。
-        let resolvedBase = baseURL ?? URL(string: source.sourceURL)
+        let resolvedBase = baseURL ?? BookSourceNetwork.makeURL(source.sourceURL)
         let context = LegadoRuleContext(source: source, baseURL: resolvedBase, page: page)
         var expanded = evaluateScriptURL(raw, context: context, page: page)
         expanded = LegadoRuleEngine.expandTemplates(expanded, item: nil, document: nil, context: context) ?? expanded
@@ -2526,7 +2545,7 @@ final class BookSourceService {
         var variables: [String: String] = ["page": "\(page)"]
         if let keyword { variables["key"] = keyword }
         let context = LegadoRuleContext(source: source,
-                                        baseURL: baseURL ?? URL(string: source.sourceURL),
+                                        baseURL: baseURL ?? BookSourceNetwork.makeURL(source.sourceURL),
                                         variables: variables,
                                         page: page)
         if let output = LegadoJavaScriptEngine.shared

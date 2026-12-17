@@ -452,8 +452,9 @@ final class LegadoJavaScriptEngine {
                 }
             }
             if BookSourceNetwork.makeURL(spec.url) == nil,
-               let base = context?.baseURL ?? source.flatMap({ URL(string: $0.sourceURL) }),
-               let absolute = URL(string: spec.url, relativeTo: base)?.absoluteString {
+               let base = context?.baseURL ?? source.flatMap({ BookSourceNetwork.makeURL($0.sourceURL) }),
+               let absolute = URL(string: spec.url, relativeTo: base)
+                   .flatMap(BookSourceURLValidator.validated)?.absoluteString {
                 spec.url = absolute
             }
             let headers = BookSourceNetwork.mergeHeaders(base: baseHeaders,
@@ -468,6 +469,7 @@ final class LegadoJavaScriptEngine {
                                                                              referer: referer,
                                                                              retry: spec.retry,
                                                                              cookieScope: source?.sourceURL,
+                                                                             sourceName: source?.name,
                                                                              allowUnsafeMethodRetry: spec.retry != nil)
                 if let bodyJs = spec.bodyJs, let source {
                     var bodyContext = context ?? LegadoRuleContext(source: source,
@@ -505,7 +507,8 @@ final class LegadoJavaScriptEngine {
                                                                              body: body.isEmpty ? nil : body,
                                                                              headers: headers,
                                                                              referer: referer,
-                                                                             cookieScope: source?.sourceURL)
+                                                                             cookieScope: source?.sourceURL,
+                                                                             sourceName: source?.name)
                 payload["code"] = response.statusCode
                 payload["body"] = response.text
                 payload["headers"] = response.headers

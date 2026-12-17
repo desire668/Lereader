@@ -189,6 +189,7 @@ final class WebContextService {
             try await session.loadIfNeeded(urlString: page.absoluteString,
                                            referer: context.referer,
                                            headers: headers,
+                                           sourceName: context.source?.name,
                                            timeout: context.pageTimeout)
 
             // 3) 页面加载后站点常会续期凭证：只回灌本书源域的 Cookie，
@@ -350,7 +351,8 @@ final class WebContextService {
                 }
             }
             if let base,
-               let absolute = URL(string: spec.url, relativeTo: base)?.absoluteString {
+               let absolute = URL(string: spec.url, relativeTo: base)
+                   .flatMap(BookSourceURLValidator.validated)?.absoluteString {
                 spec.url = absolute
             }
         }
@@ -374,6 +376,7 @@ final class WebContextService {
                 timeout: Int(WebBridgeProtocol.callTimeout.rounded()),
                 retry: spec.retry,
                 cookieScope: source?.sourceURL,
+                sourceName: source?.name,
                 allowUnsafeMethodRetry: spec.retry != nil)
             var body = response.text
             if let bodyJs = spec.bodyJs,

@@ -132,7 +132,8 @@ enum LegadoJavaRuntime {
                                                                               bodyData: bodyData,
                                                                               headers: headers,
                                                                               referer: source?.sourceURL,
-                                                                              cookieScope: source?.sourceURL)
+                                                                              cookieScope: source?.sourceURL,
+                                                                              sourceName: source?.name)
                 payload["code"] = response.statusCode
                 payload["body"] = response.text
                 payload["headers"] = response.headers
