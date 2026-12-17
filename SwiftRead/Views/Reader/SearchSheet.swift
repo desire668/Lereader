@@ -2,17 +2,20 @@ import SwiftUI
 
 struct SearchSheet: View {
     @ObservedObject var vm: ReaderViewModel
-    let theme: ReadingTheme
     let onSelect: (SearchResult) -> Void
+    @EnvironmentObject private var appSettings: AppSettings
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var query: String
 
+    private var accent: Color {
+        Color(hex: appSettings.appAccentHex).legibleOnDark(colorScheme == .dark)
+    }
+
     init(vm: ReaderViewModel,
-         theme: ReadingTheme,
          initialQuery: String = "",
          onSelect: @escaping (SearchResult) -> Void) {
         self.vm = vm
-        self.theme = theme
         self.onSelect = onSelect
         _query = State(initialValue: initialQuery)
     }
@@ -53,7 +56,7 @@ struct SearchSheet: View {
 
                 if isSearching {
                     ProgressView(value: searchProgress)
-                        .tint(theme.accent)
+                        .tint(accent)
                         .padding(.horizontal, 16)
                 }
 
@@ -78,7 +81,7 @@ struct SearchSheet: View {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(result.chapterTitle)
                                             .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(theme.accent)
+                                            .foregroundStyle(accent)
                                         Text(result.snippet)
                                             .font(.system(size: 13))
                                             .foregroundStyle(.primary)
@@ -104,6 +107,7 @@ struct SearchSheet: View {
             }
             .onDisappear { searchTask?.cancel() }
         }
+        .tint(accent)
     }
 
     private func scheduleSearch() {

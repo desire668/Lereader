@@ -125,21 +125,19 @@ struct ReaderContainerView: View {
             }
         }
         .sheet(isPresented: $showTOC) {
-            TOCSheet(vm: vm, theme: vm.theme) { item in
+            TOCSheet(vm: vm) { item in
                 showTOC = false
                 Task { await vm.jumpToTOCItem(item) }
             }
             .presentationDetents([.medium, .large])
-            .presentationBackground(vm.theme.background)
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSearch, onDismiss: { searchSeed = "" }) {
-            SearchSheet(vm: vm, theme: vm.theme, initialQuery: searchSeed) { result in
+            SearchSheet(vm: vm, initialQuery: searchSeed) { result in
                 showSearch = false
                 Task { await vm.jump(to: result) }
             }
             .presentationDetents([.medium, .large])
-            .presentationBackground(vm.theme.background)
             .presentationDragIndicator(.visible)
         }
         .fullScreenCover(item: $imagePreview) { preview in

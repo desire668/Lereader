@@ -2,8 +2,13 @@ import SwiftUI
 
 struct TOCSheet: View {
     @ObservedObject var vm: ReaderViewModel
-    let theme: ReadingTheme
     let onSelect: (TOCItem) -> Void
+    @EnvironmentObject private var appSettings: AppSettings
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var accent: Color {
+        Color(hex: appSettings.appAccentHex).legibleOnDark(colorScheme == .dark)
+    }
 
     private var items: [TOCItem] {
         if let epub = vm.document as? EPUBDocument, !epub.toc.isEmpty {
@@ -34,7 +39,7 @@ struct TOCSheet: View {
             CatalogList(entries: entries,
                         currentKey: currentKey,
                         currentIndex: vm.currentChapter,
-                        accent: theme.accent,
+                        accent: accent,
                         cachedChapterIndexes: vm.cachedChapterIndexes) { entry in
                 guard let index = entry.chapterIndex else { return }
                 onSelect(TOCItem(title: entry.title,
@@ -46,5 +51,6 @@ struct TOCSheet: View {
             .navigationTitle("目录")
             .navigationBarTitleDisplayMode(.inline)
         }
+        .tint(accent)
     }
 }
