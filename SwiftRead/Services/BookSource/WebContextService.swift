@@ -155,11 +155,14 @@ final class WebContextService {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 前后台切换：进后台立刻回收全部上下文（凭证在 Cookie 存储里，不会丢）。
+    /// 前后台切换：进后台只回收没有租约的空闲上下文。
+    ///
+    /// 用户正在操作的内置浏览器持有一份租约，不能因切后台被销毁；
+    /// 普通规则上下文没有租约，仍会立即释放。
     func handleScenePhase(_ phase: WebContextScenePhase) {
         #if canImport(WebKit)
         if phase == .background {
-            WebContextPool.shared.releaseAll()
+            WebContextPool.shared.releaseIdleSessions()
         }
         #endif
     }

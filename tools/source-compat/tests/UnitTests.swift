@@ -1112,8 +1112,123 @@ struct UnitTests {
                 pool.releaseAll()
                 return pool.sessionCount
             }
+
+            let preserved = await MainActor.run { () -> String in
+                let pool = WebContextPool(maxSessions: 3)
+                _ = pool.acquireBrowserSession(for: "https://browser.example")
+                _ = pool.session(for: "https://rule.example")
+                pool.releaseIdleSessions()
+                let kept = pool.sessionKeys().joined(separator: ",")
+                pool.releaseBrowserSession(for: "https://browser.example")
+                pool.releaseIdleSessions()
+                return "\(kept)|\(pool.sessionCount)"
+            }
+            check("M20-G 切后台保留正在使用的浏览器会话",
+                  preserved,
+                  "https://browser.example|0")
         }
         #endif
+
+        print("M20-G 浏览器导航与 CF 诊断")
+        do {
+            func decision(_ raw: String,
+                          frame: SourceBrowserNavigationFrame) -> String {
+                guard let url = URL(string: raw) else { return "nil" }
+                return SourceBrowserNavigationPolicy.decision(for: url, frame: frame).reason
+            }
+
+            let longChallenge = "https://www.diyibanzhu.me/cdn-cgi/challenge-platform/"
+                + "h/g/orchestrate/chl_page/v1?ray=abc&token="
+                + String(repeating: "x", count: 5000)
+            check("M20-G Cloudflare 长导航不被 4KB 限制拦截",
+                  decision(longChallenge, frame: .main),
+                  "allow")
+            check("M20-G 允许跨域 HTTPS 跳转",
+                  decision("https://m.diyibanzhu.me/", frame: .main),
+                  "allow")
+            check("M20-G 允许 Cloudflare Turnstile 子框架",
+                  decision("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile",
+                           frame: .subframe),
+                  "allow")
+            check("M20-G 允许 about:blank 子框架",
+                  decision("about:blank", frame: .subframe),
+                  "allow")
+            check("M20-G 允许 about:srcdoc 子框架",
+                  decision("about:srcdoc", frame: .subframe),
+                  "allow")
+            check("M20-G 允许 blob 子框架",
+                  decision("blob:https://www.diyibanzhu.me/6f34d8a0-6f0e-4d3c-bf4b-1e0b76be7c31",
+                           frame: .subframe),
+                  "allow")
+            check("M20-G 仍禁止本地文件",
+                  decision("file:///etc/passwd", frame: .main),
+                  "blockedLocalFile")
+            check("M20-G 仍禁止内网 HTTP",
+                  decision("http://192.168.1.2/", frame: .main),
+                  "blockedPrivateHost")
+            check("M20-G 外部 App scheme 不直接放行",
+                  decision("yuedu://internal", frame: .main),
+                  "unsupportedScheme:yuedu")
+
+            let safeChallenge = SourceBrowserURLDiagnostics.safeURL(URL(string:
+                "https://www.diyibanzhu.me/cdn-cgi/challenge-platform?__cf_chl_tk=SECRET#tag"))
+            check("M20-G 日志 URL 脱敏查询值",
+                  safeChallenge.contains("SECRET") ? "leak" : "redacted",
+                  "redacted")
+            check("M20-G 日志保留 Cloudflare 路径",
+                  safeChallenge.contains("/cdn-cgi/challenge-platform") ? "yes" : "no",
+                  "yes")
+            check("M20-G about:blank 可安全记录",
+                  SourceBrowserURLDiagnostics.safeURL(URL(string: "about:blank")),
+                  "about:blank")
+            let safeBlob = SourceBrowserURLDiagnostics.safeURL(URL(string:
+                "blob:https://www.diyibanzhu.me/id?token=SECRET"))
+            check("M20-G blob URL 保留来源并脱敏",
+                  safeBlob.contains("SECRET") ? "leak" : "redacted",
+                  "redacted")
+
+            check("M20-G NSURLErrorCancelled 不作页面错误",
+                  String(describing: SourceBrowserFailureClassifier.classify(
+                    NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))),
+                  "cancelled")
+            check("M20-G WebKit 策略中断不作页面错误",
+                  String(describing: SourceBrowserFailureClassifier.classify(
+                    NSError(domain: "WebKitErrorDomain", code: 102))),
+                  "policyInterrupted")
+            check("M20-G 离线错误单独分类",
+                  String(describing: SourceBrowserFailureClassifier.classify(
+                    NSError(domain: NSURLErrorDomain,
+                            code: NSURLErrorNotConnectedToInternet))),
+                  "offline")
+            check("M20-G 连接中断不冒充离线",
+                  String(describing: SourceBrowserFailureClassifier.classify(
+                    NSError(domain: NSURLErrorDomain,
+                            code: NSURLErrorNetworkConnectionLost))),
+                  "connection")
+            check("M20-G TLS 错误单独分类",
+                  String(describing: SourceBrowserFailureClassifier.classify(
+                    NSError(domain: NSURLErrorDomain,
+                            code: NSURLErrorSecureConnectionFailed))),
+                  "tls")
+            check("M20-G 页面验证中状态",
+                  String(describing: SourceBrowserChallengeDetector.challengeState(
+                    url: "https://www.diyibanzhu.me/",
+                    title: "Just a moment...",
+                    body: "正在进行安全验证")),
+                  "verifying")
+            check("M20-G 点击验证状态",
+                  String(describing: SourceBrowserChallengeDetector.challengeState(
+                    url: "https://www.diyibanzhu.me/",
+                    title: "Just a moment...",
+                    body: "Verify you are human")),
+                  "waitingForUser")
+            check("M20-G 正常页面不误判验证",
+                  String(describing: SourceBrowserChallengeDetector.challengeState(
+                    url: "https://www.diyibanzhu.me/",
+                    title: "第一版主",
+                    body: "首页")),
+                  "none")
+        }
     }
 
     static func main() async {

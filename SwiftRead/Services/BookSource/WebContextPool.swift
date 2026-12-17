@@ -130,13 +130,24 @@ final class WebContextPool {
         }
     }
 
-    /// 内存告警：只回收空闲上下文，正在执行的保留。
-    func handleMemoryPressure() {
-        for (key, session) in sessions where session.isIdle && (leases[key] ?? 0) == 0 {
+    /// 回收没有租约的空闲上下文。
+    ///
+    /// 进后台时使用：正在执行的规则和用户仍打开着的书源浏览器都持有租约，
+    /// 不能因为 App 切后台就拆掉验证页面及其隔离数据存储。
+    func releaseIdleSessions() {
+        let idle = sessions.filter {
+            $0.value.isIdle && (leases[$0.key] ?? 0) == 0
+        }
+        for (key, session) in idle {
             sessions.removeValue(forKey: key)
             session.onIdleRelease = nil
             session.tearDown()
         }
+    }
+
+    /// 内存告警：只回收空闲上下文，正在执行的保留。
+    func handleMemoryPressure() {
+        releaseIdleSessions()
     }
 
     /// 超过上限时，回收「最久未用且空闲」的上下文。
