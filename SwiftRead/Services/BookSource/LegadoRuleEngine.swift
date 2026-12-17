@@ -1201,7 +1201,10 @@ enum LegadoRuleEngine {
 
     static func applyRegex(_ text: String, pattern: String, replacement: String?) -> String {
         guard !pattern.isEmpty else { return text }
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+        // 阅读的 `##正则##` 与 `replaceRegex` 沿用 Kotlin Regex 的默认 flags：
+        // `.` 不跨行；确实需要跨行时必须由规则显式写 `(?s)`。
+        // 不能默认开启 dotAll，否则 `第.*?章.*` 之类只清洗标题的正则会把后续整章吞掉。
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
             return text
         }
         let range = NSRange(location: 0, length: (text as NSString).length)

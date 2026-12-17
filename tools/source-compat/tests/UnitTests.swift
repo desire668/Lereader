@@ -8946,6 +8946,16 @@ struct UnitTests {
         check("M23 replaceRegex 删除数字",
               BookSourceService.applyReplaceRegex("a1b22c", rule: "##\\d+##"),
               "abc")
+        let multilineChapter = "第5章 日常暴击\n\n翌日清晨，阳光洒进主卧。\n\n许墨终于确认这不是梦。"
+        check("replaceRegex 不跨行吞掉正文",
+              BookSourceService.applyReplaceRegex(
+                multilineChapter,
+                rule: "##本章未.*|P>.*|．．|作者：.*|第.*?章.*|字数：.*"
+              ).trimmingCharacters(in: .whitespacesAndNewlines),
+              "翌日清晨，阳光洒进主卧。\n\n许墨终于确认这不是梦。")
+        check("replaceRegex 支持规则显式 DOTALL",
+              BookSourceService.applyReplaceRegex("甲\n乙\n丙", rule: "##(?s)甲.*丙##"),
+              "")
         check("M23 replaceRegex JS 清洗",
               BookSourceService.applyReplaceRegex("甲-乙", rule: "@js:result.replace('甲','丙')",
                                                   context: m23Ctx),
