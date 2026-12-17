@@ -407,7 +407,21 @@ private struct SourceCategoryPickerSheet: View {
     private var filteredList: some View {
         List {
             ForEach(filtered) { category in
-                if category.url.isEmpty {
+                if category.isAction {
+                    Button {
+                        onSelect(category)
+                    } label: {
+                        HStack {
+                            Text(category.name)
+                                .font(.system(size: 15))
+                                .foregroundStyle(Color.primary)
+                                .lineLimit(2)
+                            Spacer(minLength: 8)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else if category.url.isEmpty {
                     // 分组标题（url 为空）：只作分隔展示，不可选。
                     Text(category.name)
                         .font(.system(size: 12, weight: .semibold))

@@ -185,8 +185,12 @@ final class WebContextService {
     ///
     /// 会话来自 `WebContextPool`，与 `@webjs` 规则上下文共用同一份隔离数据存储。
     #if canImport(WebKit)
-    func openSourceBrowser(source: BookSource) async -> SourceBrowserContext? {
-        guard let startURL = SourceBrowserTarget.startURL(for: source) else { return nil }
+    func openSourceBrowser(source: BookSource,
+                           startURL preferredURL: URL? = nil) async -> SourceBrowserContext? {
+        guard let startURL = SourceBrowserTarget.startURL(for: source,
+                                                          preferredURL: preferredURL) else {
+            return nil
+        }
         let session = WebContextPool.shared.acquireBrowserSession(
             for: source.cookieScope,
             policy: .standard)
@@ -452,7 +456,9 @@ final class WebContextService {
     }
 
     private static func variableSnapshot(for source: BookSource?, extra: [String: String]) -> [String: String] {
-        var variables = source.map { BookSourceVariableStore.shared.all(for: $0.sourceURL) } ?? [:]
+        var variables = source.map {
+            BookSourceVariableStore.shared.webContextVariables(for: $0.sourceURL)
+        } ?? [:]
         for (key, value) in extra { variables[key] = value }
         return variables
     }

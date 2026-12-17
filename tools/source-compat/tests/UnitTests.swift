@@ -687,6 +687,110 @@ struct UnitTests {
         check("M19 JS 分类空 URL 分组保留", jsCategories.first?.url ?? "nil", "")
         check("M19 JS 分类真实地址保留", jsCategories.last?.url ?? "", "/list")
 
+        let buttonSource = BookSource(
+            id: UUID(), name: "JS按钮分类源", group: "",
+            sourceURL: "https://buttons.example", type: 0,
+            enabled: true, enabledExplore: true,
+            exploreURL: #"@js:[{"title":"切换","type":"button","action":"java.refreshExplore()"},{"title":"分组","url":""},{"title":"分类","url":"/list/{{page}}"}]"#,
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: Data("{}".utf8))
+        let buttonCategories = await BookSourceService.shared.categoriesAsync(for: buttonSource)
+        check("M19 发现按钮不请求书源首页",
+              buttonCategories.first?.url ?? "nil", "")
+        check("M19 发现按钮保留动作",
+              "\(buttonCategories.first?.isAction ?? false)", "true")
+        check("M19 按钮后的真实分类地址不受影响",
+              buttonCategories.last?.url ?? "", "/list/{{page}}")
+
+        let actionSource = BookSource(
+            id: UUID(), name: "发现动作源", group: "",
+            sourceURL: "https://explore-action-\(UUID().uuidString).example",
+            type: 0, enabled: true, enabledExplore: true,
+            exploreURL: #"""
+            @js:
+            var cfg = {};
+            try { cfg = JSON.parse(String(source.getVariable() || '{}')) || {}; } catch (e) {}
+            var ch = cfg.ch == 2 ? 2 : 1;
+            JSON.stringify([
+              {title: ch == 2 ? '切到男频' : '切到女频', type: 'button',
+               action: '(function(){source.setVariable(JSON.stringify({ch:' + (ch == 2 ? 1 : 2) + '}));java.refreshExplore();})()'},
+              {title: '分组', url: ''},
+              {title: ch == 2 ? '女频分类' : '男频分类', url: 'https://lists.example/' + ch}
+            ]);
+            """#,
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: Data("{}".utf8))
+        BookSourceVariableStore.shared.setSourceVariable(#"{"ch":1}"#,
+                                                         for: actionSource.sourceURL)
+        let actionBefore = await BookSourceService.shared.categoriesAsync(for: actionSource)
+        if let action = actionBefore.first(where: \.isAction)?.action {
+            await BookSourceService.shared.performExploreAction(action, source: actionSource)
+        }
+        let actionAfter = await BookSourceService.shared.categoriesAsync(for: actionSource)
+        check("M19 发现动作后刷新真实分类",
+              actionAfter.last?.name ?? "", "女频分类")
+        check("M19 发现动作后分类地址同步更新",
+              actionAfter.last?.url ?? "", "https://lists.example/2")
+
+        actor M19ExploreActionState {
+            private var switched = false
+            private var requests: [String] = []
+            func switchChannel() { switched = true }
+            func isSwitched() -> Bool { switched }
+            func record(_ name: String) { requests.append(name) }
+            func names() -> [String] { requests }
+        }
+        let actionState = M19ExploreActionState()
+        let actionButton = BookSourceCategory(
+            name: "切到女频", url: "", action: "source.setVariable('{\"ch\":2}')")
+        let actionBrowseSource = BookSource(
+            id: UUID(), name: "发现动作浏览源", group: "",
+            sourceURL: "https://browse-action-\(UUID().uuidString).example",
+            type: 0, enabled: true, enabledExplore: true, exploreURL: "",
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: Data("{}".utf8))
+        let actionVM = await MainActor.run {
+            SourceBrowseViewModel(
+                source: actionBrowseSource,
+                defaults: UserDefaults(suiteName: "M19-action-\(UUID().uuidString)")!,
+                categoriesLoader: { _ in
+                    let switched = await actionState.isSwitched()
+                    return [actionButton,
+                            BookSourceCategory(name: "分组", url: ""),
+                            BookSourceCategory(name: switched ? "女频分类" : "男频分类",
+                                               url: switched ? "https://lists.example/female"
+                                                             : "https://lists.example/male")]
+                },
+                booksLoader: { category, source, _, _ in
+                    await actionState.record(category.name)
+                    return [RemoteBook(sourceID: source.id, name: category.name,
+                                       author: "作者", kind: "", intro: "", coverURL: "",
+                                       bookURL: "https://lists.example/book/\(category.name)",
+                                       lastChapter: "")]
+                },
+                categoryActionRunner: { category, _ in
+                    guard category.isAction else { return }
+                    await actionState.switchChannel()
+                })
+        }
+        await actionVM.start()
+        let initialActionBook = await actionVM.books.first?.name ?? "nil"
+        check("M19 按钮不阻断首个真实分类", initialActionBook, "男频分类")
+        let actionCategory = await MainActor.run {
+            actionVM.categories.first(where: \.isAction)
+        }
+        if let actionCategory {
+            await actionVM.select(actionCategory)
+        }
+        let switchedBook = await actionVM.books.first?.name ?? "nil"
+        check("M19 点击发现按钮后自动加载新频道分类", switchedBook, "女频分类")
+        let requestedCategories = await actionState.names()
+        check("M19 发现按钮本身不发起书籍列表请求",
+              requestedCategories.joined(separator: ","), "男频分类,女频分类")
+
         actor M19CallCounter {
             private var calls = 0
             func note() { calls += 1 }
@@ -942,8 +1046,36 @@ struct UnitTests {
             let cfError = BookSourceNetworkError.httpResponse(cfFailure)
             check("M20 CF 错误建议打开源网址",
                   cfError.suggestsBrowserVerification ? "yes" : "no", "yes")
+            check("M20 CF 错误保留失败章节地址",
+                  cfError.websiteVerificationURL?.absoluteString ?? "",
+                  "https://site.example.com/")
             checkContains("M20 CF 错误说明不伪装成已验证",
                           cfError.localizedDescription, "可能启用了 Cloudflare 防护")
+            check("M20 503 明确挑战按验证处理",
+                  BookSourceNetworkErrorMapper.statusCategory(
+                    statusCode: 503,
+                    headers: ["cf-mitigated": "challenge"],
+                    body: "temporarily unavailable").rawValue,
+                  "challenge")
+            check("M20 503 Cloudflare 普通故障不冒充挑战",
+                  BookSourceNetworkErrorMapper.statusCategory(
+                    statusCode: 503,
+                    headers: ["Server": "cloudflare"],
+                    body: "origin server unavailable").rawValue,
+                  "serverError")
+
+            let chapterURL = URL(string:
+                "https://www.diyibanzhu.me/wap.php?action=article&id=3955#comments")!
+            check("M20 验证浏览器优先打开失败章节",
+                  SourceBrowserTarget.startURL(for: base,
+                                               preferredURL: chapterURL)?.absoluteString ?? "",
+                  "https://www.diyibanzhu.me/wap.php?action=article&id=3955")
+            check("M20 不安全的失败地址回退到源站",
+                  SourceBrowserTarget.startURL(
+                    for: base,
+                    preferredURL: URL(string: "http://127.0.0.1/chapter")
+                  )?.absoluteString ?? "",
+                  "https://base.example.com/books/")
         }
 
         print("M20 Cookie 属性与对账")
@@ -968,6 +1100,18 @@ struct UnitTests {
             let now = Date(timeIntervalSince1970: 1_800_000_000)
             let source = browserSource(url: "https://www.a.example")
             let other = browserSource(url: "https://b.example")
+            let cfSource = browserSource(url: "https://www.diyibanzhu.me")
+            store.store([
+                WebCookie(name: "cf_clearance", value: "verified",
+                          domain: "diyibanzhu.me", secure: true, httpOnly: true,
+                          expires: now.addingTimeInterval(3600), hostOnly: false)
+            ], scope: cfSource.cookieScope, now: now)
+            check("M20 CF 域 Cookie 可注入 www 章节请求",
+                  store.cookieHeader(
+                    for: URL(string: "https://www.diyibanzhu.me/wap.php?action=article&id=3955")!,
+                    scope: cfSource.cookieScope,
+                    now: now),
+                  "cf_clearance=verified")
             let fallback = browserSource(
                 url: "", explore: #"[{"url":"https://fallback.example/list"}]"#)
             let fallbackOther = browserSource(url: "")
@@ -1370,6 +1514,55 @@ struct UnitTests {
         check("JS 删除变量",
               LegadoJavaScriptEngine.shared.evaluate("source.getVariable('token')", result: "", context: ctxA).first ?? "",
               "")
+        let wholeSource = BookSource(id: UUID(), name: "整段变量源", group: "",
+                                     sourceURL: "https://whole-variable-\(UUID().uuidString).example",
+                                     type: 0, enabled: true, enabledExplore: true,
+                                     exploreURL: "", searchURL: "", header: "", comment: "",
+                                     weight: 0, lastUpdateTime: 0, importedAt: Date(),
+                                     collectionName: nil, rawJSON: Data("{}".utf8))
+        let wholeContext = LegadoRuleContext(source: wholeSource,
+                                             baseURL: URL(string: wholeSource.sourceURL))
+        _ = LegadoJavaScriptEngine.shared.evaluate(
+            #"source.setVariable('{"ch":"男频","fast":1}')"#,
+            result: "", context: wholeContext)
+        check("无参 getVariable 读取整段变量",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "source.getVariable()", result: "", context: wholeContext).first ?? "",
+              #"{"ch":"男频","fast":1}"#)
+        check("整段变量模板可读取",
+              LegadoRuleEngine.expandTemplates("{{source.getVariable()}}",
+                                               item: nil, document: nil,
+                                               context: wholeContext) ?? "",
+              #"{"ch":"男频","fast":1}"#)
+        check("整段变量不混入普通变量集合",
+              "\(BookSourceVariableStore.shared.all(for: wholeSource.sourceURL).isEmpty)",
+              "true")
+        let webContextVariables = BookSourceVariableStore.shared
+            .webContextVariables(for: wholeSource.sourceURL)
+        check("网页上下文保留整段变量",
+              webContextVariables[BookSourceVariableStore.sourceVariableKey] ?? "",
+              #"{"ch":"男频","fast":1}"#)
+        _ = LegadoJavaScriptEngine.shared.evaluate(
+            "source.setVariable('token', 'keyed-only')", result: "", context: wholeContext)
+        check("单参 setVariable 不覆盖整段变量",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "source.getVariable()", result: "", context: wholeContext).first ?? "",
+              #"{"ch":"男频","fast":1}"#)
+        check("双参 setVariable 继续写普通变量",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "source.getVariable('token')", result: "", context: wholeContext).first ?? "",
+              "keyed-only")
+        _ = LegadoJavaScriptEngine.shared.evaluate(
+            "source.setVariable('plain')", result: "", context: wholeContext)
+        check("单参再次写入替换整段变量",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "source.getVariable()", result: "", context: wholeContext).first ?? "",
+              "plain")
+        BookSourceVariableStore.shared.removeVariable(
+            BookSourceVariableStore.sourceVariableKey,
+            for: wholeSource.sourceURL)
+        BookSourceVariableStore.shared.removeVariable("token",
+                                                      for: wholeSource.sourceURL)
 
         print("请求描述")
         let objectSpec = LegadoRequestSpec.objectSpec(
@@ -1383,6 +1576,60 @@ struct UnitTests {
         check("JS 数组分页条数", "\(arraySpecs.count)", "2")
         check("JS 数组分页 method", arraySpecs.last?.method ?? "", "POST")
         check("普通字符串不当对象", LegadoRequestSpec.objectSpec(from: "/book/1.html") == nil ? "nil" : "spec", "nil")
+        let encodedOptionSpec = LegadoRequestSpec.parse(
+            "https://api.example/detail?id=7,%7B%22method%22%3A%22POST%22%2C%22body%22%3A%22id%3D7%22%2C%22headers%22%3A%7B%22sign%22%3A%22signed%22%7D%7D")
+        check("旧数据百分号编码请求规格可还原",
+              "\(encodedOptionSpec.url)|\(encodedOptionSpec.method)|\(encodedOptionSpec.body ?? "")|\(encodedOptionSpec.headers["sign"] ?? "")",
+              "https://api.example/detail?id=7|POST|id=7|signed")
+        let encodedTarget = BookSourceService.shared.resolvedBookTarget(
+            "https://api.example/detail?id=7,%7B%22headers%22%3A%7B%22sign%22%3A%22signed%22%7D%7D",
+            base: URL(string: "https://api.example"))
+        check("旧详情地址不把规格带进 URL",
+              encodedTarget.url, "https://api.example/detail?id=7")
+        check("旧详情地址恢复签名头",
+              encodedTarget.requestSpec?.headers["sign"] ?? "", "signed")
+        let listTarget = BookSourceService.shared.resolvedBookTarget(
+            #"https://api.example/detail?id=8,{"headers":{"sign":"list-signed","platform":"android"}}"#,
+            base: URL(string: "https://api.example"))
+        check("列表详情地址保留纯净 URL",
+              listTarget.url, "https://api.example/detail?id=8")
+        check("列表详情地址保留请求规格",
+              listTarget.requestSpec?.headers["sign"] ?? "", "list-signed")
+        let listPrepared = BookSourceService.shared.prepareRequest(
+            listTarget.url, source: source, base: listTarget.requestSpec)
+        check("详情请求复用签名头",
+              listPrepared?.headers["sign"] ?? "", "list-signed")
+        check("普通详情地址不附加请求规格",
+              BookSourceService.shared.resolvedBookTarget(
+                "https://api.example/detail?id=9", base: nil).requestSpec == nil ? "nil" : "spec",
+              "nil")
+        let initPath = BookSourceService.initJSONPath("data.book") ?? ""
+        let detailRoot = try? JSONSerialization.jsonObject(
+            with: Data(#"{"data":{"book":{"id":"219040"}}}"#.utf8))
+        let initValue = detailRoot.flatMap {
+            LegadoJSONPath.values(initPath, in: $0).first as? [String: Any]
+        }
+        check("init 相对 JSONPath 补 $", initPath, "$.data.book")
+        check("init 可定位详情根对象", initValue?["id"] as? String ?? "", "219040")
+        let tocPipelineSource = BookSource(
+            id: UUID(), name: "目录脚本源", group: "", sourceURL: "https://toc-script.example",
+            type: 0, enabled: true, enabledExplore: false, exploreURL: "", searchURL: "",
+            header: "", comment: "", weight: 0, lastUpdateTime: 0, importedAt: Date(),
+            collectionName: nil,
+            rawJSON: Data(#"{"ruleToc":{"chapterList":"<js>java.put('qm_agent', String(JSON.parse(String(result)).data.reader_type)); result</js>\n$.data.chapter_lists","chapterName":"title","chapterUrl":"id"}}"#.utf8))
+        let tocPipelineBook = RemoteBook(
+            sourceID: tocPipelineSource.id, name: "书", author: "", kind: "", intro: "",
+            coverURL: "", bookURL: "https://toc-script.example/book/1", lastChapter: "")
+        let tocPipelineText = #"{"reader_type":"4","data":{"reader_type":"4","chapter_lists":[{"id":"c1","title":"第一章"},{"id":"c2","title":"第二章"}]}}"#
+        let tocPipelineJSON = try? JSONSerialization.jsonObject(with: Data(tocPipelineText.utf8))
+        let tocPipeline = try? await BookSourceService.shared.chapters(
+            inHTML: tocPipelineText, source: tocPipelineSource, book: tocPipelineBook,
+            base: URL(string: "https://toc-script.example")!, json: tocPipelineJSON)
+        check("组合目录规则产出章节数", "\(tocPipeline?.chapters.count ?? -1)", "2")
+        check("组合目录脚本收到完整 JSON",
+              BookSourceVariableStore.shared.variable("qm_agent",
+                                                      for: tocPipelineSource.sourceURL) ?? "",
+              "4")
 
         let jsArray = LegadoJavaScriptEngine.shared.evaluate(
             "[{url:'https://x/1.html'},{url:'https://x/2.html',method:'POST'}]",
@@ -7187,6 +7434,11 @@ struct UnitTests {
             let vars = m18dEvaluate("java.put('token','abc'); result = java.get('token')")
             check("变量写入并回读", vars["value"] as? String ?? "nil", "abc")
             check("变量写入回传原生", (vars["puts"] as? [String: Any])?["token"] as? String ?? "nil", "abc")
+            let wholeVars = m18dEvaluate("source.setVariable('{\"ch\":1}'); result = source.getVariable()")
+            check("页面壳整段变量回读", wholeVars["value"] as? String ?? "nil", "{\"ch\":1}")
+            check("页面壳整段变量回传原生",
+                  (wholeVars["puts"] as? [String: Any])?[BookSourceVariableStore.sourceVariableKey] as? String ?? "nil",
+                  "{\"ch\":1}")
             let removed = m18dEvaluate("java.put('a','1'); java.remove('a'); result = 'ok'")
             check("变量删除回传原生", (removed["removes"] as? [String])?.first ?? "nil", "a")
 

@@ -90,9 +90,20 @@ struct RemoteChapterContent {
 }
 
 struct BookSourceCategory: Identifiable, Hashable {
-    var id: String { name }
+    var id: String { name + "\u{1F}" + url + "\u{1F}" + (action ?? "") }
     let name: String
     let url: String
+    let action: String?
+
+    init(name: String, url: String, action: String? = nil) {
+        self.name = name
+        self.url = url
+        self.action = action
+    }
+
+    var isAction: Bool {
+        !(action?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
 }
 
 enum BookSourceServiceError: LocalizedError {
@@ -201,6 +212,17 @@ final class BookSourceService {
         return items
     }
 
+    /// 执行发现页脚本返回的 `type: button` / `action`，并让下一次分类读取重新求值。
+    func performExploreAction(_ action: String, source: BookSource) async {
+        let trimmed = action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let code = LegadoRuleEngine.jsBody(trimmed) ?? trimmed
+        let context = LegadoRuleContext(source: source,
+                                        baseURL: URL(string: source.sourceURL))
+        _ = LegadoJavaScriptEngine.shared.evaluate(code, result: "", context: context)
+        categoryCache[source.id] = nil
+    }
+
     private func parseCategoryObjects(_ object: Any, source: BookSource) -> [BookSourceCategory] {
         var array: [Any] = []
         if let list = object as? [Any] {
@@ -213,19 +235,9 @@ final class BookSourceService {
         var items: [BookSourceCategory] = []
         for item in array {
             guard let dict = item as? [String: Any] else { continue }
-            let title = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
-            guard !title.isEmpty else { continue }
-            // 显式 `url: ""` 是阅读 3.0 的分组标题，只作分隔，不能回退成书源首页；
-            // 只有字段缺失/非字符串时才保留旧的首页回退语义。
-            let url: String
-            if let rawURL = dict["url"] as? String {
-                url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                url = source.sourceURL
+            if let category = LegadoExplore.category(from: dict, source: source) {
+                items.append(category)
             }
-            // 保留 {{page}} / <首页,后续页> 模板，翻页时由 prepareRequest 按页展开；
-            // 在这里提前按第 1 页展开会把页码烧死，第二页就再也请求不到。
-            items.append(BookSourceCategory(name: title, url: url))
         }
         return items
     }
@@ -871,9 +883,15 @@ final class BookSourceService {
             }
             return nil
         }
-        let (path, _, _) = LegadoRuleEngine.splitRegex(rule)
-        guard path.hasPrefix("$"), let json else { return nil }
+        guard let path = Self.initJSONPath(rule), let json else { return nil }
         return LegadoJSONPath.values(path, in: json).first
+    }
+
+    /// `init` 的 JSONPath 允许省略 `$`（七猫写作 `data.book`），统一补成标准路径。
+    static func initJSONPath(_ rule: String) -> String? {
+        let (path, _, _) = LegadoRuleEngine.splitRegex(rule)
+        guard !path.isEmpty else { return nil }
+        return path.hasPrefix("$") ? path : "$." + path
     }
 
     /// 解析 JSON 文本；不是合法 JSON 时返回 nil（HTML 页面不应被当成 JSON 处理）。
@@ -2149,16 +2167,16 @@ final class BookSourceService {
         // 容器里有多个 `<a>`（封面、书名、最新章节）时取第一个链接。
         let bookRaw = LegadoRuleEngine.firstValue(rule["bookUrl"] ?? "", in: [node],
                                                   context: context)
-        let spec = LegadoRequestSpec.objectSpec(from: bookRaw)
+        let target = resolvedBookTarget(bookRaw, base: base)
         return RemoteBook(sourceID: source.id,
                           name: name,
                           author: value("author"),
                           kind: value("kind"),
                           intro: value("intro"),
                           coverURL: resolve(coverRaw, base: base),
-                          bookURL: resolve(spec?.url ?? bookRaw, base: base),
+                          bookURL: target.url,
                           lastChapter: value("lastChapter"),
-                          requestSpec: spec)
+                          requestSpec: target.requestSpec)
     }
 
     private func makeBook(fromJSON item: Any,
@@ -2173,16 +2191,31 @@ final class BookSourceService {
         let name = value("name").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
         let bookRaw = value("bookUrl")
-        let spec = LegadoRequestSpec.objectSpec(from: bookRaw)
+        let target = resolvedBookTarget(bookRaw, base: base)
         return RemoteBook(sourceID: source.id,
                           name: name,
                           author: value("author"),
                           kind: value("kind"),
                           intro: value("intro"),
                           coverURL: resolve(value("coverUrl"), base: base),
-                          bookURL: resolve(spec?.url ?? bookRaw, base: base),
+                          bookURL: target.url,
                           lastChapter: value("lastChapter"),
-                          requestSpec: spec)
+                          requestSpec: target.requestSpec)
+    }
+
+    /// 列表里的 `bookUrl` 既可能是普通地址，也可能以 `,{method,body,headers}`
+    /// 或对象形式携带整份请求规格。先拆规格再解析地址，避免把 JSON 拼进 URL。
+    func resolvedBookTarget(_ raw: String,
+                            base: URL?) -> (url: String, requestSpec: LegadoRequestSpec?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", nil) }
+        let objectSpec = LegadoRequestSpec.objectSpec(from: trimmed)
+        var spec = objectSpec ?? LegadoRequestSpec.parse(trimmed)
+        let hasSpec = objectSpec != nil || spec.hasRequestOptions
+        let url = resolve(spec.url, base: base)
+        guard hasSpec else { return (url, nil) }
+        spec.url = url
+        return (url, spec)
     }
 
     /// JSON 书籍对象上的字段求值：兼容 `$.name`、`name` 与 `@js:` 三种写法。
@@ -2387,14 +2420,15 @@ final class BookSourceService {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         if trimmed.lowercased().hasPrefix("data:") { return trimmed }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-            return BookSourceNetwork.makeURL(trimmed)?.absoluteString ?? ""
+        let requestURL = LegadoRequestSpec.parse(trimmed).url
+        if requestURL.hasPrefix("http://") || requestURL.hasPrefix("https://") {
+            return BookSourceNetwork.makeURL(requestURL)?.absoluteString ?? ""
         }
-        if trimmed.hasPrefix("//") {
-            return BookSourceNetwork.makeURL("https:" + trimmed)?.absoluteString ?? ""
+        if requestURL.hasPrefix("//") {
+            return BookSourceNetwork.makeURL("https:" + requestURL)?.absoluteString ?? ""
         }
-        guard let base else { return trimmed }
-        return URL(string: trimmed, relativeTo: base)
+        guard let base else { return requestURL }
+        return URL(string: requestURL, relativeTo: base)
             .flatMap(BookSourceURLValidator.validated)?.absoluteString ?? ""
     }
 

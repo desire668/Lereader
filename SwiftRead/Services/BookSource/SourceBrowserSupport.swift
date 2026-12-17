@@ -18,6 +18,24 @@ enum SourceBrowserTarget {
         return nil
     }
 
+    /// 章节请求被验证页拦截时，优先从失败的章节地址开始验证；
+    /// 地址不安全或不可用时再安全回退到书源首页。
+    static func startURL(for source: BookSource,
+                         preferredURL: URL?,
+                         policy: WebContextSecurityPolicy = .standard) -> URL? {
+        if let preferredURL,
+           let scheme = preferredURL.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           policy.allows(preferredURL) {
+            var components = URLComponents(url: preferredURL, resolvingAgainstBaseURL: false)
+            components?.fragment = nil
+            if let normalized = components?.url {
+                return normalized
+            }
+        }
+        return startURL(for: source, policy: policy)
+    }
+
     private static func validBaseURL(_ raw: String,
                                      policy: WebContextSecurityPolicy) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

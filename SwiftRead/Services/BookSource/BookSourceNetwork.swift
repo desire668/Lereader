@@ -93,6 +93,16 @@ enum BookSourceNetworkError: LocalizedError {
         httpFailure?.category == .challenge
     }
 
+    /// 需要用户在网页上下文里完成站点验证时，应打开的实际章节地址。
+    ///
+    /// 优先回到原始请求地址：重定向后的地址可能是一次性挑战端点，直接重开容易失效。
+    var websiteVerificationURL: URL? {
+        guard let failure = httpFailure,
+              failure.category == .challenge else { return nil }
+        return BookSourceNetwork.makeURL(failure.url)
+            ?? BookSourceNetwork.makeURL(failure.finalURL)
+    }
+
     /// 用于诊断报告；永不包含请求头原文、Cookie、Authorization 或 Token。
     var diagnosticDescription: String {
         if let failure = httpFailure {

@@ -38,19 +38,36 @@ struct LegadoRequestSpec: Hashable, Codable, Sendable {
             let jsonPart = String(trimmed[range.upperBound...])
             // 书源里 `,{'headers':{...}}` 这种单引号写法很常见，先原样解析，失败再统一换引号。
             if let object = Self.jsonObject("{" + jsonPart) {
-                var spec = LegadoRequestSpec(url: String(trimmed[..<range.lowerBound]))
-                if let method = object["method"] as? String { spec.method = method.uppercased() }
-                if let body = Self.bodyString(object["body"]) { spec.body = body }
-                if let charset = object["charset"] as? String { spec.charset = charset }
-                if let headers = object["headers"] as? [String: Any] {
-                    spec.headers = headers.reduce(into: [:]) { $0["\($1.key)"] = "\($1.value)" }
-                }
-                applyOptions(object, to: &spec)
-                return spec
+                return Self.requestSpec(url: String(trimmed[..<range.lowerBound]),
+                                        options: object)
             }
             searchRange = trimmed.startIndex..<range.lowerBound
         }
+        // 旧版本曾把整个请求模板当作普通 URL 解析，导致 `,{"headers":...}`
+        // 被百分号编码。详情 / 目录地址已持久化时仍要能还原请求规格。
+        if let comma = trimmed.lastIndex(of: ",") {
+            let encoded = String(trimmed[trimmed.index(after: comma)...])
+            if let decoded = encoded.removingPercentEncoding,
+               decoded.hasPrefix("{") {
+                if let object = Self.jsonObject(decoded) {
+                    return Self.requestSpec(url: String(trimmed[..<comma]),
+                                            options: object)
+                }
+            }
+        }
         return LegadoRequestSpec(url: trimmed)
+    }
+
+    private static func requestSpec(url: String, options: [String: Any]) -> LegadoRequestSpec {
+        var spec = LegadoRequestSpec(url: url)
+        if let method = options["method"] as? String { spec.method = method.uppercased() }
+        if let body = Self.bodyString(options["body"]) { spec.body = body }
+        if let charset = options["charset"] as? String { spec.charset = charset }
+        if let headers = options["headers"] as? [String: Any] {
+            spec.headers = headers.reduce(into: [:]) { $0["\($1.key)"] = "\($1.value)" }
+        }
+        applyOptions(options, to: &spec)
+        return spec
     }
 
     private static func jsonObject(_ text: String) -> [String: Any]? {
@@ -259,32 +276,49 @@ enum LegadoExplore {
         if let array = node as? [Any] {
             for element in array {
                 if let dict = element as? [String: Any] {
-                    let title = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
-                    guard !title.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-                    // 阅读 3.0 中显式空 url 是分组标题，只作分隔，不能当作书源首页请求。
-                    let url: String
-                    if let rawURL = dict["url"] as? String {
-                        url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                    } else {
-                        url = source.sourceURL
+                    if let category = category(from: dict, source: source) {
+                        items.append(category)
                     }
-                    items.append(BookSourceCategory(name: title, url: url))
                 } else if element is [Any] {
                     collectCategories(element, into: &items, source: source)
                 }
             }
         } else if let dict = node as? [String: Any] {
-            let title = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
-            if !title.isEmpty {
-                let url: String
-                if let rawURL = dict["url"] as? String {
-                    url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                } else {
-                    url = source.sourceURL
-                }
-                items.append(BookSourceCategory(name: title, url: url))
+            if let category = category(from: dict, source: source) {
+                items.append(category)
             }
         }
+    }
+
+    /// 统一解析发现列表项。
+    ///
+    /// - `action` / `type: button` 是交互按钮，不是分类请求；不能把缺失的 url 回退成首页。
+    /// - 显式 `url: ""` 是分组标题，保留为空以便界面只读展示。
+    /// - 其他缺失 url 的旧书源仍保留首页回退兼容。
+    static func category(from dict: [String: Any],
+                         source: BookSource) -> BookSourceCategory? {
+        let rawTitle = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
+        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        let rawURL = (dict["url"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let action = (dict["action"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = ((dict["type"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let interactive = kind == "button" || !(action?.isEmpty ?? true)
+        let url: String
+        if interactive {
+            url = ""
+        } else if let rawURL {
+            url = rawURL
+        } else {
+            url = source.sourceURL
+        }
+        return BookSourceCategory(name: title,
+                                  url: url,
+                                  action: action?.isEmpty == true ? nil : action)
     }
 }
 

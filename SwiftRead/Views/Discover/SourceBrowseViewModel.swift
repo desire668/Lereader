@@ -10,6 +10,7 @@ import Combine
 final class SourceBrowseViewModel: ObservableObject {
     typealias CategoriesLoader = (BookSource) async -> [BookSourceCategory]
     typealias BooksLoader = (BookSourceCategory, BookSource, Int, Bool) async throws -> [RemoteBook]
+    typealias CategoryActionRunner = (BookSourceCategory, BookSource) async -> Void
 
     /// 单个分类的分页状态：页码、已加载书籍、去重集合与翻页进度。
     ///
@@ -50,6 +51,7 @@ final class SourceBrowseViewModel: ObservableObject {
 
     private let categoriesLoader: CategoriesLoader
     private let booksLoader: BooksLoader
+    private let categoryActionRunner: CategoryActionRunner
     private let defaults: UserDefaults
     /// 分类选择按书源稳定键记住，返回同一书源时恢复。
     private let categoryKey: String
@@ -68,11 +70,16 @@ final class SourceBrowseViewModel: ObservableObject {
                                                        source: source,
                                                        page: page,
                                                        forceRefresh: force)
+         },
+         categoryActionRunner: @escaping CategoryActionRunner = { category, source in
+             await BookSourceService.shared.performExploreAction(category.action ?? "",
+                                                                   source: source)
          }) {
         self.source = source
         self.defaults = defaults
         self.categoriesLoader = categoriesLoader
         self.booksLoader = booksLoader
+        self.categoryActionRunner = categoryActionRunner
         self.categoryKey = "discover.category.\(source.dedupeKey)"
     }
 
@@ -115,9 +122,55 @@ final class SourceBrowseViewModel: ObservableObject {
 
     /// 分类切换：只换当前分类，不动书源。
     func select(_ category: BookSourceCategory) async {
-        guard !category.url.isEmpty else { return }
-        guard !isUnavailable, selectedCategory?.name != category.name else { return }
+        guard !isUnavailable else { return }
+        if category.isAction {
+            await runExploreAction(category)
+            return
+        }
+        guard !category.url.isEmpty, selectedCategory?.name != category.name else { return }
         await activate(category)
+    }
+
+    /// 发现脚本里的按钮动作可能切换频道、筛选条件或折叠分组。
+    /// 执行后重新求值分类；分类地址没变时保留当前书籍，避免无意义的重新请求。
+    private func runExploreAction(_ category: BookSourceCategory) async {
+        let previous = selectedCategory
+        generation += 1
+        let token = generation
+        await categoryActionRunner(category, source)
+        guard token == generation, !isUnavailable else { return }
+
+        let refreshed = await categoriesLoader(source)
+        guard token == generation, !isUnavailable else { return }
+        categories = refreshed
+        let requestable = refreshed.filter { !$0.url.isEmpty }
+        guard !requestable.isEmpty else {
+            selectedCategory = nil
+            books = []
+            return
+        }
+
+        if let previous,
+           let unchanged = requestable.first(where: {
+               $0.name == previous.name && $0.url == previous.url
+           }) {
+            selectedCategory = unchanged
+            return
+        }
+
+        pageStates.removeAll()
+        let storedName = defaults.string(forKey: categoryKey)
+        let target = previous.flatMap { previous in
+            requestable.first { $0.name == previous.name }
+        } ?? storedName.flatMap { name in
+            requestable.first { $0.name == name }
+        } ?? requestable.first
+        if let target {
+            await activate(target)
+        } else {
+            selectedCategory = nil
+            books = []
+        }
     }
 
     /// 下拉刷新 / 首页失败重试：重置当前分类的分页状态，强制重拉第一页。

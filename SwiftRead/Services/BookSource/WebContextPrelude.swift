@@ -453,10 +453,38 @@ enum WebContextScript {
   if (sourceObj.name === undefined) { sourceObj.name = str(sourceInfo.name); }
   sourceObj.getKey = function () { return str(sourceInfo.key); };
   sourceObj.getName = function () { return str(sourceInfo.name); };
-  sourceObj.getVariable = function (key) { return java.get(key); };
-  sourceObj.putVariable = function (key, value) { return java.put(key, value); };
-  sourceObj.setVariable = sourceObj.putVariable;
-  sourceObj.removeVariable = function (key) { java.remove(key); };
+  var sourceVariableKey = '__swiftread_legado_source_variable__';
+  sourceObj.getVariable = function (key) {
+    if (arguments.length === 0 || key === undefined || key === null) {
+      return Object.prototype.hasOwnProperty.call(vars, sourceVariableKey)
+        ? str(vars[sourceVariableKey]) : '';
+    }
+    return java.get(str(key));
+  };
+  sourceObj.putVariable = function (key, value) {
+    if (arguments.length < 2) { return sourceObj.setVariable(key); }
+    return sourceObj.setVariable(key, value);
+  };
+  sourceObj.setVariable = function () {
+    if (arguments.length === 0) {
+      java.put(sourceVariableKey, '');
+      return '';
+    }
+    if (arguments.length === 1) {
+      var whole = (arguments[0] === undefined || arguments[0] === null)
+        ? '' : str(arguments[0]);
+      java.put(sourceVariableKey, whole);
+      return arguments[0];
+    }
+    return java.put(arguments[0], arguments[1]);
+  };
+  sourceObj.removeVariable = function (key) {
+    if (arguments.length === 0 || key === undefined || key === null) {
+      java.remove(sourceVariableKey);
+    } else {
+      java.remove(str(key));
+    }
+  };
   sourceObj.get = function (key, defaultValue) {
     var value = java.get(key);
     return (value === '' && defaultValue !== undefined) ? defaultValue : value;

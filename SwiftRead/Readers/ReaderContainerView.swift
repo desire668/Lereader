@@ -2,6 +2,13 @@ import SwiftUI
 import SwiftData
 import os.log
 
+private struct ReaderBrowserPresentation: Identifiable {
+    let id = UUID()
+    let source: BookSource
+    let startURL: URL?
+    let recovery: BrowserVerificationRequest?
+}
+
 struct ReaderContainerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
@@ -33,7 +40,8 @@ struct ReaderContainerView: View {
     @State private var imagePreview: ReaderImagePreview?
     /// 半屏换源 Sheet（与详情页共用同一个界面）。
     @State private var showSourceSwitch = false
-    @State private var browserSource: BookSource?
+    @State private var browserPresentation: ReaderBrowserPresentation?
+    @State private var pendingVerificationRetry: BrowserVerificationRequest?
     /// 换源成功后等 Sheet 收起再重开文档，避免在弹层动画期间重排。
     @State private var pendingSourceReload = false
 
@@ -118,6 +126,11 @@ struct ReaderContainerView: View {
         .ignoresSafeArea()
         .statusBarHidden(!vm.showChrome)
         .persistentSystemOverlays(vm.showChrome ? .automatic : .hidden)
+        .onChange(of: vm.browserVerificationRequest) { _, request in
+            if let request {
+                presentBrowserVerification(request)
+            }
+        }
         .onDisappear {
             hideTask?.cancel()
             vm.close()
@@ -186,8 +199,17 @@ struct ReaderContainerView: View {
             }
             .environmentObject(appSettings)
         }
-        .sheet(item: $browserSource) { source in
-            SourceBrowserSheet(source: source)
+        .sheet(item: $browserPresentation, onDismiss: {
+            let recovery = pendingVerificationRetry
+            pendingVerificationRetry = nil
+            if let recovery {
+                Task { await vm.retryAfterWebsiteVerification(recovery) }
+            }
+        }) { presentation in
+            SourceBrowserSheet(source: presentation.source,
+                               startURL: presentation.startURL) {
+                pendingVerificationRetry = presentation.recovery
+            }
         }
         .sheet(isPresented: $showStatistics) {
             ReadingStatisticsView(vm: vm)
@@ -298,15 +320,28 @@ struct ReaderContainerView: View {
     private func chapterPlaceholder() -> some View {
         let loading = vm.isLoading
         let failed = vm.currentChapterState == .failed
+        let verification = loading ? nil : vm.currentChapterVerificationRequest
         ReaderPlaceholderView(theme: vm.theme,
-                              icon: failed ? "exclamationmark.triangle" : "text.book.closed",
+                              icon: verification != nil
+                                  ? "checkmark.shield"
+                                  : (failed ? "exclamationmark.triangle" : "text.book.closed"),
                               isLoading: loading,
                               message: loading
                                   // 文档还没就绪（远程书在取目录）是「加载」；文档就绪后排版才是「排版」。
                                   ? (vm.document == nil ? "正在加载《\(book.title)》" : "正在排版《\(book.title)》")
                                   : (vm.chapterErrorText ?? (failed ? "这一段没有可显示的正文" : "正在准备本章内容…")),
-                              primaryTitle: loading ? nil : (vm.document?.format == .remote ? "重新加载" : "重新排版"),
-                              onPrimary: loading ? nil : { Task { await vm.retryCurrentChapter() } },
+                              primaryTitle: loading
+                                  ? nil
+                                  : (verification != nil
+                                      ? "验证网站"
+                                      : (vm.document?.format == .remote ? "重新加载" : "重新排版")),
+                              onPrimary: loading ? nil : {
+                                  if let verification {
+                                      presentBrowserVerification(verification)
+                                  } else {
+                                      Task { await vm.retryCurrentChapter() }
+                                  }
+                              },
                               secondaryTitle: (!loading && vm.hasNextChapter) ? "下一章" : nil,
                               onSecondary: (!loading && vm.hasNextChapter)
                                   ? { Task { await vm.jumpToChapter(offset: 1) } }
@@ -512,7 +547,10 @@ struct ReaderContainerView: View {
                     }
                     if let source = currentSource {
                         Button {
-                            browserSource = source
+                            browserPresentation = ReaderBrowserPresentation(
+                                source: source,
+                                startURL: nil,
+                                recovery: nil)
                         } label: {
                             Label("打开源网址", systemImage: "globe")
                         }
@@ -620,6 +658,14 @@ struct ReaderContainerView: View {
     private var currentSource: BookSource? {
         guard book.isRemote, let link = book.remoteLink else { return nil }
         return sourceStore.source(url: link.sourceURL)
+    }
+
+    private func presentBrowserVerification(_ request: BrowserVerificationRequest) {
+        guard browserPresentation == nil, let source = currentSource else { return }
+        browserPresentation = ReaderBrowserPresentation(
+            source: source,
+            startURL: request.url,
+            recovery: request)
     }
 
     private func bottomTool(icon: String,

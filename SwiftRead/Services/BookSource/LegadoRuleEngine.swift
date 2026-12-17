@@ -994,8 +994,13 @@ enum LegadoRuleEngine {
             default:
                 // `source.getVariable('token')`：直接读持久化变量，避免模板退化成空串。
                 if name.hasPrefix("getVariable("), name.hasSuffix(")") {
-                    var key = String(name.dropFirst("getVariable(".count).dropLast())
-                    key = key.trimmingCharacters(in: .whitespaces)
+                    let argument = String(name.dropFirst("getVariable(".count).dropLast())
+                        .trimmingCharacters(in: .whitespaces)
+                    guard !argument.isEmpty else {
+                        return BookSourceVariableStore.shared.sourceVariable(
+                            for: context.source.sourceURL)
+                    }
+                    let key = argument
                         .trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
                     return BookSourceVariableStore.shared.variable(key, for: context.source.sourceURL) ?? ""
                 }

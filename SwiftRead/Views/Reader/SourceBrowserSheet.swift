@@ -39,6 +39,7 @@ final class SourceBrowserViewModel: NSObject, ObservableObject {
 
     private let logger = Logger(subsystem: "com.swiftread.app", category: "SourceBrowser")
     private var context: SourceBrowserContext?
+    private let preferredStartURL: URL?
     private var observations: [NSKeyValueObservation] = []
     private var started = false
     private var closing = false
@@ -55,15 +56,19 @@ final class SourceBrowserViewModel: NSObject, ObservableObject {
     /// 只用于本页 Cookie 对账，不扩大到第三方子资源。
     private var navigationHosts: Set<String> = []
 
-    init(source: BookSource) {
+    init(source: BookSource, startURL: URL? = nil) {
         self.source = source
+        self.preferredStartURL = startURL
         super.init()
     }
 
     func start() async {
         guard !started, !closed else { return }
         started = true
-        guard let context = await WebContextService.shared.openSourceBrowser(source: source) else {
+        guard let context = await WebContextService.shared.openSourceBrowser(
+            source: source,
+            startURL: preferredStartURL
+        ) else {
             status = .failed("无法确定源站地址")
             return
         }
@@ -81,13 +86,13 @@ final class SourceBrowserViewModel: NSObject, ObservableObject {
         view.uiDelegate = self
         webView = view
         observe(view)
-        loadHome()
+        loadInitialURL()
     }
 
     func reload() {
         guard let view = webView else { return }
         if view.url == nil {
-            loadHome()
+            loadInitialURL()
         } else {
             beginMainNavigation(url: view.url, status: .loading)
             activeMainNavigation = view.reload()
@@ -96,13 +101,24 @@ final class SourceBrowserViewModel: NSObject, ObservableObject {
     }
 
     func loadHome() {
-        guard let context, let webView else { return }
-        beginMainNavigation(url: context.startURL, status: .loading)
-        let request = URLRequest(url: context.startURL,
+        guard let context else { return }
+        let homeURL = SourceBrowserTarget.startURL(for: source) ?? context.startURL
+        load(homeURL, label: "home")
+    }
+
+    private func loadInitialURL() {
+        guard let context else { return }
+        load(context.startURL, label: "start")
+    }
+
+    private func load(_ url: URL, label: String) {
+        guard let webView else { return }
+        beginMainNavigation(url: url, status: .loading)
+        let request = URLRequest(url: url,
                                  cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: 60)
         activeMainNavigation = webView.load(request)
-        logger.info("[SourceBrowser] loadHome url=\(SourceBrowserURLDiagnostics.safeURL(context.startURL), privacy: .public)")
+        logger.info("[SourceBrowser] load\(label.capitalized) url=\(SourceBrowserURLDiagnostics.safeURL(url), privacy: .public)")
     }
 
     func goBack() {
@@ -117,15 +133,23 @@ final class SourceBrowserViewModel: NSObject, ObservableObject {
         activeMainNavigation = view.goForward()
     }
 
-    func completeVerification() async {
-        guard !closed else { return }
+    @discardableResult
+    func completeVerification() async -> Bool {
+        guard !closed else { return false }
         challengeMonitorTask?.cancel()
         let stillChallenge = await detectChallengeState() != .none
         logger.info("[SourceBrowser] completeVerification stillChallenge=\(stillChallenge, privacy: .public)")
         await syncCookies()
-        guard !closed else { return }
+        guard !closed else { return false }
+        let pageFailed: Bool
+        if case .failed = status {
+            pageFailed = true
+        } else {
+            pageFailed = false
+        }
         status = .synced
         diagnosticNotice = stillChallenge ? "当前仍停留在验证页" : nil
+        return !stillChallenge && !pageFailed
     }
 
     func close() async {
@@ -556,9 +580,14 @@ struct SourceBrowserWebView: UIViewRepresentable {
 struct SourceBrowserSheet: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var vm: SourceBrowserViewModel
+    private let onVerified: (() -> Void)?
 
-    init(source: BookSource) {
-        _vm = StateObject(wrappedValue: SourceBrowserViewModel(source: source))
+    init(source: BookSource,
+         startURL: URL? = nil,
+         onVerified: (() -> Void)? = nil) {
+        _vm = StateObject(wrappedValue: SourceBrowserViewModel(source: source,
+                                                              startURL: startURL))
+        self.onVerified = onVerified
     }
 
     var body: some View {
@@ -654,7 +683,12 @@ struct SourceBrowserSheet: View {
                     .textSelection(.enabled)
                 Spacer(minLength: 8)
                 Button("完成验证") {
-                    Task { await vm.completeVerification() }
+                    Task {
+                        if await vm.completeVerification() {
+                            onVerified?()
+                            dismiss()
+                        }
+                    }
                 }
                 .font(.system(size: 12, weight: .semibold))
                 .disabled(vm.webView == nil)

@@ -382,14 +382,43 @@ final class LegadoJavaScriptEngine {
             return value;
         };
         java.remove = function (key) { if (java.__remove) { java.__remove(String(key)); } };
+        java.refreshExplore = function () {};
         // source.getVariable / putVariable / setVariable / removeVariable（阅读 3.0 的常见写法）
+        // 阅读 3.0 无参 getVariable() / 单参 setVariable(value) 读写「整段书源变量」；
+        // 现有按 key 读写写法继续保留，二者共用持久化作用域。
         if (typeof source !== 'undefined' && source) {
+            var __sourceVariableKey = '__swiftread_legado_source_variable__';
             source.getVariable = function (key) {
-                return java.get(key === undefined ? '' : String(key));
+                if (arguments.length === 0 || key === undefined || key === null) {
+                    return java.__get ? java.__get(__sourceVariableKey) : '';
+                }
+                return java.get(String(key));
             };
-            source.putVariable = function (key, value) { java.put(key, value); return value; };
-            source.setVariable = function (key, value) { java.put(key, value); return value; };
-            source.removeVariable = function (key) { java.remove(key); };
+            source.putVariable = function (key, value) {
+                if (arguments.length < 2) { return source.setVariable(key); }
+                return source.setVariable(key, value);
+            };
+            source.setVariable = function () {
+                if (arguments.length === 0) {
+                    if (java.__put) { java.__put(__sourceVariableKey, ''); }
+                    return '';
+                }
+                if (arguments.length === 1) {
+                    var whole = (arguments[0] === undefined || arguments[0] === null)
+                        ? '' : String(arguments[0]);
+                    if (java.__put) { java.__put(__sourceVariableKey, whole); }
+                    return arguments[0];
+                }
+                java.put(String(arguments[0]), arguments[1]);
+                return arguments[1];
+            };
+            source.removeVariable = function (key) {
+                if (arguments.length === 0 || key === undefined || key === null) {
+                    java.remove(__sourceVariableKey);
+                } else {
+                    java.remove(String(key));
+                }
+            };
         }
         function __resp(raw) {
             var o = {};

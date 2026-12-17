@@ -40,6 +40,19 @@ struct ReaderNoteDraft: Identifiable {
     var note: String = ""
 }
 
+struct BrowserVerificationRequest: Identifiable, Equatable {
+    let id = UUID()
+    let chapter: Int
+    let url: URL
+    let characterOffset: Int?
+
+    init(chapter: Int, url: URL, characterOffset: Int? = nil) {
+        self.chapter = chapter
+        self.url = url
+        self.characterOffset = characterOffset
+    }
+}
+
 @MainActor
 final class ReaderViewModel: ObservableObject {
     let book: Book
@@ -74,6 +87,8 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var contentUnavailable = false
     /// 当前章节加载失败的具体原因（网络 / 空正文 / 质量不合格），供占位页展示。
     @Published private(set) var chapterErrorText: String?
+    /// 当前章节需要进入内置浏览器完成站点验证。
+    @Published private(set) var browserVerificationRequest: BrowserVerificationRequest?
 
     private(set) var document: BookDocument?
     private var context: ModelContext?
@@ -111,6 +126,11 @@ final class ReaderViewModel: ObservableObject {
     private var warmedLayouts: [Int: WarmedChapter] = [:]
     private var toastTask: Task<Void, Never>?
     private var chapterTasks: [Int: Task<Bool, Never>] = [:]
+    private struct ChapterLoadFailure {
+        let message: String
+        let verificationURL: URL?
+    }
+    private var chapterFailures: [Int: ChapterLoadFailure] = [:]
     /// 排版代次：跳章/重排会自增，旧的后台排版结果不会覆盖新的阅读位置。
     private var layoutGeneration = 0
     private var hasLoaded = false
@@ -174,6 +194,12 @@ final class ReaderViewModel: ObservableObject {
     /// 当前章的排版状态（未请求过的章节视为 pending）。
     var currentChapterState: ChapterLayoutState {
         chapterStates[currentChapter] ?? .pending
+    }
+
+    var currentChapterVerificationRequest: BrowserVerificationRequest? {
+        guard let request = browserVerificationRequest,
+              request.chapter == currentChapter else { return nil }
+        return request
     }
 
     // MARK: - 生命周期
@@ -293,6 +319,8 @@ final class ReaderViewModel: ObservableObject {
         layoutStoreSignature = ""
         chapterStates.removeAll()
         chapterErrorText = nil
+        browserVerificationRequest = nil
+        chapterFailures.removeAll()
         contentUnavailable = false
         currentSnapshot = nil
         nextSnapshot = nil
@@ -440,6 +468,9 @@ final class ReaderViewModel: ObservableObject {
             nextSnapshot = nil
             previousSnapshot = nil
             chapterPageCount = 0
+            if document?.format == .remote {
+                presentChapterFailure(chapter: targetChapter, characterOffset: anchor)
+            }
             return
         }
         contentUnavailable = false
@@ -472,6 +503,7 @@ final class ReaderViewModel: ObservableObject {
            styledContents[index] != nil,
            pageRangesForPrepared(index) != nil {
             chapterStates[index] = .completed
+            markChapterPrepared(index)
             if index == currentChapter { chapterErrorText = nil }
             return true
         }
@@ -480,6 +512,7 @@ final class ReaderViewModel: ObservableObject {
         }
 
         chapterStates[index] = .layingOut
+        chapterFailures[index] = nil
         if index == currentChapter { chapterErrorText = nil }
         // 预缓存排版预热命中：直接复用预热产物，零网络零排版等待。
         if let warmed = warmedLayouts[index], !warmed.ranges.isEmpty {
@@ -488,6 +521,7 @@ final class ReaderViewModel: ObservableObject {
             styledContents[index] = warmed.styled
             pageRanges[index] = warmed.ranges
             chapterStates[index] = .completed
+            markChapterPrepared(index)
             cachedChapterIndexes.insert(index)
             if index == currentChapter { chapterErrorText = nil }
             return true
@@ -527,9 +561,10 @@ final class ReaderViewModel: ObservableObject {
                 return false
             } catch {
                 self.chapterStates[index] = .failed
+                let failure = self.makeChapterFailure(error)
+                self.chapterFailures[index] = failure
                 if index == self.currentChapter {
-                    self.chapterErrorText = (error as? LocalizedError)?.errorDescription
-                        ?? error.localizedDescription
+                    self.chapterErrorText = failure.message
                 }
                 return false
             }
@@ -537,7 +572,26 @@ final class ReaderViewModel: ObservableObject {
         chapterTasks[index] = task
         let result = await task.value
         chapterTasks[index] = nil
+        if result { markChapterPrepared(index) }
         return result
+    }
+
+    private func markChapterPrepared(_ index: Int) {
+        chapterFailures[index] = nil
+        if browserVerificationRequest?.chapter == index {
+            browserVerificationRequest = nil
+        }
+    }
+
+    private func makeChapterFailure(_ error: Error) -> ChapterLoadFailure {
+        if let network = error as? BookSourceNetworkError,
+           let verificationURL = network.websiteVerificationURL {
+            return ChapterLoadFailure(message: network.localizedDescription,
+                                      verificationURL: verificationURL)
+        }
+        let message = (error as? LocalizedError)?.errorDescription
+            ?? error.localizedDescription
+        return ChapterLoadFailure(message: message, verificationURL: nil)
     }
 
     private func pageRangesForPrepared(_ chapter: Int) -> [NSRange]? {
@@ -726,11 +780,12 @@ final class ReaderViewModel: ObservableObject {
         let targetChapter = min(max(chapter, 0), max(chapters.count - 1, 0))
         layoutGeneration &+= 1
         let generation = layoutGeneration
-        guard await prepareChapter(targetChapter) else {
-            showToast("这一段暂时无法显示")
+        let prepared = await prepareChapter(targetChapter)
+        guard generation == layoutGeneration else { return }
+        guard prepared else {
+            presentChapterFailure(chapter: targetChapter, characterOffset: nil)
             return
         }
-        guard generation == layoutGeneration else { return }
         guard let ranges = pageRanges(for: targetChapter), !ranges.isEmpty else {
             showToast("这一段暂时无法显示")
             return
@@ -751,11 +806,13 @@ final class ReaderViewModel: ObservableObject {
         let targetChapter = min(max(chapter, 0), max(chapters.count - 1, 0))
         layoutGeneration &+= 1
         let generation = layoutGeneration
-        guard await prepareChapter(targetChapter) else {
-            showToast("这一段暂时无法显示")
+        let prepared = await prepareChapter(targetChapter)
+        guard generation == layoutGeneration else { return }
+        guard prepared else {
+            presentChapterFailure(chapter: targetChapter,
+                                  characterOffset: characterOffset)
             return
         }
-        guard generation == layoutGeneration else { return }
         guard let ranges = pageRanges(for: targetChapter), !ranges.isEmpty else {
             showToast("这一段暂时无法显示")
             return
@@ -806,11 +863,43 @@ final class ReaderViewModel: ObservableObject {
     /// 当前章排版失败时的重试入口（例如章节内容为空或分页异常）。
     func retryCurrentChapter() async {
         chapterErrorText = nil
+        chapterFailures[currentChapter] = nil
+        if browserVerificationRequest?.chapter == currentChapter {
+            browserVerificationRequest = nil
+        }
         chapterStates[currentChapter] = .pending
         pageRanges[currentChapter] = nil
         contents[currentChapter] = nil
         styledContents[currentChapter] = nil
         await relayout(anchor: nil, chapter: currentChapter)
+    }
+
+    /// 站点验证完成后，从失败章节原处重试，不把用户丢回当前已缓存的上一章。
+    func retryAfterWebsiteVerification(_ request: BrowserVerificationRequest) async {
+        guard chapters.indices.contains(request.chapter) else { return }
+        browserVerificationRequest = nil
+        chapterFailures[request.chapter] = nil
+        if let characterOffset = request.characterOffset {
+            await jumpToLocation(chapter: request.chapter,
+                                 characterOffset: characterOffset)
+        } else if request.chapter == currentChapter {
+            await retryCurrentChapter()
+        } else {
+            await jumpTo(chapter: request.chapter, page: 0)
+        }
+    }
+
+    private func presentChapterFailure(chapter: Int, characterOffset: Int?) {
+        guard let failure = chapterFailures[chapter] else { return }
+        if let verificationURL = failure.verificationURL {
+            browserVerificationRequest = BrowserVerificationRequest(
+                chapter: chapter,
+                url: verificationURL,
+                characterOffset: characterOffset)
+            showToast("需要完成网站验证")
+        } else {
+            showToast(failure.message)
+        }
     }
 
     /// 手势开始翻页前确保相邻页已准备好。

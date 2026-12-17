@@ -9,6 +9,10 @@ import os
 final class BookSourceVariableStore {
     static let shared = BookSourceVariableStore()
 
+    /// 阅读 3.0 `source.getVariable()` / `source.setVariable(value)` 保存的整段变量。
+    /// 与按 key 存取的普通书源变量共用持久化文件，但不应暴露给 `all(for:)` 调用方。
+    static let sourceVariableKey = "__swiftread_legado_source_variable__"
+
     private let lock = NSLock()
     private var storage: [String: [String: String]] = [:]
     /// 书籍级变量：key 为「书源作用域 + 分隔符 + 书籍地址」，与书源变量严格隔离。
@@ -48,6 +52,15 @@ final class BookSourceVariableStore {
         return storage[sourceKey]?[key]
     }
 
+    func sourceVariable(for sourceKey: String) -> String {
+        variable(Self.sourceVariableKey, for: sourceKey) ?? ""
+    }
+
+    @discardableResult
+    func setSourceVariable(_ value: String, for sourceKey: String) -> String {
+        setVariable(value, key: Self.sourceVariableKey, for: sourceKey)
+    }
+
     @discardableResult
     func setVariable(_ value: String, key: String, for sourceKey: String) -> String {
         guard !key.isEmpty else { return value }
@@ -73,6 +86,15 @@ final class BookSourceVariableStore {
     }
 
     func all(for sourceKey: String) -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        var values = storage[sourceKey] ?? [:]
+        values.removeValue(forKey: Self.sourceVariableKey)
+        return values
+    }
+
+    /// 网页上下文需要还原 `source.getVariable()` 的整段变量，因此保留内部键。
+    func webContextVariables(for sourceKey: String) -> [String: String] {
         lock.lock()
         defer { lock.unlock() }
         return storage[sourceKey] ?? [:]

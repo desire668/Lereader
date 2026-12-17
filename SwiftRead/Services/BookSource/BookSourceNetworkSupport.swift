@@ -249,7 +249,8 @@ enum BookSourceForbiddenReason: String, Codable, Sendable {
 
 /// 站点挑战页识别。只读取响应头与正文特征，不执行或绕过挑战。
 enum BookSourceChallengeDetector {
-    static func isCloudflare(headers: [String: String], body: String) -> Bool {
+    /// 只接受明确的挑战信号，避免把 Cloudflare 的普通 5xx / 限流页冒充验证页。
+    static func hasExplicitChallenge(headers: [String: String], body: String) -> Bool {
         let mitigated = BookSourceHTTPHeaderPolicy.value(named: "cf-mitigated", in: headers)?
             .lowercased() ?? ""
         if mitigated.contains("challenge") { return true }
@@ -261,8 +262,13 @@ enum BookSourceChallengeDetector {
             "attention required! | cloudflare",
             "checking your browser before accessing"
         ]
-        if strongMarkers.contains(where: { lower.contains($0) }) { return true }
+        return strongMarkers.contains(where: { lower.contains($0) })
+    }
 
+    static func isCloudflare(headers: [String: String], body: String) -> Bool {
+        if hasExplicitChallenge(headers: headers, body: body) { return true }
+
+        let lower = body.lowercased()
         let server = BookSourceHTTPHeaderPolicy.value(named: "Server", in: headers)?
             .lowercased() ?? ""
         return server.contains("cloudflare")
@@ -785,6 +791,10 @@ enum BookSourceNetworkErrorMapper {
 
     static func statusCategory(statusCode: Int, headers: [String: String], body: String) -> BookSourceHTTPFailureCategory {
         if statusCode == 401 || statusCode == 407 { return .authentication }
+        if [403, 429, 503].contains(statusCode),
+           BookSourceChallengeDetector.hasExplicitChallenge(headers: headers, body: body) {
+            return .challenge
+        }
         if statusCode == 429 { return .rateLimited }
         if (300..<400).contains(statusCode) { return .redirect }
         if statusCode >= 500 { return .serverError }
