@@ -292,7 +292,7 @@ actor ComicImageLoader {
             if let source {
                 sourceHeaders = await MainActor.run { BookSourceService.shared.resolvedHeadersCached(for: source) }
                 sourceURLString = source.sourceURL
-                sourceScope = source.sourceURL
+                sourceScope = source.cookieScope
                 sourceReferer = referer ?? source.sourceURL
             }
         }

@@ -468,7 +468,7 @@ final class LegadoJavaScriptEngine {
                                                                              charset: charset,
                                                                              referer: referer,
                                                                              retry: spec.retry,
-                                                                             cookieScope: source?.sourceURL,
+                                                                             cookieScope: source?.cookieScope,
                                                                              sourceName: source?.name,
                                                                              allowUnsafeMethodRetry: spec.retry != nil)
                 if let bodyJs = spec.bodyJs, let source {
@@ -507,7 +507,7 @@ final class LegadoJavaScriptEngine {
                                                                              body: body.isEmpty ? nil : body,
                                                                              headers: headers,
                                                                              referer: referer,
-                                                                             cookieScope: source?.sourceURL,
+                                                                             cookieScope: source?.cookieScope,
                                                                              sourceName: source?.name)
                 payload["code"] = response.statusCode
                 payload["body"] = response.text

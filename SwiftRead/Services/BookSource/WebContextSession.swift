@@ -37,6 +37,8 @@ final class WebContextSession {
 
     private var webView: WKWebView?
     private var bridge: WebJavaScriptBridge?
+    private var browserWebView: WKWebView?
+    private let dataStore = WKWebsiteDataStore.nonPersistent()
     private var lastLoadedKey: String?
     private var lastLoadedHeaderFingerprint = ""
     private var idleTask: Task<Void, Never>?
@@ -56,6 +58,9 @@ final class WebContextSession {
     var isClosed: Bool { closed }
     /// 是否已经创建过 WebView（池化判据）。
     var hasWebView: Bool { webView != nil }
+    var hasBrowserView: Bool { browserWebView != nil }
+    /// 隐藏规则 WebView 当前最终地址（主框架重定向后可能不同于请求地址）。
+    var currentURL: URL? { webView?.url }
 
     // MARK: - 互斥
 
@@ -193,7 +198,7 @@ final class WebContextSession {
 
     /// 读出 WebView Cookie 存储里的全部 Cookie（是否允许共享由 `WebContextCookieStore` 决定）。
     func snapshotCookies() async -> [WebCookie] {
-        guard let store = webView?.configuration.websiteDataStore.httpCookieStore else { return [] }
+        let store = dataStore.httpCookieStore
         let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
             store.getAllCookies { continuation.resume(returning: $0) }
         }
@@ -203,14 +208,51 @@ final class WebContextSession {
     /// 把 Cookie 灌进 WebView（登录态、书源 header 里拿到的凭证）。
     func applyCookies(_ cookies: [WebCookie]) async {
         guard !cookies.isEmpty else { return }
-        // 上下文使用 nonPersistent 数据存储，必须在创建 WebView 后再写入种子 Cookie。
-        let store = reusableWebView().configuration.websiteDataStore.httpCookieStore
+        let store = dataStore.httpCookieStore
         for cookie in cookies {
             guard let http = WebCookieJar.httpCookie(from: cookie) else { continue }
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 store.setCookie(http) { continuation.resume() }
             }
         }
+    }
+
+    /// 创建供用户手动操作的书源浏览器视图。
+    ///
+    /// 与隐藏规则上下文共享同一个 `WKWebsiteDataStore`，所以 Cookie、localStorage 与
+    /// 站点存储天然属于同一书源；页面启用 JavaScript，但不安装内部消息桥。
+    func makeBrowserWebView(for source: BookSource) -> WKWebView {
+        let headers = BookSourceService.shared.resolvedHeadersCached(for: source)
+        let userAgent = BookSourceHTTPHeaderPolicy.value(named: "User-Agent", in: headers)
+            ?? BookSourceNetwork.defaultUserAgent
+        if let browserWebView {
+            browserWebView.customUserAgent = userAgent
+            return browserWebView
+        }
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = dataStore
+        let preferences = WKWebpagePreferences()
+        preferences.allowsContentJavaScript = true
+        config.defaultWebpagePreferences = preferences
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        #if os(iOS)
+        config.allowsInlineMediaPlayback = true
+        #endif
+
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.customUserAgent = userAgent
+        view.allowsBackForwardNavigationGestures = true
+        browserWebView = view
+        return view
+    }
+
+    /// 关闭人工浏览器视图，保留本会话的数据存储与书源 Cookie。
+    func detachBrowserWebView() {
+        browserWebView?.stopLoading()
+        browserWebView?.navigationDelegate = nil
+        browserWebView?.uiDelegate = nil
+        browserWebView = nil
     }
 
     // MARK: - 生命周期
@@ -244,6 +286,7 @@ final class WebContextSession {
         cancelIdleTeardown()
         closed = true
         dropWebView()
+        detachBrowserWebView()
         while !waiters.isEmpty {
             waiters.removeFirst().resume(throwing: WebJSError.scriptFailed("网页上下文已释放，请重试"))
         }
@@ -264,16 +307,12 @@ final class WebContextSession {
         lastLoadedHeaderFingerprint = ""
     }
 
-    private static let mobileUserAgent =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
-        + "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-
     private func reusableWebView() -> WKWebView {
         if let webView { return webView }
         let config = WKWebViewConfiguration()
         // 每个 WebContext 使用独立的临时数据存储，页面 DOM 与 Cookie 不会跨书源共享。
         // 需要持久化的登录态由 BookSourceCookieStore 按书源 scope 保存，并在加载前显式灌入。
-        config.websiteDataStore = .nonPersistent()
+        config.websiteDataStore = dataStore
         // 关闭页面自身的脚本执行。
         //
         // 章节页常塞满广告 / 埋点脚本（含长轮询与重排循环），在 WKWebView 里跑完
@@ -298,7 +337,7 @@ final class WebContextSession {
 
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844),
                              configuration: config)
-        view.customUserAgent = Self.mobileUserAgent
+        view.customUserAgent = BookSourceNetwork.defaultUserAgent
         view.isHidden = true
         webView = view
         return view
@@ -314,7 +353,7 @@ final class WebContextSession {
         request.timeoutInterval = timeout
         var merged = BookSourceHTTPHeaderPolicy.merged(base: headers)
         let userAgent = BookSourceHTTPHeaderPolicy.value(named: "User-Agent", in: merged)
-            ?? Self.mobileUserAgent
+            ?? BookSourceNetwork.defaultUserAgent
         BookSourceNetwork.setHeader("User-Agent", value: userAgent, in: &merged)
         view.customUserAgent = userAgent
         if let referer, !referer.isEmpty,

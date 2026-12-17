@@ -75,13 +75,41 @@ final class WebContextPool {
             let remaining = max(0, (leases[key] ?? 1) - 1)
             if remaining == 0 {
                 leases.removeValue(forKey: key)
+                session.scheduleIdleTeardown(after: idleInterval)
             } else {
                 leases[key] = remaining
             }
-            session.scheduleIdleTeardown(after: idleInterval)
             evictIfNeeded()
         }
         return try await session.withExclusive { try await body(session) }
+    }
+
+    /// 为内置浏览器保留一个书源会话。
+    ///
+    /// 浏览器由用户控制，可能长时间停留在验证码或登录页，不能占用规则执行锁；
+    /// 但必须持有一份池租约，避免其它书源打开时被容量回收或空闲计时拆掉。
+    func acquireBrowserSession(for sourceKey: String,
+                               policy: WebContextSecurityPolicy = .standard) -> WebContextSession {
+        let session = session(for: sourceKey, policy: policy)
+        let key = Self.normalizedKey(sourceKey)
+        leases[key, default: 0] += 1
+        session.cancelIdleTeardown()
+        session.touch()
+        return session
+    }
+
+    /// 浏览器关闭后释放租约。会话本身仍留在池中，直到正常空闲回收。
+    func releaseBrowserSession(for sourceKey: String) {
+        let key = Self.normalizedKey(sourceKey)
+        let remaining = max(0, (leases[key] ?? 1) - 1)
+        if remaining == 0 {
+            leases.removeValue(forKey: key)
+        } else {
+            leases[key] = remaining
+        }
+        guard remaining == 0, let session = sessions[key] else { return }
+        session.scheduleIdleTeardown(after: idleInterval)
+        evictIfNeeded()
     }
 
     /// 释放某个书源的上下文。

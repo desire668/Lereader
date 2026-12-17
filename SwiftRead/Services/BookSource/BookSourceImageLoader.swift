@@ -147,7 +147,7 @@ final class BookSourceImageLoader {
                 headers = BookSourceService.shared.resolvedHeaders(for: source)
                 sourceReferer = referer ?? source.sourceURL
                 sourceHost = URL(string: source.sourceURL)?.host ?? ""
-                sourceScope = source.sourceURL
+                sourceScope = source.cookieScope
             }
         }
         if BookSourceHTTPHeaderPolicy.value(named: "User-Agent", in: headers) == nil {

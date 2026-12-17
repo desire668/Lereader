@@ -40,6 +40,8 @@ final class SourceBrowseViewModel: ObservableObject {
     /// 下一页加载失败（已有数据保留，底部给出重试入口）。
     @Published private(set) var nextPageError: String?
     @Published private(set) var errorMessage: String?
+    /// 403 只有在明确识别为 Cloudflare 挑战时才建议打开内置浏览器。
+    @Published private(set) var browserVerificationSuggested = false
     @Published private(set) var categoriesLoading = false
     /// 分类本身取不到（与「分类下没有书」是两件事）。
     @Published private(set) var categoriesFailed = false
@@ -86,6 +88,7 @@ final class SourceBrowseViewModel: ObservableObject {
         let token = generation
         categoriesLoading = true
         errorMessage = nil
+        browserVerificationSuggested = false
         categoriesFailed = false
 
         let loaded = await categoriesLoader(source)
@@ -143,6 +146,7 @@ final class SourceBrowseViewModel: ObservableObject {
         isLoading = false
         isLoadingMore = false
         errorMessage = nil
+        browserVerificationSuggested = false
         if let state = pageStates[category.name] {
             books = state.books
             hasMore = state.hasMore
@@ -162,6 +166,7 @@ final class SourceBrowseViewModel: ObservableObject {
         let token = generation
         isLoading = true
         errorMessage = nil
+        browserVerificationSuggested = false
 
         do {
             let result = try await booksLoader(category, source, 1, force)
@@ -180,6 +185,8 @@ final class SourceBrowseViewModel: ObservableObject {
             isLoading = false
             if categories.isEmpty { categoriesFailed = true }
             errorMessage = error.localizedDescription
+            browserVerificationSuggested =
+                (error as? BookSourceNetworkError)?.suggestsBrowserVerification == true
         }
     }
 
@@ -223,6 +230,7 @@ final class SourceBrowseViewModel: ObservableObject {
 
         let token = generation
         isLoadingMore = true
+        browserVerificationSuggested = false
         do {
             let result = try await booksLoader(category, source, nextPage, false)
             guard token == generation, !isUnavailable else { return }
@@ -253,6 +261,8 @@ final class SourceBrowseViewModel: ObservableObject {
                 updated.nextPageError = error.localizedDescription
                 pageStates[category.name] = updated
                 nextPageError = updated.nextPageError
+                browserVerificationSuggested =
+                    (error as? BookSourceNetworkError)?.suggestsBrowserVerification == true
             }
         }
     }
@@ -289,6 +299,7 @@ final class SourceBrowseViewModel: ObservableObject {
         isLoading = false
         isLoadingMore = false
         errorMessage = nil
+        browserVerificationSuggested = false
         nextPageError = nil
         hasMore = false
         books = []

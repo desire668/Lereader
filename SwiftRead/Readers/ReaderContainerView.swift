@@ -11,6 +11,7 @@ struct ReaderContainerView: View {
 
     let book: Book
     @StateObject private var vm: ReaderViewModel
+    @StateObject private var sourceStore = BookSourceStore.shared
 
     @State private var showTOC = false
     @State private var showSearch = false
@@ -32,6 +33,7 @@ struct ReaderContainerView: View {
     @State private var imagePreview: ReaderImagePreview?
     /// 半屏换源 Sheet（与详情页共用同一个界面）。
     @State private var showSourceSwitch = false
+    @State private var browserSource: BookSource?
     /// 换源成功后等 Sheet 收起再重开文档，避免在弹层动画期间重排。
     @State private var pendingSourceReload = false
 
@@ -183,6 +185,9 @@ struct ReaderContainerView: View {
                 pendingSourceReload = true
             }
             .environmentObject(appSettings)
+        }
+        .sheet(item: $browserSource) { source in
+            SourceBrowserSheet(source: source)
         }
         .sheet(isPresented: $showStatistics) {
             ReadingStatisticsView(vm: vm)
@@ -505,6 +510,13 @@ struct ReaderContainerView: View {
                     } label: {
                         Label("换源", systemImage: "arrow.triangle.2.circlepath")
                     }
+                    if let source = currentSource {
+                        Button {
+                            browserSource = source
+                        } label: {
+                            Label("打开源网址", systemImage: "globe")
+                        }
+                    }
                 }
                 Divider()
                 Toggle(isOn: Binding(get: { vm.purificationEnabled },
@@ -603,6 +615,11 @@ struct ReaderContainerView: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
         .animation(.easeInOut(duration: 0.24), value: glass)
+    }
+
+    private var currentSource: BookSource? {
+        guard book.isRemote, let link = book.remoteLink else { return nil }
+        return sourceStore.source(url: link.sourceURL)
     }
 
     private func bottomTool(icon: String,

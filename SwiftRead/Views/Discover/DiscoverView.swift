@@ -16,6 +16,7 @@ struct DiscoverView: View {
     @State private var pinnedKeys: [String] = []
     @State private var path: [BookSource] = []
     @State private var searchSource: BookSource?
+    @State private var browserSource: BookSource?
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
 
@@ -53,6 +54,9 @@ struct DiscoverView: View {
             .sheet(item: $searchSource) { source in
                 MultiSourceSearchView(lockedSource: source)
                     .environmentObject(appSettings)
+            }
+            .sheet(item: $browserSource) { source in
+                SourceBrowserSheet(source: source)
             }
             .task {
                 pinnedKeys = DiscoverPinnedSources.load()
@@ -194,6 +198,11 @@ struct DiscoverView: View {
             searchSource = source
         } label: {
             Label("使用此源搜索", systemImage: "magnifyingglass")
+        }
+        Button {
+            browserSource = source
+        } label: {
+            Label("打开源网址", systemImage: "globe")
         }
         Button {
             // 真实落盘禁用：书源管理页同步显示禁用，发现页随即移除，全局搜索不再使用。

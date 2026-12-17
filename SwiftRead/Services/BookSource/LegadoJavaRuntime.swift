@@ -132,7 +132,7 @@ enum LegadoJavaRuntime {
                                                                               bodyData: bodyData,
                                                                               headers: headers,
                                                                               referer: source?.sourceURL,
-                                                                              cookieScope: source?.sourceURL,
+                                                                              cookieScope: source?.cookieScope,
                                                                               sourceName: source?.name)
                 payload["code"] = response.statusCode
                 payload["body"] = response.text
@@ -170,7 +170,7 @@ enum LegadoJavaRuntime {
             // 书源常传站点根地址（可能没有结尾斜杠）或章节页地址，都按 host 匹配。
             let url = URL(string: trimmed) ?? URL(string: trimmed + "/")
             guard let url else { return "" }
-            return BookSourceCookieStore.shared.cookieHeader(for: url, scope: source?.sourceURL)
+            return BookSourceCookieStore.shared.cookieHeader(for: url, scope: source?.cookieScope)
         }
         java.setObject(getCookie, forKeyedSubscript: "__getCookie" as NSString)
 
@@ -179,7 +179,7 @@ enum LegadoJavaRuntime {
         let setCookie: @convention(block) (String, String) -> Void = { urlString, value in
             guard let url = URL(string: urlString), url.host != nil else { return }
             let cookies = WebCookieJar.parseHeaderValue(value, url: url)
-            BookSourceCookieStore.shared.store(cookies, scope: source?.sourceURL)
+            BookSourceCookieStore.shared.store(cookies, scope: source?.cookieScope)
         }
         java.setObject(setCookie, forKeyedSubscript: "__setCookie" as NSString)
 
@@ -187,23 +187,23 @@ enum LegadoJavaRuntime {
         if let cookie = js.objectForKeyedSubscript("cookie") {
             let removeCookie: @convention(block) (String) -> Bool = { urlString in
                 guard let url = URL(string: urlString), url.host != nil else { return false }
-                let existing = BookSourceCookieStore.shared.cookies(for: url, scope: source?.sourceURL)
+                let existing = BookSourceCookieStore.shared.cookies(for: url, scope: source?.cookieScope)
                 guard !existing.isEmpty else { return false }
-                BookSourceCookieStore.shared.removeAll(for: url, scope: source?.sourceURL)
+                BookSourceCookieStore.shared.removeAll(for: url, scope: source?.cookieScope)
                 return true
             }
             cookie.setObject(removeCookie, forKeyedSubscript: "__remove" as NSString)
 
             let getKey: @convention(block) (String, String) -> String = { urlString, name in
                 guard let url = URL(string: urlString) else { return "" }
-                return BookSourceCookieStore.shared.cookies(for: url, scope: source?.sourceURL)
+                return BookSourceCookieStore.shared.cookies(for: url, scope: source?.cookieScope)
                     .first { $0.name == name }?.value ?? ""
             }
             cookie.setObject(getKey, forKeyedSubscript: "__getKey" as NSString)
 
             let getAll: @convention(block) (String) -> String = { urlString in
                 guard let url = URL(string: urlString) else { return "" }
-                return BookSourceCookieStore.shared.cookieHeader(for: url, scope: source?.sourceURL)
+                return BookSourceCookieStore.shared.cookieHeader(for: url, scope: source?.cookieScope)
             }
             cookie.setObject(getAll, forKeyedSubscript: "__getAll" as NSString)
         }

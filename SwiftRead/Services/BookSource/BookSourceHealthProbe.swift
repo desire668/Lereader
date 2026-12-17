@@ -27,7 +27,7 @@ enum BookSourceHealthProbe {
                 referer: source.sourceURL,
                 timeout: 12,
                 retry: 1,
-                cookieScope: source.sourceURL
+                cookieScope: source.cookieScope
             )
             let latency = max(1, Int(Date().timeIntervalSince(started) * 1000))
             record(source: source, outcome: .success(latencyMs: latency), latencyMs: latency)

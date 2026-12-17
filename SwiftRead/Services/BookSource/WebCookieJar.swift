@@ -15,6 +15,8 @@ struct WebCookie: Codable, Equatable, Hashable {
     var httpOnly: Bool
     /// nil 表示会话 Cookie（关掉进程即失效）。
     var expires: Date?
+    /// 规范化后的 SameSite 值：lax / strict / none；nil 表示站点未声明。
+    var sameSite: String?
     /// 是否 host-only（Set-Cookie 里没有 Domain 属性）。
     var hostOnly: Bool
 
@@ -25,6 +27,7 @@ struct WebCookie: Codable, Equatable, Hashable {
          secure: Bool = false,
          httpOnly: Bool = false,
          expires: Date? = nil,
+         sameSite: String? = nil,
          hostOnly: Bool = false) {
         self.name = name
         self.value = value
@@ -33,6 +36,7 @@ struct WebCookie: Codable, Equatable, Hashable {
         self.secure = secure
         self.httpOnly = httpOnly
         self.expires = expires
+        self.sameSite = WebCookieJar.normalizedSameSite(sameSite)
         self.hostOnly = hostOnly
     }
 
@@ -70,6 +74,16 @@ enum WebCookieJar {
         return value
     }
 
+    /// SameSite 只保留规范定义的三种值，其余写法按未声明处理。
+    static func normalizedSameSite(_ raw: String?) -> String? {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "lax": return "lax"
+        case "strict": return "strict"
+        case "none": return "none"
+        default: return nil
+        }
+    }
+
     /// RFC 6265 默认路径：请求路径去掉最后一段；没有斜杠则为 `/`。
     static func defaultPath(for url: URL) -> String {
         let path = url.path
@@ -99,6 +113,7 @@ enum WebCookieJar {
         var secure = false
         var httpOnly = false
         var expires: Date?
+        var sameSite: String?
 
         for attribute in segments.dropFirst() {
             let trimmed = attribute.trimmingCharacters(in: .whitespaces)
@@ -125,6 +140,8 @@ enum WebCookieJar {
                 secure = true
             case "httponly":
                 httpOnly = true
+            case "samesite":
+                sameSite = normalizedSameSite(raw)
             default:
                 break
             }
@@ -133,7 +150,7 @@ enum WebCookieJar {
         guard !domain.isEmpty else { return [] }
         return [WebCookie(name: name, value: value, domain: domain, path: path,
                           secure: secure, httpOnly: httpOnly, expires: expires,
-                          hostOnly: hostOnly)]
+                          sameSite: sameSite, hostOnly: hostOnly)]
     }
 
     /// 解析 HTTP 日期（Cookie 的 Expires）。
@@ -249,12 +266,42 @@ enum WebCookieJar {
                   secure: http.isSecure,
                   httpOnly: http.isHTTPOnly,
                   expires: http.expiresDate,
+                  sameSite: http.sameSitePolicy?.rawValue,
                   hostOnly: !http.domain.hasPrefix("."))
     }
 
-    /// 转成 `HTTPCookie`（写入 `HTTPCookieStorage` 用）。域为空时返回 nil。
+    /// 转成 `HTTPCookie`（写入 WKHTTPCookieStore / HTTPCookieStorage 用）。
+    ///
+    /// 通过 Set-Cookie 解析构造而不是直接写属性字典：Foundation 的属性字典没有公开的
+    /// HttpOnly 键，直接构造会把 HttpOnly Cookie 降成页面脚本可读的普通 Cookie。
     static func httpCookie(from cookie: WebCookie) -> HTTPCookie? {
         guard !cookie.domain.isEmpty, !cookie.name.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = cookie.secure ? "https" : "http"
+        components.host = cookie.domain
+        components.path = cookie.path
+        if let url = components.url {
+            var attributes = ["\(cookie.name)=\(cookie.value)", "Path=\(cookie.path)"]
+            if !cookie.hostOnly { attributes.append("Domain=\(cookie.domain)") }
+            if cookie.secure { attributes.append("Secure") }
+            if cookie.httpOnly { attributes.append("HttpOnly") }
+            if let sameSite = cookie.sameSite {
+                attributes.append("SameSite=\(sameSite.capitalized)")
+            }
+            if let expires = cookie.expires {
+                attributes.append("Expires=\(httpDateString(expires))")
+            }
+            let header = attributes.joined(separator: "; ")
+            if let parsed = HTTPCookie.cookies(
+                withResponseHeaderFields: ["Set-Cookie": header],
+                for: url
+            ).first {
+                return parsed
+            }
+        }
+        // 属性字典没有公开的 HttpOnly 键；解析失败时宁可跳过，也不能降级成脚本可读。
+        if cookie.httpOnly { return nil }
+
         var properties: [HTTPCookiePropertyKey: Any] = [
             .name: cookie.name,
             .value: cookie.value,
@@ -263,7 +310,18 @@ enum WebCookieJar {
         ]
         if cookie.secure { properties[.secure] = "TRUE" }
         if let expires = cookie.expires { properties[.expires] = expires }
+        if let sameSite = cookie.sameSite, sameSite != "none" {
+            properties[.sameSitePolicy] = HTTPCookieStringPolicy(rawValue: sameSite)
+        }
         return HTTPCookie(properties: properties)
+    }
+
+    static func httpDateString(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return formatter.string(from: date)
     }
 
     /// 从 `HTTPCookieStorage` 读出适用于该 URL 的 Cookie。

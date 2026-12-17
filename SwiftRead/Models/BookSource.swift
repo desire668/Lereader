@@ -35,6 +35,15 @@ struct BookSource: Identifiable, Codable, Hashable, Sendable {
         return "name:" + name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    /// Cookie 与网页上下文使用的书源作用域。
+    ///
+    /// 正常书源以 `bookSourceUrl` 为稳定键；旧配置或导入数据缺少地址时，退回书源 UUID，
+    /// 至少保证不同书源不会共用同一个匿名 Cookie 桶。
+    var cookieScope: String {
+        let url = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return url.isEmpty ? "id:\(id.uuidString)" : url
+    }
+
     /// 是否属于「可在发现 / 搜索 / 阅读链路使用」的类型。
     ///
     /// 按**识别后的业务类型**判断，而不是原始 `bookSourceType`：

@@ -2258,7 +2258,7 @@ final class BookSourceService {
             referer: referer,
             timeout: timeout,
             retry: spec.retry,
-            cookieScope: source.sourceURL,
+            cookieScope: source.cookieScope,
             sourceName: source.name,
             // 搜索、详情、目录、正文都属于只读书源请求，允许网络层按有限策略重试 POST。
             allowUnsafeMethodRetry: true

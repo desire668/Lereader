@@ -19,6 +19,7 @@ struct SourceBrowseView: View {
     @State private var detailBook: RemoteBook?
     @State private var showDisabledAlert = false
     @State private var showCategoryPicker = false
+    @State private var browserSource: BookSource?
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
     private var isGrid: Bool { storedLayout == "grid" }
@@ -102,6 +103,9 @@ struct SourceBrowseView: View {
         }
         .sheet(isPresented: $showCategoryPicker) {
             categoryPickerSheet
+        }
+        .sheet(item: $browserSource) { source in
+            SourceBrowserSheet(source: source)
         }
         .tint(accent)
     }
@@ -310,6 +314,13 @@ struct SourceBrowseView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(accent)
+            if vm.browserVerificationSuggested {
+                Button("打开源网址") {
+                    browserSource = source
+                }
+                .buttonStyle(.bordered)
+                .tint(accent)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

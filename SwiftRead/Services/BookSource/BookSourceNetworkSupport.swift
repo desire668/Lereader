@@ -237,6 +237,63 @@ enum BookSourceHTTPFailureCategory: String, Codable, Sendable {
     case redirect
 }
 
+/// 403 的子归因。只有明确命中 Cloudflare 挑战特征时才归为 `.cloudflareChallenge`，
+/// 其余普通权限拒绝、登录失效、IP 限制和 WAF 拦截分别保留，不能一概当成 CF。
+enum BookSourceForbiddenReason: String, Codable, Sendable {
+    case cloudflareChallenge
+    case loginRequired
+    case ipRestricted
+    case waf
+    case permissionDenied
+}
+
+/// 站点挑战页识别。只读取响应头与正文特征，不执行或绕过挑战。
+enum BookSourceChallengeDetector {
+    static func isCloudflare(headers: [String: String], body: String) -> Bool {
+        let mitigated = BookSourceHTTPHeaderPolicy.value(named: "cf-mitigated", in: headers)?
+            .lowercased() ?? ""
+        if mitigated.contains("challenge") { return true }
+
+        let lower = body.lowercased()
+        let strongMarkers = [
+            "cf-chl", "__cf_chl", "/cdn-cgi/challenge-platform",
+            "cf-browser-verification", "just a moment...",
+            "attention required! | cloudflare",
+            "checking your browser before accessing"
+        ]
+        if strongMarkers.contains(where: { lower.contains($0) }) { return true }
+
+        let server = BookSourceHTTPHeaderPolicy.value(named: "Server", in: headers)?
+            .lowercased() ?? ""
+        return server.contains("cloudflare")
+            && (lower.contains("challenge-platform") || lower.contains("cloudflare"))
+    }
+
+    static func forbiddenReason(headers: [String: String], body: String) -> BookSourceForbiddenReason {
+        if isCloudflare(headers: headers, body: body) { return .cloudflareChallenge }
+        let lower = body.lowercased()
+        let loginMarkers = [
+            "login required", "session expired", "sign in to continue",
+            "请先登录", "请登录", "登录已失效", "登录后"
+        ]
+        if loginMarkers.contains(where: { lower.contains($0) }) { return .loginRequired }
+
+        let ipMarkers = [
+            "ip has been blocked", "your ip", "ip address", "地区限制",
+            "region blocked", "ip 被限制"
+        ]
+        if ipMarkers.contains(where: { lower.contains($0) }) { return .ipRestricted }
+
+        let server = BookSourceHTTPHeaderPolicy.value(named: "Server", in: headers)?
+            .lowercased() ?? ""
+        let wafMarkers = ["web application firewall", "waf", "请求被拦截", "安全策略拦截"]
+        if server.contains("cloudflare") || wafMarkers.contains(where: { lower.contains($0) }) {
+            return .waf
+        }
+        return .permissionDenied
+    }
+}
+
 /// 保留非 2xx 响应的可诊断信息。
 ///
 /// `bodyExcerpt` 只保留简短摘要；请求头在构造时就已脱敏，Cookie / Authorization /
@@ -263,6 +320,9 @@ struct BookSourceHTTPFailure: Equatable, Codable, Sendable {
             "\(method) \(finalURL)",
             "category=\(category.rawValue)"
         ]
+        if let reason = forbiddenReason {
+            parts.append("reason=\(reason.rawValue)")
+        }
         if let contentType, !contentType.isEmpty {
             parts.append("contentType=\(contentType)")
         }
@@ -276,6 +336,13 @@ struct BookSourceHTTPFailure: Equatable, Codable, Sendable {
             parts.append("body=\(bodyExcerpt)")
         }
         return parts.joined(separator: " | ")
+    }
+
+    var forbiddenReason: BookSourceForbiddenReason? {
+        guard statusCode == 403 else { return nil }
+        return BookSourceChallengeDetector.forbiddenReason(
+            headers: responseHeaders,
+            body: responseBody ?? bodyExcerpt)
     }
 }
 
@@ -722,10 +789,11 @@ enum BookSourceNetworkErrorMapper {
         if (300..<400).contains(statusCode) { return .redirect }
         if statusCode >= 500 { return .serverError }
         if statusCode == 403 {
-            let lower = body.lowercased()
-            let markers = ["captcha", "challenge", "cf-chl", "人机", "验证码", "安全验证", "访问验证", "verify"]
-            if markers.contains(where: { lower.contains($0) }) { return .challenge }
-            return .forbidden
+            switch BookSourceChallengeDetector.forbiddenReason(headers: headers, body: body) {
+            case .cloudflareChallenge: return .challenge
+            case .loginRequired: return .authentication
+            default: return .forbidden
+            }
         }
         return .clientError
     }
@@ -893,13 +961,22 @@ final class BookSourceCookieStore: @unchecked Sendable {
               let decoded = try? JSONDecoder().decode([String: [WebCookie]].self, from: data) else {
             return
         }
-        storage = decoded
+        storage = decoded.reduce(into: [String: [WebCookie]]()) { result, pair in
+            let persistent = pair.value.filter { $0.expires != nil }
+            if !persistent.isEmpty { result[pair.key] = persistent }
+        }
     }
 
     private func persist(_ snapshot: [String: [WebCookie]]) {
         let url = fileURL
+        // 会话 Cookie（无 expires）只保留在当前进程内存里；应用重启后按浏览器语义失效。
+        // 有明确过期时间的 Cookie 才落盘，且仍按书源 scope 隔离。
+        let persistent = snapshot.reduce(into: [String: [WebCookie]]()) { result, pair in
+            let cookies = pair.value.filter { $0.expires != nil }
+            if !cookies.isEmpty { result[pair.key] = cookies }
+        }
         queue.async {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            guard let data = try? JSONEncoder().encode(persistent) else { return }
             try? data.write(to: url, options: .atomic)
         }
     }

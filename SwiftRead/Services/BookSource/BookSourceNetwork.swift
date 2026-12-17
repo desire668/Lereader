@@ -52,7 +52,11 @@ enum BookSourceNetworkError: LocalizedError {
         switch self {
         case .invalidURL(let s): return "无效的地址：\(s)"
         case .httpStatus(let code): return "服务器返回 HTTP \(code)"
-        case .httpResponse(let failure): return "服务器返回 HTTP \(failure.statusCode)"
+        case .httpResponse(let failure):
+            if failure.category == .challenge {
+                return "服务器返回 HTTP \(failure.statusCode)：网站可能启用了 Cloudflare 防护，可打开源网址手动完成验证后重试。"
+            }
+            return "服务器返回 HTTP \(failure.statusCode)"
         case .emptyResponse: return "服务器返回了空内容"
         case .decodingFailed: return "无法解码响应内容（编码不受支持）"
         case .transport(let m): return "网络请求失败：\(m)"
@@ -85,6 +89,10 @@ enum BookSourceNetworkError: LocalizedError {
         return nil
     }
 
+    var suggestsBrowserVerification: Bool {
+        httpFailure?.category == .challenge
+    }
+
     /// 用于诊断报告；永不包含请求头原文、Cookie、Authorization 或 Token。
     var diagnosticDescription: String {
         if let failure = httpFailure {
@@ -102,8 +110,13 @@ final class BookSourceNetwork {
     private let cookieStore: BookSourceCookieStore
     private let logger = Logger(subsystem: "com.swiftread.app", category: "BookSourceNetwork")
 
-    /// 不带浏览器标识的通用兜底 UA，避免 UA/TLS 指纹矛盾触发部分站点的限流。
-    static let defaultUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)"
+    /// 网络请求与内置书源浏览器共用的移动 Safari UA。
+    ///
+    /// 只统一 UA 这一项显式信息；Accept / Referer / Origin 与自定义 Header 仍按原链路处理，
+    /// 不把「复制 UA」当作完整浏览器指纹。
+    static let defaultUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+        + "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
     init(cookieStore: BookSourceCookieStore = .shared) {
         self.cookieStore = cookieStore
