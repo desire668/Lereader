@@ -64,6 +64,16 @@ struct WebContextOutput: Equatable {
     var items: [String] = []
 }
 
+/// 一次真实网页渲染后的页面快照。
+struct WebContextRenderedPage: Sendable {
+    let html: String
+    let finalURL: URL
+    let statusCode: Int?
+    let title: String
+    let visibleText: String
+    let scriptResult: String?
+}
+
 #if canImport(WebKit)
 /// 一次内置书源浏览器会话。由 `WebContextService` 创建和释放，不另建 WebView 池。
 struct SourceBrowserContext {
@@ -80,6 +90,7 @@ enum WebContextError: LocalizedError, Equatable {
     case scriptFailed(String)
     case replayExhausted(String)
     case emptyResult
+    case verificationRequired(String)
 
     var errorDescription: String? {
         switch self {
@@ -89,6 +100,8 @@ enum WebContextError: LocalizedError, Equatable {
         case .scriptFailed(let message): return "网页脚本执行失败：\(message)"
         case .replayExhausted(let message): return message
         case .emptyResult: return "网页规则没有返回内容"
+        case .verificationRequired:
+            return "网站要求完成网页验证，请打开书源网页完成验证后重试"
         }
     }
 }
@@ -206,6 +219,121 @@ final class WebContextService {
     func closeSourceBrowser(_ context: SourceBrowserContext) {
         context.session.detachBrowserWebView()
         WebContextPool.shared.releaseBrowserSession(for: context.source.cookieScope)
+    }
+
+    /// 执行一次真实网页渲染，返回页面脚本运行后的最终 DOM。
+    ///
+    /// 普通 `@js:` 规则仍由 `LegadoJavaScriptEngine` 执行；该入口只负责
+    /// “需要页面自身 JavaScript 才能完成加载”的请求（验证页、探测页、
+    /// 请求选项 `webView: true`），不承载普通书源规则语义。
+    func renderPage(urlString: String,
+                    source: BookSource?,
+                    referer: String? = nil,
+                    headers: [String: String] = [:],
+                    timeout: TimeInterval = 30,
+                    settleTimeout: TimeInterval = 8,
+                    script: String? = nil) async throws -> WebContextRenderedPage {
+        guard let page = WebContextPage.normalize(urlString) else {
+            throw WebContextError.invalidPageURL(urlString)
+        }
+        guard WebContextSecurityPolicy.standard.allowsNavigation(to: page) else {
+            throw WebContextError.blockedURL(page.absoluteString)
+        }
+        let baseHeaders = source.map {
+            BookSourceService.shared.resolvedHeadersCached(for: $0)
+        } ?? [:]
+        let mergedHeaders = BookSourceNetwork.mergeHeaders(base: baseHeaders, override: headers)
+        let sourceKey = source?.cookieScope ?? ""
+
+        return try await WebContextPool.shared.withSession(
+            for: sourceKey, policy: .standard
+        ) { session in
+            let initialHosts = Set([page.host].compactMap { $0?.lowercased() })
+            let seed: [WebCookie]
+            if let source {
+                seed = WebContextCookieStore.browserSeed(
+                    source: source,
+                    store: BookSourceCookieStore.shared,
+                    additionalHosts: initialHosts)
+            } else {
+                seed = []
+            }
+            if !seed.isEmpty { await session.applyCookies(seed) }
+
+            var snapshot = try await session.loadRenderedPage(
+                urlString: page.absoluteString,
+                referer: referer,
+                headers: mergedHeaders,
+                sourceName: source?.name,
+                timeout: timeout,
+                settleTimeout: settleTimeout,
+                script: script)
+            await commitRenderedCookies(session,
+                                        source: source,
+                                        page: page,
+                                        finalURL: snapshot.finalURL)
+
+            var requirement = BookSourceChallengeDetector.browserLoadRequirement(
+                statusCode: snapshot.statusCode,
+                headers: [:],
+                html: snapshot.html,
+                title: snapshot.title,
+                visibleText: snapshot.visibleText,
+                url: snapshot.finalURL.absoluteString)
+
+            // 书源首页与验证/内容域可能不同。首轮跳转后按实际域名重新灌一次 Cookie，
+            // 避免属于跳转域的 cf_clearance 因初始地址不匹配而被漏掉。
+            if requirement.needsBrowser,
+               snapshot.finalURL.host?.lowercased() != page.host?.lowercased(),
+               let source {
+                let refreshed = WebContextCookieStore.seed(
+                    for: snapshot.finalURL,
+                    source: source,
+                    store: BookSourceCookieStore.shared)
+                if !refreshed.isEmpty {
+                    await session.applyCookies(refreshed)
+                    snapshot = try await session.loadRenderedPage(
+                        urlString: snapshot.finalURL.absoluteString,
+                        referer: referer,
+                        headers: mergedHeaders,
+                        sourceName: source.name,
+                        timeout: timeout,
+                        settleTimeout: settleTimeout,
+                        script: script)
+                    await commitRenderedCookies(session,
+                                                source: source,
+                                                page: page,
+                                                finalURL: snapshot.finalURL)
+                    requirement = BookSourceChallengeDetector.browserLoadRequirement(
+                        statusCode: snapshot.statusCode,
+                        headers: [:],
+                        html: snapshot.html,
+                        title: snapshot.title,
+                        visibleText: snapshot.visibleText,
+                        url: snapshot.finalURL.absoluteString)
+                }
+            }
+
+            if requirement.needsBrowser {
+                throw WebContextError.verificationRequired(snapshot.finalURL.absoluteString)
+            }
+            return snapshot
+        }
+    }
+
+    private func commitRenderedCookies(_ session: WebContextSession,
+                                       source: BookSource?,
+                                       page: URL,
+                                       finalURL: URL) async {
+        guard source != nil else { return }
+        let cookies = await session.snapshotCookies()
+        guard !cookies.isEmpty else { return }
+        let hosts = Set([page.host, finalURL.host]
+            .compactMap { $0?.lowercased() })
+        WebContextCookieStore.commit(cookies,
+                                     source: source,
+                                     store: BookSourceCookieStore.shared,
+                                     additionalHosts: hosts)
     }
     #endif
 

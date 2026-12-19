@@ -26,6 +26,10 @@ enum HTMLEntity {
         "lfloor": "⌊", "rfloor": "⌋", "isin": "∈", "ne": "≠", "le": "≤", "ge": "≥",
         "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "pi": "π", "sigma": "σ", "omega": "ω",
         "infin": "∞", "asymp": "≈", "equiv": "≡", "sum": "∑", "prod": "∏", "radic": "√",
+        "lrm": "\u{200E}", "rlm": "\u{200F}", "zwnj": "\u{200C}", "zwj": "\u{200D}",
+        "lre": "\u{202A}", "rle": "\u{202B}", "pdf": "\u{202C}", "lro": "\u{202D}", "rlo": "\u{202E}",
+        "lri": "\u{2066}", "rli": "\u{2067}", "fsi": "\u{2068}", "pdi": "\u{2069}",
+        "zerowidthspace": "\u{200B}", "nobreak": "\u{2060}", "shy": "\u{00AD}", "sol": "/",
     ]
 
     /// 实体语法：`&emsp;` / `&#8195;` / `&#x2003;` / `&#X2003;`（1–31 字母命名上限即 HTML 规范长度）。

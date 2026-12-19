@@ -140,7 +140,8 @@ actor ComicImageLoader {
     func image(for url: String,
                chapterKey: String,
                sourceID: UUID?,
-               referer: String?) async -> Outcome {
+               referer: String?,
+               extraHeaders: [String: String]? = nil) async -> Outcome {
         guard !url.isEmpty else { return .failure("图片地址为空") }
         let key = Self.memoryKey(chapterKey: chapterKey, url: url)
 
@@ -165,7 +166,8 @@ actor ComicImageLoader {
                                               chapterKey: chapterKey,
                                               key: key,
                                               sourceID: sourceID,
-                                              referer: referer)
+                                              referer: referer,
+                                              extraHeaders: extraHeaders)
         }
         inflight[key] = task
         let outcome = await task.value
@@ -220,7 +222,8 @@ actor ComicImageLoader {
                                  chapterKey: String,
                                  key: String,
                                  sourceID: UUID?,
-                                 referer: String?) async -> Outcome {
+                                 referer: String?,
+                                 extraHeaders: [String: String]?) async -> Outcome {
         do {
             try await acquireSlot()
         } catch {
@@ -232,7 +235,8 @@ actor ComicImageLoader {
                               chapterKey: chapterKey,
                               key: key,
                               sourceID: sourceID,
-                              referer: referer)
+                              referer: referer,
+                              extraHeaders: extraHeaders)
     }
 
     private func acquireSlot() async throws {
@@ -276,7 +280,8 @@ actor ComicImageLoader {
                           chapterKey: String,
                           key: String,
                           sourceID: UUID?,
-                          referer: String?) async -> Outcome {
+                          referer: String?,
+                          extraHeaders: [String: String]?) async -> Outcome {
         guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return .failure("图片地址非法")
@@ -302,6 +307,11 @@ actor ComicImageLoader {
             if let merged = BookSourceHTTPHeaderPolicy.mergeCookieHeader(existing: explicit, stored: stored) {
                 BookSourceNetwork.setHeader("Cookie", value: merged, in: &sourceHeaders)
             }
+        }
+        // 规则里 `url,{headers:{...}}` 声明的请求头优先于书源通用头（例如图床专属 Referer）。
+        if let extraHeaders, !extraHeaders.isEmpty {
+            sourceHeaders = BookSourceNetwork.mergeHeaders(base: sourceHeaders,
+                                                           override: extraHeaders)
         }
         // 请求头与重试方案统一交给策略层：补齐 Accept / 语言 / UA，跨域不带 Cookie。
         let plan = ComicImageRequestPolicy.plan(imageURL: url,
@@ -447,7 +457,8 @@ actor ComicImageLoader {
     nonisolated func prefetch(urls: [String],
                               chapterKey: String,
                               sourceID: UUID?,
-                              referer: String?) {
+                              referer: String?,
+                              extraHeaders: [String: [String: String]]? = nil) {
         guard !urls.isEmpty else { return }
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
@@ -462,7 +473,8 @@ actor ComicImageLoader {
             await self.runPrefetch(urls: pending,
                                    chapterKey: chapterKey,
                                    sourceID: sourceID,
-                                   referer: referer)
+                                   referer: referer,
+                                   extraHeaders: extraHeaders)
         }
     }
 
@@ -486,14 +498,16 @@ actor ComicImageLoader {
     private func runPrefetch(urls: [String],
                              chapterKey: String,
                              sourceID: UUID?,
-                             referer: String?) async {
+                             referer: String?,
+                             extraHeaders: [String: [String: String]]?) async {
         let generation = prefetchGeneration
         for url in urls {
             if Task.isCancelled { return }
             // 期间发生过取消（切章 / 关书）：立刻停，别再占带宽。
             if prefetchGeneration != generation { return }
             _ = await image(for: url, chapterKey: chapterKey,
-                            sourceID: sourceID, referer: referer)
+                            sourceID: sourceID, referer: referer,
+                            extraHeaders: extraHeaders?[url])
         }
     }
 }

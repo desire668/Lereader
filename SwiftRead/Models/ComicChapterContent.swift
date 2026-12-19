@@ -18,6 +18,10 @@ struct ComicChapterContent: Codable, Hashable, Sendable {
     var chapterName: String
     /// 有序图片地址，已补全协议、已过滤占位图、已去重。
     var imageURLs: [String]
+    /// 每张图在规则里声明的附加请求头（`url,{"headers":...}`），键是图片地址。
+    ///
+    /// 可选是为了兼容旧缓存文件：旧数据没有这个字段时仍能正常解码。
+    var imageHeaders: [String: [String: String]]?
     var fetchTime: Date
     /// 受限于 VIP / 阅币而未解锁时为 true。
     var isLocked: Bool
@@ -34,6 +38,7 @@ struct ComicChapterContent: Codable, Hashable, Sendable {
          chapterId: String,
          chapterName: String,
          imageURLs: [String],
+         imageHeaders: [String: [String: String]]? = nil,
          fetchTime: Date = Date(),
          isLocked: Bool = false,
          lockedNotice: String? = nil) {
@@ -42,6 +47,7 @@ struct ComicChapterContent: Codable, Hashable, Sendable {
         self.chapterId = chapterId
         self.chapterName = chapterName
         self.imageURLs = imageURLs
+        self.imageHeaders = imageHeaders
         self.fetchTime = fetchTime
         self.isLocked = isLocked
         self.lockedNotice = lockedNotice

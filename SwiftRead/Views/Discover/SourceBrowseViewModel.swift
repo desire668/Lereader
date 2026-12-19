@@ -11,6 +11,7 @@ final class SourceBrowseViewModel: ObservableObject {
     typealias CategoriesLoader = (BookSource) async -> [BookSourceCategory]
     typealias BooksLoader = (BookSourceCategory, BookSource, Int, Bool) async throws -> [RemoteBook]
     typealias CategoryActionRunner = (BookSourceCategory, BookSource) async -> Void
+    typealias CategoryValueRunner = (BookSourceCategory, String, BookSource) async -> Void
 
     /// 单个分类的分页状态：页码、已加载书籍、去重集合与翻页进度。
     ///
@@ -52,6 +53,7 @@ final class SourceBrowseViewModel: ObservableObject {
     private let categoriesLoader: CategoriesLoader
     private let booksLoader: BooksLoader
     private let categoryActionRunner: CategoryActionRunner
+    private let categoryValueRunner: CategoryValueRunner
     private let defaults: UserDefaults
     /// 分类选择按书源稳定键记住，返回同一书源时恢复。
     private let categoryKey: String
@@ -74,12 +76,20 @@ final class SourceBrowseViewModel: ObservableObject {
          categoryActionRunner: @escaping CategoryActionRunner = { category, source in
              await BookSourceService.shared.performExploreAction(category.action ?? "",
                                                                    source: source)
+         },
+         categoryValueRunner: @escaping CategoryValueRunner = { category, value, source in
+             await BookSourceService.shared.performExploreAction(
+                 category.action ?? "",
+                 source: source,
+                 infoKey: category.name,
+                 infoValue: value)
          }) {
         self.source = source
         self.defaults = defaults
         self.categoriesLoader = categoriesLoader
         self.booksLoader = booksLoader
         self.categoryActionRunner = categoryActionRunner
+        self.categoryValueRunner = categoryValueRunner
         self.categoryKey = "discover.category.\(source.dedupeKey)"
     }
 
@@ -109,7 +119,7 @@ final class SourceBrowseViewModel: ObservableObject {
             return
         }
         // 分组标题（url 为空）只作分隔，不能作为请求分类。
-        let requestable = loaded.filter { !$0.url.isEmpty }
+        let requestable = loaded.filter(\.isRequestable)
         let storedName = defaults.string(forKey: categoryKey)
         let restored = storedName.flatMap { name in requestable.first { $0.name == name } }
         guard let category = restored ?? requestable.first else {
@@ -123,34 +133,76 @@ final class SourceBrowseViewModel: ObservableObject {
     /// 分类切换：只换当前分类，不动书源。
     func select(_ category: BookSourceCategory) async {
         guard !isUnavailable else { return }
-        if category.isAction {
+        switch category.control {
+        case .button:
             await runExploreAction(category)
             return
+        case .toggle:
+            guard let next = nextToggleValue(for: category) else { return }
+            await selectValue(category, value: next)
+            return
+        case .select, .text:
+            return
+        case .url:
+            break
         }
-        guard !category.url.isEmpty, selectedCategory?.name != category.name else { return }
+        guard category.isRequestable, selectedCategory?.name != category.name else { return }
         await activate(category)
+    }
+
+    /// 选择 `select` 控件的选项或提交 `text` 控件的内容。
+    /// 控件值先进入书源的 `infoMap`，再执行控件动作并重新求值分类。
+    func selectValue(_ category: BookSourceCategory, value: String) async {
+        guard !isUnavailable,
+              category.control == .select
+                || category.control == .toggle
+                || category.control == .text else {
+            return
+        }
+        await runExploreControl(category, alwaysReload: true) {
+            await categoryValueRunner(category, value, source)
+        }
+    }
+
+    private func nextToggleValue(for category: BookSourceCategory) -> String? {
+        let values = category.options
+        guard !values.isEmpty else { return nil }
+        guard let current = category.selectedValue,
+              let index = values.firstIndex(of: current) else {
+            return values[0]
+        }
+        return values[(index + 1) % values.count]
     }
 
     /// 发现脚本里的按钮动作可能切换频道、筛选条件或折叠分组。
     /// 执行后重新求值分类；分类地址没变时保留当前书籍，避免无意义的重新请求。
     private func runExploreAction(_ category: BookSourceCategory) async {
+        await runExploreControl(category, alwaysReload: false) {
+            await categoryActionRunner(category, source)
+        }
+    }
+
+    private func runExploreControl(_ category: BookSourceCategory,
+                                   alwaysReload: Bool,
+                                   operation: () async -> Void) async {
         let previous = selectedCategory
         generation += 1
         let token = generation
-        await categoryActionRunner(category, source)
+        await operation()
         guard token == generation, !isUnavailable else { return }
 
         let refreshed = await categoriesLoader(source)
         guard token == generation, !isUnavailable else { return }
         categories = refreshed
-        let requestable = refreshed.filter { !$0.url.isEmpty }
+        let requestable = refreshed.filter(\.isRequestable)
         guard !requestable.isEmpty else {
             selectedCategory = nil
             books = []
             return
         }
 
-        if let previous,
+        if !alwaysReload,
+           let previous,
            let unchanged = requestable.first(where: {
                $0.name == previous.name && $0.url == previous.url
            }) {

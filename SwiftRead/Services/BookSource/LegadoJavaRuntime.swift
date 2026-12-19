@@ -271,6 +271,15 @@ enum LegadoJavaRuntime {
             }
             return out;
         }
+        function hexBytes(hex) {
+            var s = String(hex === undefined || hex === null ? '' : hex).replace(/\\s+/g, '');
+            var out = [];
+            for (var i = 0; i + 1 < s.length; i += 2) {
+                var v = parseInt(s.slice(i, i + 2), 16);
+                if (!isNaN(v)) out.push(v & 255);
+            }
+            return out;
+        }
 
         // ---- java.lang.String ----
         function JString(a, b) {
@@ -453,7 +462,7 @@ enum LegadoJavaRuntime {
         BigInteger.TEN = new BigInteger(10);
         BigInteger.valueOf = function (n) { return new BigInteger(n); };
 
-        // ---- SecureRandom / UUID / Arrays ----
+        // ---- SecureRandom / UUID / Collections ----
         function SecureRandom() {}
         SecureRandom.prototype.generateSeed = function (n) { return java.__randomBytes(n); };
         SecureRandom.prototype.nextBytes = function (b) {
@@ -468,6 +477,253 @@ enum LegadoJavaRuntime {
             return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
         } };
 
+        function javaListInitial(initial) {
+            if (Array.isArray(initial)) return initial.slice();
+            try {
+                if (initial && typeof initial.toArray === 'function') {
+                    return Array.prototype.slice.call(initial.toArray());
+                }
+            } catch (e) {}
+            return [];
+        }
+
+        function JavaList(initial) {
+            var list = javaListInitial(initial);
+            function method(name, fn) {
+                Object.defineProperty(list, name, {
+                    value: fn, enumerable: false, configurable: true, writable: true
+                });
+            }
+            method('add', function (a, b) {
+                if (arguments.length > 1) {
+                    var index = Number(a);
+                    if (isNaN(index) || index < 0) index = 0;
+                    if (index > list.length) index = list.length;
+                    list.splice(index, 0, b);
+                    return;
+                }
+                list.push(a);
+                return true;
+            });
+            method('addAll', function (values) {
+                var index = null;
+                if (arguments.length > 1) {
+                    index = Number(values);
+                    values = arguments[1];
+                }
+                var source = javaListInitial(values);
+                var before = list.length;
+                if (index !== null && !isNaN(index)) {
+                    index = Math.max(0, Math.min(index, list.length));
+                    list.splice.apply(list, [index, 0].concat(source));
+                } else {
+                    for (var i = 0; i < source.length; i++) list.push(source[i]);
+                }
+                return list.length !== before;
+            });
+            method('get', function (index) { return list[index]; });
+            method('set', function (index, value) {
+                var previous = list[index];
+                list[index] = value;
+                return previous;
+            });
+            method('remove', function (value) {
+                if (typeof value === 'number') return list.splice(value, 1)[0];
+                var index = list.indexOf(value);
+                if (index < 0) return false;
+                list.splice(index, 1);
+                return true;
+            });
+            method('size', function () { return list.length; });
+            method('isEmpty', function () { return list.length === 0; });
+            method('clear', function () { list.length = 0; });
+            method('contains', function (value) { return list.indexOf(value) >= 0; });
+            method('indexOf', function (value) { return list.indexOf(value); });
+            method('lastIndexOf', function (value) { return list.lastIndexOf(value); });
+            method('iterator', function () {
+                var cursor = 0;
+                var last = -1;
+                return {
+                    hasNext: function () { return cursor < list.length; },
+                    next: function () { last = cursor; return list[cursor++]; },
+                    remove: function () {
+                        if (last < 0) return;
+                        list.splice(last, 1);
+                        cursor = last;
+                        last = -1;
+                    }
+                };
+            });
+            method('listIterator', list.iterator);
+            method('toArray', function () { return list.slice(); });
+            method('subList', function (from, to) {
+                return JavaList(list.slice(Number(from) || 0, Number(to)));
+            });
+            method('toString', function () {
+                return '[' + list.map(function (value) { return String(value); }).join(', ') + ']';
+            });
+            return list;
+        }
+
+        function JavaSet(initial) {
+            var values = [];
+            var input = javaListInitial(initial);
+            for (var i = 0; i < input.length; i++) {
+                if (values.indexOf(input[i]) < 0) values.push(input[i]);
+            }
+            function method(name, fn) {
+                Object.defineProperty(values, name, {
+                    value: fn, enumerable: false, configurable: true, writable: true
+                });
+            }
+            method('add', function (value) {
+                if (values.indexOf(value) >= 0) return false;
+                values.push(value);
+                return true;
+            });
+            method('addAll', function (other) {
+                var source = javaListInitial(other);
+                var changed = false;
+                for (var i = 0; i < source.length; i++) {
+                    if (values.indexOf(source[i]) < 0) {
+                        values.push(source[i]);
+                        changed = true;
+                    }
+                }
+                return changed;
+            });
+            method('contains', function (value) { return values.indexOf(value) >= 0; });
+            method('remove', function (value) {
+                var index = values.indexOf(value);
+                if (index < 0) return false;
+                values.splice(index, 1);
+                return true;
+            });
+            method('size', function () { return values.length; });
+            method('isEmpty', function () { return values.length === 0; });
+            method('clear', function () { values.length = 0; });
+            method('iterator', function () {
+                var cursor = 0;
+                return {
+                    hasNext: function () { return cursor < values.length; },
+                    next: function () { return values[cursor++]; },
+                    remove: function () {}
+                };
+            });
+            method('toArray', function () { return values.slice(); });
+            method('toString', function () {
+                return '[' + values.map(function (value) { return String(value); }).join(', ') + ']';
+            });
+            return values;
+        }
+
+        function JavaMap(initial) {
+            var data = {};
+            var methods = {};
+            var map = new Proxy(data, {
+                get: function (target, property) {
+                    if (property === 'toJSON') return function () { return target; };
+                    if (Object.prototype.hasOwnProperty.call(methods, property)) {
+                        return methods[property];
+                    }
+                    return target[property];
+                }
+            });
+            function own(key) {
+                return Object.prototype.hasOwnProperty.call(data, key);
+            }
+            function method(name, fn) {
+                methods[name] = fn;
+            }
+            if (initial && typeof initial === 'object' && !Array.isArray(initial)) {
+                for (var initialKey in initial) {
+                    if (Object.prototype.hasOwnProperty.call(initial, initialKey)) {
+                        data[initialKey] = initial[initialKey];
+                    }
+                }
+            }
+            method('put', function (key, value) {
+                var k = String(key);
+                var previous = own(k) ? data[k] : null;
+                data[k] = value;
+                return previous;
+            });
+            method('putIfAbsent', function (key, value) {
+                var k = String(key);
+                if (own(k)) return data[k];
+                data[k] = value;
+                return null;
+            });
+            method('get', function (key) {
+                var k = String(key);
+                return own(k) ? data[k] : null;
+            });
+            method('getOrDefault', function (key, fallback) {
+                var k = String(key);
+                return own(k) ? data[k] : fallback;
+            });
+            method('containsKey', function (key) { return own(String(key)); });
+            method('containsValue', function (value) {
+                var keys = Object.keys(data);
+                for (var i = 0; i < keys.length; i++) {
+                    if (data[keys[i]] === value) return true;
+                }
+                return false;
+            });
+            method('remove', function (key) {
+                var k = String(key);
+                var previous = own(k) ? data[k] : null;
+                delete data[k];
+                return previous;
+            });
+            method('putAll', function (other) {
+                if (!other || typeof other !== 'object') return;
+                var keys = Object.keys(other);
+                for (var i = 0; i < keys.length; i++) data[keys[i]] = other[keys[i]];
+            });
+            method('size', function () { return Object.keys(data).length; });
+            method('isEmpty', function () { return Object.keys(data).length === 0; });
+            method('clear', function () {
+                var keys = Object.keys(data);
+                for (var i = 0; i < keys.length; i++) delete data[keys[i]];
+            });
+            method('keySet', function () { return JavaSet(Object.keys(data)); });
+            method('values', function () {
+                var output = [];
+                var keys = Object.keys(data);
+                for (var i = 0; i < keys.length; i++) output.push(data[keys[i]]);
+                return JavaList(output);
+            });
+            method('entrySet', function () {
+                var output = [];
+                var keys = Object.keys(data);
+                for (var i = 0; i < keys.length; i++) {
+                    (function (key) {
+                        var entry = { key: key, value: data[key] };
+                        Object.defineProperty(entry, 'getKey', {
+                            value: function () { return key; },
+                            enumerable: false
+                        });
+                        Object.defineProperty(entry, 'getValue', {
+                            value: function () { return data[key]; },
+                            enumerable: false
+                        });
+                        output.push(entry);
+                    })(keys[i]);
+                }
+                return JavaSet(output);
+            });
+            method('toString', function () {
+                var keys = Object.keys(data);
+                var pairs = [];
+                for (var i = 0; i < keys.length; i++) {
+                    pairs.push(keys[i] + '=' + String(data[keys[i]]));
+                }
+                return '{' + pairs.join(', ') + '}';
+            });
+            return map;
+        }
+
         var Arrays = {
             copyOfRange: function (arr, from, to) {
                 var a = arr || [], out = [];
@@ -475,7 +731,7 @@ enum LegadoJavaRuntime {
                 return out;
             },
             copyOf: function (arr, n) { return Arrays.copyOfRange(arr, 0, n); },
-            asList: function () { return Array.prototype.slice.call(arguments); }
+            asList: function () { return JavaList(Array.prototype.slice.call(arguments)); }
         };
 
         // ---- java.net.URL + IO 流 ----
@@ -568,6 +824,31 @@ enum LegadoJavaRuntime {
         Packages.java.util.Base64 = Base64;
         Packages.java.util.UUID = UUID;
         Packages.java.util.Arrays = Arrays;
+        Packages.java.util.ArrayList = JavaList;
+        Packages.java.util.LinkedList = JavaList;
+        Packages.java.util.Vector = JavaList;
+        Packages.java.util.Stack = JavaList;
+        Packages.java.util.HashMap = JavaMap;
+        Packages.java.util.LinkedHashMap = JavaMap;
+        Packages.java.util.TreeMap = JavaMap;
+        Packages.java.util.Hashtable = JavaMap;
+        Packages.java.util.HashSet = JavaSet;
+        Packages.java.util.LinkedHashSet = JavaSet;
+        Packages.java.util.Collections = {
+            emptyList: function () { return JavaList(); },
+            singletonList: function (value) { return JavaList([value]); },
+            unmodifiableList: function (value) { return value; },
+            emptyMap: function () { return JavaMap(); },
+            singletonMap: function (key, value) {
+                var map = JavaMap();
+                map.put(key, value);
+                return map;
+            },
+            unmodifiableMap: function (value) { return value; },
+            emptySet: function () { return JavaSet(); },
+            singleton: function (value) { return JavaSet([value]); },
+            unmodifiableSet: function (value) { return value; }
+        };
         Packages.java.math = Packages.java.math || {};
         Packages.java.math.BigInteger = BigInteger;
         Packages.java.net = Packages.java.net || {};
@@ -656,9 +937,51 @@ enum LegadoJavaRuntime {
             for (var i = 0; i < bytes.length; i++) { var v = bytes[i] & 255; out += (v < 16 ? '0' : '') + v.toString(16); }
             return out;
         }
+        java.hexDecodeToByteArray = function (hex) { return hexBytes(hex); };
+        java.hexDecodeToString = function (hex) { return dec(hexBytes(hex), 'UTF-8'); };
+        java.hexEncodeToString = function (value) {
+            var bytes = Array.isArray(value) ? value : enc(String(value), 'UTF-8');
+            return hexOf(bytes);
+        };
+        // 阅读 3.0 的 java.* 字节工具：漫画解密规则常用
+        // `strToBytes(..., 'ISO-8859-1')` / `bytesToStr(...)` / `base64DecodeToByteArray`
+        // 先取出 IV 与密文，再交给 createSymmetricCrypto。
+        function toJavaBytes(value, charset) {
+            if (Array.isArray(value)) {
+                var copy = [];
+                for (var i = 0; i < value.length; i++) copy.push(Number(value[i]) & 255);
+                return copy;
+            }
+            if (value === undefined || value === null) return [];
+            return enc(String(value), charset || 'UTF-8');
+        }
+        java.strToBytes = function (value, charset) {
+            return toJavaBytes(value, charset);
+        };
+        java.bytesToStr = function (bytes, charset) {
+            if (!Array.isArray(bytes)) return bytes === undefined || bytes === null ? '' : String(bytes);
+            return dec(bytes, charset || 'UTF-8');
+        };
+        java.base64DecodeToByteArray = function (value, flags) {
+            var text = String(value === undefined || value === null ? '' : value).replace(/\\s+/g, '');
+            var f = Number(flags) || 0;
+            if ((f & 8) !== 0) text = text.replace(/-/g, '+').replace(/_/g, '/');
+            while (text.length % 4 !== 0) text += '=';
+            return b64decode(text);
+        };
+        java.base64EncodeToString = function (value, flags) {
+            var bytes = toJavaBytes(value);
+            var out = b64encode(bytes);
+            var f = Number(flags) || 0;
+            if ((f & 1) !== 0) out = out.replace(/=+$/, '');
+            if ((f & 8) !== 0) out = out.replace(/\\+/g, '-').replace(/\\//g, '_');
+            return out;
+        };
         java.createSymmetricCrypto = function (transformation, key, iv) {
-            var kb = enc(String(key), 'UTF-8');
-            var ib = (iv === undefined || iv === null) ? null : enc(String(iv), 'UTF-8');
+            // key / iv 既可能是字符串，也可能是 strToBytes 得到的字节数组；
+            // 直接 String(数组) 会变成 "116,72,..."，密钥长度立刻不对。
+            var kb = toJavaBytes(key, 'UTF-8');
+            var ib = (iv === undefined || iv === null) ? null : toJavaBytes(iv, 'UTF-8');
             function run(mode, bytes) { return java.__aes(String(transformation), mode, kb, ib, bytes); }
             function looksBase64(str) { return /^[A-Za-z0-9+/=\\s]+$/.test(str) && str.length % 4 === 0; }
             return {

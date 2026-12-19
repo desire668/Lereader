@@ -79,6 +79,8 @@ final class ComicReaderViewModel: ObservableObject {
     @Published private(set) var currentChapter = 0
     /// 当前章的图片地址（有序）。
     @Published private(set) var imageURLs: [String] = []
+    /// 当前章每张图在规则里声明的附加请求头。
+    @Published private(set) var imageHeaders: [String: [String: String]] = [:]
     /// 当前图片页码（单页/左右模式的当前页；纵向模式跟随滚动）。
     @Published private(set) var currentImage = 0
     /// 纵向滚动比例（0...1）。
@@ -175,7 +177,8 @@ final class ComicReaderViewModel: ObservableObject {
         ComicImageLoader.shared.prefetch(urls: sameChapter,
                                          chapterKey: key,
                                          sourceID: sourceID,
-                                         referer: referer)
+                                         referer: referer,
+                                         extraHeaders: imageHeaders)
 
         guard prefetchNext, hasNextChapter else { return }
         let nextIndex = currentChapter + 1
@@ -196,7 +199,8 @@ final class ComicReaderViewModel: ObservableObject {
             ComicImageLoader.shared.prefetch(urls: head,
                                              chapterKey: nextKey,
                                              sourceID: sourceID,
-                                             referer: referer)
+                                             referer: referer,
+                                             extraHeaders: content.imageHeaders)
         }
     }
 
@@ -324,6 +328,7 @@ final class ComicReaderViewModel: ObservableObject {
         isLocked = false
         previewUnlocked = false
         imageURLs = []
+        imageHeaders = [:]
         currentImage = 0
         scrollRatio = 0
 
@@ -335,6 +340,7 @@ final class ComicReaderViewModel: ObservableObject {
 
         if let content = result.content {
             imageURLs = content.imageURLs
+            imageHeaders = content.imageHeaders ?? [:]
             isLocked = content.isLocked
             if content.isLocked {
                 lockedNotice = content.lockedNotice ?? ComicContentService.defaultLockedNotice
@@ -449,6 +455,7 @@ final class ComicReaderViewModel: ObservableObject {
         chapters = []
         currentChapter = 0
         imageURLs = []
+        imageHeaders = [:]
         currentImage = 0
         scrollRatio = 0
         errorMessage = nil

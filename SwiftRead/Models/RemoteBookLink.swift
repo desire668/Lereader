@@ -68,6 +68,40 @@ struct RemoteBookLink: Codable, Hashable {
                   isComic: BookContentKindDetector.detect(source).kind == .comic)
     }
 
+    /// 用详情页拿到的完整元信息补全书架记录。
+    ///
+    /// 搜索结果里的封面、简介经常只是占位值或截断值，不能在入架时覆盖详情页结果；
+    /// 反过来，详情规则没命中的空值也不能把已有数据清空。
+    mutating func mergeMetadata(name: String? = nil,
+                                author: String? = nil,
+                                coverURL: String? = nil,
+                                intro: String? = nil) {
+        if let name = normalizedMetadata(name),
+           !LegadoTextNormalizer.isNavigationLabel(name) {
+            bookName = name
+        }
+        if let author = normalizedMetadata(author) {
+            self.author = author
+        }
+        if let coverURL = normalizedMetadata(coverURL) {
+            self.coverURL = coverURL
+        }
+        guard let intro else { return }
+        let normalized = LegadoTextNormalizer.normalizeIntro(intro)
+        guard !normalized.isEmpty else { return }
+        let current = LegadoTextNormalizer.normalizeIntro(self.intro)
+        if LegadoTextNormalizer.isCompleteIntro(normalized)
+            || !LegadoTextNormalizer.isCompleteIntro(current) {
+            self.intro = normalized
+        }
+    }
+
+    private func normalizedMetadata(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
     /// 回到 `BookSourceService` 需要的远程书籍模型。
     var remoteBook: RemoteBook {
         RemoteBook(sourceID: sourceID,

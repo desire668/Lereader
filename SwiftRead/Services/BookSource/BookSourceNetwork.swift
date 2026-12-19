@@ -165,7 +165,8 @@ final class BookSourceNetwork {
                retry: Int? = nil,
                cookieScope: String? = nil,
                sourceName: String? = nil,
-               allowUnsafeMethodRetry: Bool = false) async throws -> BookSourceResponse {
+               allowUnsafeMethodRetry: Bool = false,
+               responseType: String? = nil) async throws -> BookSourceResponse {
         try await performFetch(urlString: urlString,
                                method: method,
                                body: body,
@@ -179,7 +180,8 @@ final class BookSourceNetwork {
                                cookieScope: cookieScope,
                                sourceName: sourceName,
                                allowUnsafeMethodRetry: allowUnsafeMethodRetry,
-                               decodeText: true)
+                               decodeText: true,
+                               responseType: responseType)
     }
 
     /// 图片等二进制资源使用同一套请求、Cookie、重定向与错误语义，但跳过文本解码。
@@ -206,7 +208,8 @@ final class BookSourceNetwork {
                                cookieScope: cookieScope,
                                sourceName: sourceName,
                                allowUnsafeMethodRetry: false,
-                               decodeText: false)
+                               decodeText: false,
+                               responseType: nil)
     }
 
     private func performFetch(urlString: String,
@@ -222,10 +225,14 @@ final class BookSourceNetwork {
                               cookieScope: String?,
                               sourceName: String?,
                               allowUnsafeMethodRetry: Bool,
-                              decodeText: Bool) async throws -> BookSourceResponse {
+                              decodeText: Bool,
+                              responseType: String? = nil) async throws -> BookSourceResponse {
         if decodeText, let local = Self.decodeDataURL(urlString) {
             let finalURL = Self.makeURL(urlString) ?? URL(fileURLWithPath: "/")
-            return BookSourceResponse(data: local.data, text: local.text,
+            let text = responseType?.isEmpty == false
+                ? Self.hexEncodedString(local.data)
+                : local.text
+            return BookSourceResponse(data: local.data, text: text,
                                       finalURL: finalURL, statusCode: 200)
         }
         let normalizedMethod = method.uppercased()
@@ -233,33 +240,53 @@ final class BookSourceNetwork {
             || allowUnsafeMethodRetry
         let maxRetries = methodAllows ? max(0, retry ?? 1) : 0
         var attempt = 0
+        var activeURL = urlString
+        var activeHeaders = headers
+        var activeCookieScope = cookieScope
+        var triedHTTPFallback = false
         while true {
             if Task.isCancelled { throw BookSourceNetworkError.cancelled }
             let started = Date()
             do {
-                let response = try await fetchOnce(urlString: urlString,
+                let response = try await fetchOnce(urlString: activeURL,
                                                    method: normalizedMethod,
                                                    body: body,
                                                    bodyData: bodyData,
-                                                   headers: headers,
+                                                   headers: activeHeaders,
                                                    charset: charset,
                                                    referer: referer,
                                                    timeout: timeout,
                                                    allowChallengeRetry: allowChallengeRetry,
-                                                   cookieScope: cookieScope,
+                                                   cookieScope: activeCookieScope,
                                                    sourceName: sourceName,
-                                                   decodeText: decodeText)
-                logCompletion(source: cookieScope, url: response.finalURL,
+                                                   decodeText: decodeText,
+                                                   responseType: responseType)
+                logCompletion(source: activeCookieScope, url: response.finalURL,
                               method: normalizedMethod, started: started,
                               response: response, retries: attempt, error: nil)
                 return response
             } catch let error as BookSourceNetworkError {
+                // 部分老书源把站点写成 https，但 HTTPS 端口已经失效、HTTP 仍可用。
+                // 只在无请求体的 GET 上回退一次，并且那次不带 Cookie，避免把凭据降级明文发送；
+                // 搜索 POST / 登录等有副作用的请求绝不自动降级。
+                if !triedHTTPFallback, normalizedMethod == "GET",
+                   body == nil, bodyData == nil,
+                   case .tlsFailure = error,
+                   let fallback = Self.httpFallbackURL(from: activeURL) {
+                    triedHTTPFallback = true
+                    activeURL = fallback
+                    activeCookieScope = nil
+                    activeHeaders = activeHeaders.filter { $0.key.lowercased() != "cookie" }
+                    logRetry(source: cookieScope, urlString: fallback,
+                             method: normalizedMethod, attempt: 0, delay: 0, error: error)
+                    continue
+                }
                 let retryable = attempt < maxRetries && BookSourceRetryPolicy.canRetry(
                     error, method: normalizedMethod,
                     allowsUnsafeMethodRetry: allowUnsafeMethodRetry)
                 if retryable, let delay = BookSourceRetryPolicy.delay(attempt: attempt + 1, error: error) {
                     attempt += 1
-                    logRetry(source: cookieScope, urlString: urlString,
+                    logRetry(source: cookieScope, urlString: activeURL,
                              method: normalizedMethod, attempt: attempt, delay: delay, error: error)
                     do {
                         try await BookSourceRetryGate.shared.sleep(seconds: delay)
@@ -269,7 +296,7 @@ final class BookSourceNetwork {
                     continue
                 }
                 logCompletion(source: cookieScope,
-                              url: Self.makeURL(urlString) ?? URL(fileURLWithPath: "/"),
+                              url: Self.makeURL(activeURL) ?? URL(fileURLWithPath: "/"),
                               method: normalizedMethod, started: started,
                               response: nil, retries: attempt, error: error)
                 throw error
@@ -279,6 +306,14 @@ final class BookSourceNetwork {
                 throw BookSourceNetworkError.transport(error.localizedDescription)
             }
         }
+    }
+
+    /// HTTPS 握手失败时给出同主机 HTTP 回退地址（仅用于无副作用的 GET）。
+    static func httpFallbackURL(from raw: String) -> String? {
+        guard var components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "https" else { return nil }
+        components.scheme = "http"
+        return components.url?.absoluteString
     }
 
     private func fetchOnce(urlString: String,
@@ -292,7 +327,8 @@ final class BookSourceNetwork {
                            allowChallengeRetry: Bool,
                            cookieScope: String?,
                            sourceName: String?,
-                           decodeText: Bool) async throws -> BookSourceResponse {
+                           decodeText: Bool,
+                           responseType: String? = nil) async throws -> BookSourceResponse {
         let started = Date()
         guard let url = Self.makeURL(urlString) else {
             let invalid = NSError(
@@ -383,7 +419,9 @@ final class BookSourceNetwork {
                     _ = cookieStore.ingest(response: http, url: finalURL, scope: cookieScope)
                 }
                 if let http, !(200..<400).contains(http.statusCode) {
-                    let text = decodeText ? Self.decode(data, charset: charset, response: response) : ""
+                    let errorText = decodeText
+                        ? Self.decode(data, charset: charset, response: response)
+                        : ""
                     let failure = BookSourceHTTPFailure(
                         statusCode: http.statusCode,
                         method: currentMethod,
@@ -393,24 +431,26 @@ final class BookSourceNetwork {
                         category: BookSourceNetworkErrorMapper.statusCategory(
                             statusCode: http.statusCode,
                             headers: responseHeaders,
-                            body: text),
+                            body: errorText),
                         retryAfterSeconds: BookSourceNetworkErrorMapper.retryAfterSeconds(
                             headers: responseHeaders),
                         redirectChain: redirectChain,
                         requestHeaders: BookSourceHTTPHeaderPolicy.redacted(currentHeaders),
                         responseHeaders: BookSourceHTTPHeaderPolicy.redacted(responseHeaders),
-                        bodyExcerpt: BookSourceNetworkErrorMapper.bodyExcerpt(text),
-                        responseBody: text)
+                        bodyExcerpt: BookSourceNetworkErrorMapper.bodyExcerpt(errorText),
+                        responseBody: errorText)
                     throw BookSourceNetworkError.httpResponse(failure)
                 }
                 guard !data.isEmpty else { throw BookSourceNetworkError.emptyResponse }
-                let text = decodeText ? Self.decode(data, charset: charset, response: response) : ""
+                let decodedText = decodeText
+                    ? Self.decode(data, charset: charset, response: response)
+                    : ""
 
                 // 部分站点先返回一段「设置 cookie 再 reload」的挑战页（中文站很常见）。
                 // 按其脚本算出的 cookie 写入本书源 scope 后重试一次；不伪造登录凭证。
                 if decodeText, allowChallengeRetry, let cookieScope,
-                   Self.isCookieChallenge(text),
-                   let cookies = Self.solveCookieChallenge(text, url: finalURL), !cookies.isEmpty {
+                   Self.isCookieChallenge(decodedText),
+                   let cookies = Self.solveCookieChallenge(decodedText, url: finalURL), !cookies.isEmpty {
                     let now = Date()
                     let stored = cookies.map { name, value in
                         WebCookie(name: name, value: value, domain: finalURL.host ?? "",
@@ -423,9 +463,13 @@ final class BookSourceNetwork {
                                                charset: charset, referer: referer,
                                                timeout: timeout, allowChallengeRetry: false,
                                                cookieScope: cookieScope, sourceName: sourceName,
-                                               decodeText: decodeText)
+                                               decodeText: decodeText,
+                                               responseType: responseType)
                 }
 
+                let text = decodeText && responseType?.isEmpty == false
+                    ? Self.hexEncodedString(data)
+                    : decodedText
                 return BookSourceResponse(data: data, text: text, finalURL: finalURL,
                                           statusCode: http?.statusCode ?? 200,
                                           headers: responseHeaders,
@@ -490,7 +534,7 @@ final class BookSourceNetwork {
         if BookSourceHTTPHeaderPolicy.value(named: "User-Agent", in: merged) == nil {
             merged["User-Agent"] = Self.defaultUserAgent
         }
-        if let referer, !referer.isEmpty,
+        if let referer = Self.refererHeaderValue(referer),
            BookSourceHTTPHeaderPolicy.value(named: "Referer", in: merged) == nil {
             merged["Referer"] = referer
         }
@@ -695,9 +739,11 @@ final class BookSourceNetwork {
                            charset: String? = nil,
                            referer: String? = nil,
                            retry: Int? = nil,
+                           timeout: Int? = nil,
                            cookieScope: String? = nil,
                            sourceName: String? = nil,
-                           allowUnsafeMethodRetry: Bool = false) throws -> BookSourceResponse {
+                           allowUnsafeMethodRetry: Bool = false,
+                           responseType: String? = nil) throws -> BookSourceResponse {
         let box = BookSourceSyncResultBox()
         let semaphore = DispatchSemaphore(value: 0)
         let task = Task.detached {
@@ -709,10 +755,12 @@ final class BookSourceNetwork {
                                                                         headers: headers,
                                                                         charset: charset,
                                                                         referer: referer,
+                                                                        timeout: timeout,
                                                                         retry: retry,
                                                                         cookieScope: cookieScope,
                                                                         sourceName: sourceName,
-                                                                        allowUnsafeMethodRetry: allowUnsafeMethodRetry)
+                                                                        allowUnsafeMethodRetry: allowUnsafeMethodRetry,
+                                                                        responseType: responseType)
                 box.store(.success(response))
             } catch {
                 box.store(.failure(error))
@@ -735,6 +783,18 @@ final class BookSourceNetwork {
     }
 
     // MARK: - URL / 编码
+
+    /// 阅读 3.0 在请求选项带 `type` 时，把原始响应字节转成十六进制字符串交给规则。
+    static func hexEncodedString(_ data: Data) -> String {
+        let digits = Array("0123456789abcdef".utf8)
+        var output = [UInt8]()
+        output.reserveCapacity(data.count * 2)
+        for byte in data {
+            output.append(digits[Int(byte >> 4)])
+            output.append(digits[Int(byte & 0x0f)])
+        }
+        return String(decoding: output, as: UTF8.self)
+    }
 
     /// 请求头合并：名称大小写不敏感，后者覆盖前者，最终只保留一个同名头。
     static func mergeHeaders(base: [String: String],
@@ -907,6 +967,13 @@ final class BookSourceNetwork {
         }
         // 没有 scheme 时按相对地址补全，交由调用方拼接。
         return nil
+    }
+
+    static func refererHeaderValue(_ raw: String?) -> String? {
+        guard let raw, let url = makeURL(raw) else { return nil }
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else { return nil }
+        return url.absoluteString
     }
 
     /// 仅去掉 Markdown 转义形式（`\:` `\/` `\.` `\?` `\=`），不动其它反斜杠，避免破坏参数内容。

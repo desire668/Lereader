@@ -116,9 +116,13 @@ struct SourceBrowseView: View {
     private var categoryPickerSheet: some View {
         SourceCategoryPickerSheet(categories: vm.categories,
                                   selectedName: vm.selectedCategory?.name,
-                                  accent: accent) { category in
-            Task { await vm.select(category) }
-        }
+                                  accent: accent,
+                                  onSelect: { category in
+                                      Task { await vm.select(category) }
+                                  },
+                                  onValueSelect: { category, value in
+                                      Task { await vm.selectValue(category, value: value) }
+                                  })
         .presentationDetents([.medium, .large])
     }
 
@@ -362,16 +366,19 @@ struct SourceBrowseView: View {
 
 /// 单个书源的分类选择面板。
 ///
-/// 列表展示全部分类（分组标题不响应点击），当前选中项打勾；
+/// 每个分组标题独立成卡片容器，组内固定四列展示分类按钮；
 /// 分类较多时顶部出现搜索框，按名称即时过滤。
 private struct SourceCategoryPickerSheet: View {
     let categories: [BookSourceCategory]
     let selectedName: String?
     let accent: Color
     let onSelect: (BookSourceCategory) -> Void
+    let onValueSelect: (BookSourceCategory, String) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    @State private var textCategory: BookSourceCategory?
+    @State private var textValue = ""
 
     /// 分类足够多才显示搜索框，少量分类不值得多一层。
     private var showsSearch: Bool { categories.count > 12 }
@@ -381,14 +388,46 @@ private struct SourceCategoryPickerSheet: View {
         return categories.filter { $0.name.localizedCaseInsensitiveContains(query) }
     }
 
+    private let gridColumns = Array(
+        repeating: GridItem(.flexible(), spacing: 8),
+        count: 4
+    )
+
+    private var groups: [CategoryGroup] {
+        var groups: [CategoryGroup] = []
+        var currentTitle: String?
+        var currentCategories: [BookSourceCategory] = []
+
+        for category in filtered {
+            if category.isGroupHeader {
+                if currentTitle != nil || !currentCategories.isEmpty {
+                    groups.append(CategoryGroup(id: groups.count,
+                                                title: currentTitle,
+                                                categories: currentCategories))
+                }
+                currentTitle = category.name
+                currentCategories = []
+            } else {
+                currentCategories.append(category)
+            }
+        }
+
+        if currentTitle != nil || !currentCategories.isEmpty {
+            groups.append(CategoryGroup(id: groups.count,
+                                        title: currentTitle,
+                                        categories: currentCategories))
+        }
+        return groups
+    }
+
     var body: some View {
         NavigationStack {
             Group {
                 if showsSearch {
-                    filteredList
+                    groupedGrid
                         .searchable(text: $query, prompt: "搜索分类")
                 } else {
-                    filteredList
+                    groupedGrid
                 }
             }
             .navigationTitle("选择分类")
@@ -402,56 +441,31 @@ private struct SourceCategoryPickerSheet: View {
             .toolbarBackground(Color(uiColor: .systemGroupedBackground), for: .navigationBar)
         }
         .tint(accent)
-    }
-
-    private var filteredList: some View {
-        List {
-            ForEach(filtered) { category in
-                if category.isAction {
-                    Button {
-                        onSelect(category)
-                    } label: {
-                        HStack {
-                            Text(category.name)
-                                .font(.system(size: 15))
-                                .foregroundStyle(Color.primary)
-                                .lineLimit(2)
-                            Spacer(minLength: 8)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                } else if category.url.isEmpty {
-                    // 分组标题（url 为空）：只作分隔展示，不可选。
-                    Text(category.name)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .listRowBackground(Color.clear)
-                } else {
-                    Button {
-                        onSelect(category)
-                        dismiss()
-                    } label: {
-                        HStack {
-                            Text(category.name)
-                                .font(.system(size: 15))
-                                .foregroundStyle(Color.primary)
-                                .lineLimit(2)
-                            Spacer(minLength: 8)
-                            if selectedName == category.name {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(accent)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selectedName == category.name ? .isSelected : [])
-                }
+        .alert(textCategory?.name ?? "",
+               isPresented: Binding(get: { textCategory != nil },
+                                    set: { if !$0 { textCategory = nil } })) {
+            TextField("", text: $textValue)
+            Button("取消", role: .cancel) {}
+            Button("确定") {
+                guard let category = textCategory else { return }
+                onValueSelect(category, textValue)
+                textCategory = nil
+                dismiss()
             }
         }
-        .listStyle(.plain)
+    }
+
+    private var groupedGrid: some View {
+        ScrollView {
+            LazyVStack(spacing: 14) {
+                ForEach(groups) { group in
+                    groupContainer(group)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
         .overlay {
             if filtered.isEmpty {
                 VStack(spacing: 10) {
@@ -464,5 +478,128 @@ private struct SourceCategoryPickerSheet: View {
                 }
             }
         }
+    }
+
+    private func groupContainer(_ group: CategoryGroup) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let title = group.title {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+            }
+
+            if !group.categories.isEmpty {
+                LazyVGrid(columns: gridColumns, spacing: 8) {
+                    ForEach(group.categories) { category in
+                        categoryButton(category)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+    }
+
+    @ViewBuilder
+    private func categoryButton(_ category: BookSourceCategory) -> some View {
+        switch category.control {
+        case .select:
+            selectButton(category)
+        case .text:
+            Button {
+                textValue = category.selectedValue ?? ""
+                textCategory = category
+            } label: {
+                categoryTile(category.displayTitle, isSelected: false)
+            }
+            .buttonStyle(.plain)
+        default:
+            standardButton(category)
+        }
+    }
+
+    private func standardButton(_ category: BookSourceCategory) -> some View {
+        let isSelected = category.isRequestable && selectedName == category.name
+        return Button {
+            onSelect(category)
+            if category.isRequestable {
+                dismiss()
+            }
+        } label: {
+            categoryTile(category.displayTitle, isSelected: isSelected)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func selectButton(_ category: BookSourceCategory) -> some View {
+        Menu {
+            ForEach(category.options, id: \.self) { option in
+                Button {
+                    onValueSelect(category, option)
+                    dismiss()
+                } label: {
+                    if option == category.selectedValue {
+                        Label(option, systemImage: "checkmark")
+                    } else {
+                        Text(option)
+                    }
+                }
+            }
+        } label: {
+            categoryTile(category.displayTitle,
+                         isSelected: false,
+                         trailingSystemImage: "chevron.up.chevron.down")
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func categoryTile(_ title: String,
+                              isSelected: Bool,
+                              trailingSystemImage: String? = nil) -> some View {
+        HStack(spacing: 3) {
+            Text(title)
+                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? accent : Color.primary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+
+            if let trailingSystemImage {
+                Image(systemName: trailingSystemImage)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            } else if isSelected {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 48)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isSelected
+                      ? accent.opacity(0.14)
+                      : Color(uiColor: .tertiarySystemFill))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(isSelected ? accent.opacity(0.65) : Color.clear,
+                              lineWidth: 1)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private struct CategoryGroup: Identifiable {
+        let id: Int
+        let title: String?
+        let categories: [BookSourceCategory]
     }
 }

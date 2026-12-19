@@ -152,9 +152,11 @@ final class LegadoJavaScriptEngine {
             self.installPolyfills(in: js)
             LegadoJavaRuntime.install(in: js, source: context.source)
             JsoupBridge.install(in: js)
+            self.installExploreInfoMap(in: js, source: context.source)
             self.installScriptLibrary(in: js, source: context.source)
 
             let value = js.evaluateScript(trimmed)
+            self.persistExploreInfoMap(from: js, source: context.source)
             var explicitResult = false
             if let value, !value.isUndefined, !value.isNull {
                 explicitResult = true
@@ -286,15 +288,21 @@ final class LegadoJavaScriptEngine {
             let console = JSValue(newObjectIn: js)
             console?.setObject(consoleLog, forKeyedSubscript: "log" as NSString)
             js.setObject(console, forKeyedSubscript: "console" as NSString)
+            js.setObject("", forKeyedSubscript: "result" as NSString)
+            js.setObject("", forKeyedSubscript: "src" as NSString)
+            js.setObject(source?.sourceURL ?? "", forKeyedSubscript: "baseUrl" as NSString)
+            js.setObject(source?.name ?? "", forKeyedSubscript: "sourceName" as NSString)
             self.installJavaBridge(in: js, source: source)
             self.installPolyfills(in: js)
             LegadoJavaRuntime.install(in: js, source: source)
             js.setObject("1", forKeyedSubscript: "page" as NSString)
             JsoupBridge.install(in: js)
+            self.installExploreInfoMap(in: js, source: source)
             if let source { self.installScriptLibrary(in: js, source: source) }
 
             var jsonString: String?
             let value = js.evaluateScript(trimmed)
+            self.persistExploreInfoMap(from: js, source: source)
             if let value, !value.isUndefined, !value.isNull {
                 if value.isString {
                     jsonString = value.toString()
@@ -330,6 +338,84 @@ final class LegadoJavaScriptEngine {
 
     // MARK: - java.* 兼容层
 
+    /// 阅读 3.0 的发现页控件状态。`infoMap` 不是普通临时对象：
+    /// 脚本写入后必须跨 JSContext 保留，下一次刷新分类和动作脚本才能读到同一个值。
+    private func installExploreInfoMap(in js: JSContext, source: BookSource?) {
+        let store = BookSourceVariableStore.shared
+        let values = source.map { store.exploreInfo(for: $0.sourceURL) } ?? [:]
+        let map = JSValue(newObjectIn: js)!
+        for (key, value) in values {
+            map.setObject(value, forKeyedSubscript: key as NSString)
+        }
+        js.setObject(map, forKeyedSubscript: "__swiftreadExploreInfoMap" as NSString)
+        js.evaluateScript("""
+        (function () {
+            var map = __swiftreadExploreInfoMap || {};
+            Object.defineProperty(map, 'get', {
+                enumerable: false, configurable: true,
+                value: function () {
+                    if (arguments.length === 0) { return map; }
+                    return map[String(arguments[0])];
+                }
+            });
+            Object.defineProperty(map, 'put', {
+                enumerable: false, configurable: true,
+                value: function (key, value) {
+                    map[String(key)] = value === undefined || value === null ? '' : String(value);
+                    return value;
+                }
+            });
+            Object.defineProperty(map, 'remove', {
+                enumerable: false, configurable: true,
+                value: function (key) {
+                    var value = map[String(key)];
+                    delete map[String(key)];
+                    return value;
+                }
+            });
+            Object.defineProperty(map, 'set', {
+                enumerable: false, configurable: true,
+                value: function (value) {
+                    var keys = Object.keys(map);
+                    for (var i = 0; i < keys.length; i++) { delete map[keys[i]]; }
+                    if (value) {
+                        for (var key in value) {
+                            if (Object.prototype.hasOwnProperty.call(value, key)) {
+                                map[key] = value[key] === undefined ? '' : String(value[key]);
+                            }
+                        }
+                    }
+                    return map;
+                }
+            });
+            Object.defineProperty(map, 'save', {
+                enumerable: false, configurable: true,
+                value: function () { return true; }
+            });
+            globalThis.infoMap = map;
+        })();
+        """)
+    }
+
+    /// JS 执行结束后把 infoMap 同步回书源级存储；没有变化时存储层会跳过落盘。
+    private func persistExploreInfoMap(from js: JSContext, source: BookSource?) {
+        guard let source,
+              let json = js.evaluateScript("JSON.stringify(globalThis.infoMap || {})")?.toString(),
+              let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        var values: [String: String] = [:]
+        for (key, value) in object {
+            if let string = value as? String {
+                values[key] = string
+            } else if let number = value as? NSNumber {
+                values[key] = number.stringValue
+            }
+        }
+        BookSourceVariableStore.shared.setExploreInfo(values, for: source.sourceURL)
+    }
+
     /// 注入 `Packages.*` 等运行时垫片。
     ///
     /// 阅读 3.0 的部分书源会用 `new Packages.java.util.ArrayList()` 收集结果，
@@ -339,8 +425,6 @@ final class LegadoJavaScriptEngine {
         var Packages = (typeof Packages === 'undefined') ? {} : Packages;
         Packages.java = Packages.java || {};
         Packages.java.util = Packages.java.util || {};
-        Packages.java.util.ArrayList = function () { return []; };
-        Packages.java.util.HashMap = function () { return {}; };
         Packages.java.util.Arrays = { asList: function () { return Array.prototype.slice.call(arguments); } };
         Packages.java.lang = Packages.java.lang || {};
         Packages.java.lang.String = String;
@@ -390,9 +474,9 @@ final class LegadoJavaScriptEngine {
             var __sourceVariableKey = '__swiftread_legado_source_variable__';
             source.getVariable = function (key) {
                 if (arguments.length === 0 || key === undefined || key === null) {
-                    return java.__get ? java.__get(__sourceVariableKey) : '';
+                    return source.get ? source.get(__sourceVariableKey) : '';
                 }
-                return java.get(String(key));
+                return source.get ? source.get(String(key)) : '';
             };
             source.putVariable = function (key, value) {
                 if (arguments.length < 2) { return source.setVariable(key); }
@@ -400,23 +484,23 @@ final class LegadoJavaScriptEngine {
             };
             source.setVariable = function () {
                 if (arguments.length === 0) {
-                    if (java.__put) { java.__put(__sourceVariableKey, ''); }
+                    if (source.put) { source.put(__sourceVariableKey, ''); }
                     return '';
                 }
                 if (arguments.length === 1) {
                     var whole = (arguments[0] === undefined || arguments[0] === null)
                         ? '' : String(arguments[0]);
-                    if (java.__put) { java.__put(__sourceVariableKey, whole); }
+                    if (source.put) { source.put(__sourceVariableKey, whole); }
                     return arguments[0];
                 }
-                java.put(String(arguments[0]), arguments[1]);
+                if (source.put) { source.put(String(arguments[0]), arguments[1]); }
                 return arguments[1];
             };
             source.removeVariable = function (key) {
                 if (arguments.length === 0 || key === undefined || key === null) {
-                    java.remove(__sourceVariableKey);
+                    if (source.remove) { source.remove(__sourceVariableKey); }
                 } else {
-                    java.remove(String(key));
+                    if (source.remove) { source.remove(String(key)); }
                 }
             };
         }
@@ -427,6 +511,7 @@ final class LegadoJavaScriptEngine {
                 code: o.code || 0,
                 body: function () { return o.body || ''; },
                 headers: function () { return o.headers || {}; },
+                url: function () { return o.url || ''; },
                 toString: function () { return o.body || ''; }
             };
         }
@@ -434,12 +519,58 @@ final class LegadoJavaScriptEngine {
             return __resp(java.__http('POST', String(url), String(body === undefined ? '' : body),
                                       JSON.stringify(headers || {})));
         };
+        java.startBrowserAwait = function (url) {
+            if (typeof java.__browserFetch !== 'function') { return __resp('{}'); }
+            return __resp(java.__browserFetch(String(url === undefined ? '' : url), ''));
+        };
+        java.webView = function (a, b, c) {
+            var pageURL = '';
+            var script = '';
+            if (arguments.length >= 3) {
+                pageURL = String(b || a || '');
+                script = c === undefined || c === null ? '' : String(c);
+            } else if (arguments.length === 2) {
+                var first = String(a || '');
+                if (/^https?:\\/\\//i.test(first)) {
+                    pageURL = first;
+                    script = b === undefined || b === null ? '' : String(b);
+                } else {
+                    pageURL = String(b || '');
+                    script = first;
+                }
+            } else if (arguments.length === 1) {
+                pageURL = String(a || '');
+            }
+            if (!pageURL || typeof java.__browserFetch !== 'function') { return ''; }
+            var raw = java.__browserFetch(pageURL, script);
+            try {
+                var response = JSON.parse(raw) || {};
+                return script ? String(response.result || '') : String(response.body || '');
+            } catch (e) {
+                return '';
+            }
+        };
+        java.setContent = function (content) {
+            var value = content === undefined || content === null ? '' : String(content);
+            if (typeof result !== 'undefined') { result = value; }
+            if (typeof src !== 'undefined') { src = value; }
+            return value;
+        };
+        java.initUrl = function () {};
+        java.refreshTocUrl = function () {};
+        java.toast = java.toast || function () {};
+        java.longToast = java.longToast || function () {};
         java.log = function (m) { if (typeof console !== 'undefined' && console.log) console.log(m); };
         java.timeFormat = function (ts) {
             var d = new Date(Number(ts) || 0);
             if (isNaN(d.getTime())) return '';
             return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
         };
+        // 部分书源 jsLib 提供 rateLimit(ms) 做请求节流；jsLib 站点失效后
+        // 规则会因 ReferenceError 整段失败，这里提供无副作用兜底（jsLib 定义会覆盖它）。
+        if (typeof globalThis.rateLimit !== 'function') {
+            globalThis.rateLimit = function () { return ''; };
+        }
         """
         js.evaluateScript(prelude)
     }
@@ -449,9 +580,79 @@ final class LegadoJavaScriptEngine {
     /// 阅读 3.0 书源大量依赖 jsLib 里的 `cover()`、`words()`、`getCover()` 等函数，
     /// 不注入的话这些规则会直接抛 `xxx is not defined`，表现为「分类能取、封面/详情为空」。
     private func installScriptLibrary(in js: JSContext, source: BookSource) {
-        let library = source.string("jsLib")
-        guard !library.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let library = source.string("jsLib").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !library.isEmpty else { return }
+        // 阅读 3.0 的 jsLib 是 JSON Map：key 为库名，value 是 JS 代码或远程地址。
+        // 只把整段当 JS 执行会让 `{"utils":"https://..."}` 直接语法错误，所有依赖
+        // utils 的搜索 / 正文规则都拿不到函数。
+        if let entries = Self.scriptLibraryEntries(library) {
+            for entry in entries {
+                let value = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { continue }
+                if let urlString = Self.scriptLibraryURL(value, source: source) {
+                    let code = Self.remoteScript(urlString: urlString, source: source)
+                    guard !code.isEmpty else { continue }
+                    js.evaluateScript(code)
+                } else {
+                    js.evaluateScript(value)
+                }
+            }
+            return
+        }
         js.evaluateScript(library)
+    }
+
+    private static let scriptCacheLock = NSLock()
+    /// 远程 jsLib 内容缓存；空串表示拉取失败（返回错误页 / 超时），本次进程内不再重试。
+    private static var scriptCache: [String: String] = [:]
+
+    private static func scriptLibraryEntries(_ library: String) -> [String]? {
+        guard let data = library.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let object = raw as? [String: Any] else { return nil }
+        let values = object.values.compactMap { $0 as? String }
+        guard !values.isEmpty, values.count == object.count else { return nil }
+        return object.keys.sorted().compactMap { object[$0] as? String }
+    }
+
+    private static func scriptLibraryURL(_ value: String, source: BookSource) -> String? {
+        let lower = value.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return value }
+        if value.hasPrefix("//") { return "https:" + value }
+        return nil
+    }
+
+    private static func remoteScript(urlString: String, source: BookSource) -> String {
+        scriptCacheLock.lock()
+        if let cached = scriptCache[urlString] {
+            scriptCacheLock.unlock()
+            return cached
+        }
+        scriptCacheLock.unlock()
+
+        var code = ""
+        do {
+            let response = try BookSourceNetwork.shared.fetchSyncResponse(
+                urlString: urlString,
+                headers: BookSourceService.shared.resolvedHeadersCached(for: source),
+                referer: source.sourceURL,
+                retry: 0,
+                timeout: 5,
+                cookieScope: source.cookieScope,
+                sourceName: source.name)
+            let text = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 过期 jsLib 域名常见「域名出售 / 404」HTML，不能当 JS 执行。
+            if (200..<300).contains(response.statusCode),
+               !text.isEmpty, !text.hasPrefix("<") {
+                code = text
+            }
+        } catch {
+            code = ""
+        }
+        scriptCacheLock.lock()
+        scriptCache[urlString] = code
+        scriptCacheLock.unlock()
+        return code
     }
 
     private func installJavaBridge(in js: JSContext,
@@ -489,6 +690,35 @@ final class LegadoJavaScriptEngine {
             let headers = BookSourceNetwork.mergeHeaders(base: baseHeaders,
                                                          override: spec.headers)
             let charset = spec.charset ?? source?.string("charset")
+            let canRender = spec.method.uppercased() == "GET"
+                && spec.body == nil
+                && (spec.type?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            func renderedResponse() -> BookSourceResponse? {
+                guard canRender,
+                      let page = LegadoJavaScriptEngine.renderPageSynchronously(
+                        urlString: spec.url,
+                        source: source,
+                        referer: context?.baseURL?.absoluteString ?? referer,
+                        headers: headers) else {
+                    return nil
+                }
+                return BookSourceResponse(data: Data(page.html.utf8),
+                                          text: page.html,
+                                          finalURL: page.finalURL,
+                                          statusCode: page.statusCode ?? 200)
+            }
+            func applyBody(_ response: BookSourceResponse) -> String {
+                guard let bodyJs = spec.bodyJs, let source else { return response.text }
+                var bodyContext = context ?? LegadoRuleContext(source: source,
+                                                               baseURL: response.finalURL)
+                bodyContext.baseURL = response.finalURL
+                return LegadoJavaScriptEngine.shared.evaluateBodyScript(
+                    bodyJs, result: response.text, context: bodyContext) ?? response.text
+            }
+
+            if spec.webView == true, let rendered = renderedResponse() {
+                return applyBody(rendered)
+            }
             do {
                 let response = try BookSourceNetwork.shared.fetchSyncResponse(urlString: spec.url,
                                                                              method: spec.method,
@@ -499,25 +729,57 @@ final class LegadoJavaScriptEngine {
                                                                              retry: spec.retry,
                                                                              cookieScope: source?.cookieScope,
                                                                              sourceName: source?.name,
-                                                                             allowUnsafeMethodRetry: spec.retry != nil)
-                if let bodyJs = spec.bodyJs, let source {
-                    var bodyContext = context ?? LegadoRuleContext(source: source,
-                                                                   baseURL: response.finalURL)
-                    bodyContext.baseURL = response.finalURL
-                    if let output = LegadoJavaScriptEngine.shared.evaluateBodyScript(
-                        bodyJs, result: response.text, context: bodyContext) {
-                        return output
-                    }
+                                                                             allowUnsafeMethodRetry: spec.retry != nil,
+                                                                             responseType: spec.type)
+                if BookSourceChallengeDetector.browserLoadRequirement(
+                    statusCode: response.statusCode,
+                    headers: response.headers,
+                    body: response.text).needsBrowser,
+                   let rendered = renderedResponse() {
+                    return applyBody(rendered)
                 }
-                return response.text
+                return applyBody(response)
             } catch let error as BookSourceNetworkError {
                 if let failure = error.httpFailure {
+                    if failure.category == .challenge,
+                       let rendered = renderedResponse() {
+                        return applyBody(rendered)
+                    }
                     return failure.responseBody ?? ""
                 }
                 return ""
             } catch {
                 return ""
             }
+        }
+        let browserFetch: @convention(block) (String, String) -> String = { rawURL, rawScript in
+            var target = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty else {
+                return LegadoJavaScriptEngine.browserPayload(
+                    code: -1, body: "", url: "", result: "")
+            }
+            if BookSourceNetwork.makeURL(target) == nil,
+               let base = context?.baseURL
+                    ?? source.flatMap({ BookSourceNetwork.makeURL($0.sourceURL) }),
+               let absolute = URL(string: target, relativeTo: base)
+                    .flatMap(BookSourceURLValidator.validated)?.absoluteString {
+                target = absolute
+            }
+            let script = rawScript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let page = LegadoJavaScriptEngine.renderPageSynchronously(
+                urlString: target,
+                source: source,
+                referer: context?.baseURL?.absoluteString ?? referer,
+                headers: baseHeaders,
+                script: script.isEmpty ? nil : script) else {
+                return LegadoJavaScriptEngine.browserPayload(
+                    code: -1, body: "", url: target, result: "")
+            }
+            return LegadoJavaScriptEngine.browserPayload(
+                code: page.statusCode ?? 200,
+                body: page.html,
+                url: page.finalURL.absoluteString,
+                result: page.scriptResult ?? "")
         }
         // HTTP 响应对象：阅读 3.0 的 `java.get/post` 返回结构，调用方会 `.body()`。
         let httpRequest: @convention(block) (String, String, String, String) -> String = { method, url, body, headersJSON in
@@ -579,19 +841,33 @@ final class LegadoJavaScriptEngine {
             // 变量作用域按 bookSourceUrl 隔离：不同书源即使同名键也互不影响。
             let scope = source.sourceURL
             let store = BookSourceVariableStore.shared
-            let getVar: @convention(block) (String) -> String = { key in
+            let sourceGetVar: @convention(block) (String) -> String = { key in
                 store.variable(key, for: scope) ?? ""
             }
-            let putVar: @convention(block) (String, String) -> Void = { key, value in
+            let sourcePutVar: @convention(block) (String, String) -> String = { key, value in
                 store.setVariable(value, key: key, for: scope)
             }
-            let removeVar: @convention(block) (String) -> Void = { key in
+            let sourceRemoveVar: @convention(block) (String) -> Void = { key in
                 store.removeVariable(key, for: scope)
             }
             // 阅读 3.0 的 `source.get(key)` / `source.put(key, value)` 是 jsLib 里的常用写法，
             // 不少书源用它保存站点地址、token 等，缺了会静默回退到默认值。
-            sourceObject?.setObject(getVar, forKeyedSubscript: "get" as NSString)
-            sourceObject?.setObject(putVar, forKeyedSubscript: "put" as NSString)
+            sourceObject?.setObject(sourceGetVar, forKeyedSubscript: "get" as NSString)
+            sourceObject?.setObject(sourcePutVar, forKeyedSubscript: "put" as NSString)
+            sourceObject?.setObject(sourceRemoveVar, forKeyedSubscript: "remove" as NSString)
+
+            // `java.get/java.put` 在书籍规则里按「书源 + 书籍地址」隔离；
+            // 没有书籍上下文时继续写书源级变量，兼容发现/搜索和全局 token。
+            let bookKey = context?.bookScopeKey
+            let getVar: @convention(block) (String) -> String = { key in
+                store.scopedVariable(key, for: scope, bookKey: bookKey) ?? ""
+            }
+            let putVar: @convention(block) (String, String) -> String = { key, value in
+                store.setScopedVariable(value, key: key, for: scope, bookKey: bookKey)
+            }
+            let removeVar: @convention(block) (String) -> Void = { key in
+                store.removeScopedVariable(key, for: scope, bookKey: bookKey)
+            }
             java?.setObject(getVar, forKeyedSubscript: "__get" as NSString)
             java?.setObject(putVar, forKeyedSubscript: "__put" as NSString)
             java?.setObject(removeVar, forKeyedSubscript: "__remove" as NSString)
@@ -643,8 +919,24 @@ final class LegadoJavaScriptEngine {
             }
             return LegadoJSONPath.stringify(first) ?? NSNull()
         }
+        let t2s: @convention(block) (String) -> String = { value in
+            value.applyingTransform(
+                StringTransform(rawValue: "Traditional-Simplified"),
+                reverse: false
+            ) ?? value
+        }
+        let s2t: @convention(block) (String) -> String = { value in
+            value.applyingTransform(
+                StringTransform(rawValue: "Simplified-Traditional"),
+                reverse: false
+            ) ?? value
+        }
+        let webViewUA: @convention(block) () -> String = {
+            BookSourceNetwork.defaultUserAgent
+        }
 
         java?.setObject(ajax, forKeyedSubscript: "ajax" as NSString)
+        java?.setObject(browserFetch, forKeyedSubscript: "__browserFetch" as NSString)
         java?.setObject(base64Decode, forKeyedSubscript: "base64Decode" as NSString)
         java?.setObject(base64Encode, forKeyedSubscript: "base64Encode" as NSString)
         java?.setObject(urlEncode, forKeyedSubscript: "urlEncode" as NSString)
@@ -652,9 +944,70 @@ final class LegadoJavaScriptEngine {
         java?.setObject(html2Text, forKeyedSubscript: "htmlFormat" as NSString)
         java?.setObject(getString, forKeyedSubscript: "getString" as NSString)
         java?.setObject(jsonPathRead, forKeyedSubscript: "__jsonpath" as NSString)
+        java?.setObject(t2s, forKeyedSubscript: "t2s" as NSString)
+        java?.setObject(s2t, forKeyedSubscript: "s2t" as NSString)
+        java?.setObject(webViewUA, forKeyedSubscript: "getWebViewUA" as NSString)
         // 桥对象先放进 `__javaBridge` 暂存：installPolyfills 会把它合并进 globalThis.java，
         // 直接 setObject("java") 会覆盖 LegadoJavaRuntime 后续建立的 java 命名空间。
         js.setObject(java, forKeyedSubscript: "__javaBridge" as NSString)
+    }
+
+    /// 把真实网页渲染桥接成 Legado JS 所需的同步调用。
+    ///
+    /// JS 在专用后台队列执行；这里只阻塞该队列，WebKit 的 `@MainActor` 工作仍在主线程
+    /// 异步完成。若调用方本身在主线程序列上，直接返回 nil，避免把 UI 线程锁死。
+    private static func renderPageSynchronously(urlString: String,
+                                                source: BookSource?,
+                                                referer: String?,
+                                                headers: [String: String],
+                                                script: String? = nil) -> WebContextRenderedPage? {
+        #if canImport(WebKit)
+        guard !Thread.isMainThread else { return nil }
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = LegadoWebPageResultBox()
+        let task = Task { @MainActor in
+            defer { semaphore.signal() }
+            do {
+                let page = try await WebContextService.shared.renderPage(
+                    urlString: urlString,
+                    source: source,
+                    referer: referer,
+                    headers: headers,
+                    timeout: TimeInterval(max(5, min(BookSourceRuntime.shared.jsTimeout, 30))),
+                    settleTimeout: 8,
+                    script: script)
+                box.store(.success(page))
+            } catch {
+                box.store(.failure(error))
+            }
+        }
+        let budget = TimeInterval(max(4, min(BookSourceRuntime.shared.jsTimeout - 2, 24)))
+        guard semaphore.wait(timeout: .now() + budget) == .success else {
+            task.cancel()
+            return nil
+        }
+        return try? box.result()?.get()
+        #else
+        return nil
+        #endif
+    }
+
+    private static func browserPayload(code: Int,
+                                       body: String,
+                                       url: String,
+                                       result: String) -> String {
+        let payload: [String: Any] = [
+            "code": code,
+            "body": body,
+            "url": url,
+            "result": result,
+            "headers": [String: String]()
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{\"code\":-1,\"body\":\"\",\"url\":\"\",\"result\":\"\"}"
+        }
+        return text
     }
 
     private func inputProxy(_ js: JSContext) -> String {
@@ -683,5 +1036,22 @@ final class LegadoJavaScriptEngine {
             }
             return document.select(trimmed).map(\.textContent).joined()
         }
+    }
+}
+
+private final class LegadoWebPageResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Result<WebContextRenderedPage, Error>?
+
+    func store(_ result: Result<WebContextRenderedPage, Error>) {
+        lock.lock()
+        value = result
+        lock.unlock()
+    }
+
+    func result() -> Result<WebContextRenderedPage, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

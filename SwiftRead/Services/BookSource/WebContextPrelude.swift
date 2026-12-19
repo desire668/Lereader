@@ -337,6 +337,42 @@ enum WebContextScript {
   java.base64Decode = function (text) {
     try { return binaryUtf8(base64DecodeBinary(text)); } catch (e) { return ''; }
   };
+  function hexBytes(text) {
+    var clean = str(text).replace(/\\s+/g, '');
+    var out = [];
+    for (var i = 0; i + 1 < clean.length; i += 2) {
+      var value = parseInt(clean.slice(i, i + 2), 16);
+      if (!isNaN(value)) { out.push(value & 255); }
+    }
+    return out;
+  }
+  function hexEncode(value) {
+    var bytes = [];
+    if (Array.isArray(value)) {
+      bytes = value;
+    } else {
+      var binary = utf8Binary(value);
+      for (var i = 0; i < binary.length; i++) { bytes.push(binary.charCodeAt(i) & 255); }
+    }
+    var out = '';
+    for (var j = 0; j < bytes.length; j++) {
+      var v = bytes[j] & 255;
+      out += (v < 16 ? '0' : '') + v.toString(16);
+    }
+    return out;
+  }
+  java.hexDecodeToByteArray = function (text) { return hexBytes(text); };
+  java.hexDecodeToString = function (text) {
+    try {
+      var bytes = hexBytes(text);
+      var binary = '';
+      for (var i = 0; i < bytes.length; i++) { binary += String.fromCharCode(bytes[i]); }
+      return binaryUtf8(binary);
+    } catch (e) { return ''; }
+  };
+  java.hexEncodeToString = function (value) {
+    try { return hexEncode(value); } catch (e) { return ''; }
+  };
   java.urlEncode = function (text) {
     return encodeURIComponent(str(text)).replace(/%20/g, '+').replace(/[!'()*]/g, function (c) {
       return '%' + c.charCodeAt(0).toString(16).toUpperCase();

@@ -66,6 +66,20 @@ enum WebContextCookieStore {
         return false
     }
 
+    /// 验证 Cookie 可能属于书源跳转后的镜像域（例如登录页与内容页不同）。
+    /// Cookie 存储本身按书源 scope 隔离，且 WKWebView 仍按 Cookie 自身 domain 发送，
+    /// 因此只对这类明确的防护 Cookie 放宽域名过滤，普通第三方跟踪 Cookie 继续排除。
+    private static func isVerificationCookie(_ cookie: WebCookie) -> Bool {
+        let name = cookie.name.lowercased()
+        return name == "cf_clearance"
+            || name == "__cf_bm"
+            || name == "_cfuvid"
+            || name == "__cfduid"
+            || name == "ge_ua"
+            || name.hasPrefix("cf_chl_")
+            || name.hasPrefix("__cf_chl_")
+    }
+
     /// 页面加载前要灌进 WebView 的 Cookie：只取书源域、未过期的。
     static func seed(for url: URL,
                      source: BookSource?,
@@ -75,7 +89,10 @@ enum WebContextCookieStore {
                           additionalHosts: Set(url.host.map { [$0.lowercased()] } ?? []))
         guard !hosts.isEmpty else { return [] }
         let stored = WebCookieJar.storedCookies(for: url, storage: storage)
-        return stored.filter { !$0.isExpired(at: now) && belongs($0, to: hosts) }
+        return stored.filter {
+            !$0.isExpired(at: now)
+                && (belongs($0, to: hosts) || isVerificationCookie($0))
+        }
     }
 
     /// 新网络层的书源隔离 Cookie 种子。
@@ -87,7 +104,10 @@ enum WebContextCookieStore {
                           additionalHosts: Set(url.host.map { [$0.lowercased()] } ?? []))
         guard !hosts.isEmpty else { return [] }
         let stored = store.all(scope: source?.cookieScope, now: now)
-        return stored.filter { !$0.isExpired(at: now) && belongs($0, to: hosts) }
+        return stored.filter {
+            !$0.isExpired(at: now)
+                && (belongs($0, to: hosts) || isVerificationCookie($0))
+        }
     }
 
     /// 内置浏览器启动前的种子：同一书源的所有站点域 Cookie 都灌入，而不是只灌首页域。
@@ -101,7 +121,10 @@ enum WebContextCookieStore {
         let hosts = hosts(for: source, additionalHosts: additionalHosts)
         guard !hosts.isEmpty else { return [] }
         return store.all(scope: source.cookieScope, now: now)
-            .filter { !$0.isExpired(at: now) && belongs($0, to: hosts) }
+            .filter {
+                !$0.isExpired(at: now)
+                    && (belongs($0, to: hosts) || isVerificationCookie($0))
+            }
     }
 
     /// 页面加载后允许回灌到普通 HTTP 链路的 Cookie。

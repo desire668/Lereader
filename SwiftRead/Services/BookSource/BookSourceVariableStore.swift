@@ -15,9 +15,16 @@ final class BookSourceVariableStore {
 
     private let lock = NSLock()
     private var storage: [String: [String: String]] = [:]
+    /// 发现页控件的当前值。阅读 3.0 把它们保存在独立于书源变量的 infoMap 中，
+    /// 例如「分类 / 排行」切换后，发现脚本和分类地址脚本都会继续读取这个值。
+    private var exploreInfoStorage: [String: [String: String]] = [:]
     /// 书籍级变量：key 为「书源作用域 + 分隔符 + 书籍地址」，与书源变量严格隔离。
     private var bookStorage: [String: [String: String]] = [:]
+    /// 曾经按书籍作用域写入过的键。读取时若当前书籍没有该键，不再回退到
+    /// 书源级旧值，避免另一本书的值串进来；普通书源级 token / 动态域名仍可回退。
+    private var bookScopedKeys: [String: Set<String>] = [:]
     private let fileURL: URL
+    private let exploreInfoFileURL: URL
     private let bookFileURL: URL
     private let queue = DispatchQueue(label: "com.swiftread.booksource.variables", qos: .utility)
     private let logger = Logger(subsystem: "com.swiftread.app", category: "BookSourceVars")
@@ -33,6 +40,7 @@ final class BookSourceVariableStore {
         }
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         fileURL = base.appendingPathComponent("variables.json")
+        exploreInfoFileURL = base.appendingPathComponent("explore-info.json")
         bookFileURL = base.appendingPathComponent("book-variables.json")
         load()
     }
@@ -93,11 +101,116 @@ final class BookSourceVariableStore {
         return values
     }
 
+    // MARK: - 发现页控件状态（infoMap）
+
+    func exploreInfo(for sourceKey: String) -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return exploreInfoStorage[sourceKey] ?? [:]
+    }
+
+    func setExploreInfo(_ values: [String: String], for sourceKey: String) {
+        lock.lock()
+        guard exploreInfoStorage[sourceKey] != values else {
+            lock.unlock()
+            return
+        }
+        if values.isEmpty {
+            exploreInfoStorage[sourceKey] = nil
+        } else {
+            exploreInfoStorage[sourceKey] = values
+        }
+        let snapshot = exploreInfoStorage
+        lock.unlock()
+        persistExploreInfo(snapshot)
+    }
+
+    func setExploreInfoValue(_ value: String, key: String, for sourceKey: String) {
+        guard !key.isEmpty else { return }
+        lock.lock()
+        var values = exploreInfoStorage[sourceKey] ?? [:]
+        guard values[key] != value else {
+            lock.unlock()
+            return
+        }
+        values[key] = value
+        exploreInfoStorage[sourceKey] = values
+        let snapshot = exploreInfoStorage
+        lock.unlock()
+        persistExploreInfo(snapshot)
+    }
+
     /// 网页上下文需要还原 `source.getVariable()` 的整段变量，因此保留内部键。
     func webContextVariables(for sourceKey: String) -> [String: String] {
         lock.lock()
         defer { lock.unlock() }
         return storage[sourceKey] ?? [:]
+    }
+
+    /// 规则变量读取：当前书籍有值优先；已被书籍作用域占用的键不回退到书源级，
+    /// 只有从未按书籍写入过的全局变量（token / 动态域名等）才回退。
+    func scopedVariable(_ key: String,
+                        for sourceKey: String,
+                        bookKey: String?) -> String? {
+        guard !key.isEmpty else { return nil }
+        guard let bookKey, !bookKey.isEmpty else {
+            return variable(key, for: sourceKey)
+        }
+        let scope = Self.bookScope(sourceKey: sourceKey, bookKey: bookKey)
+        lock.lock()
+        defer { lock.unlock() }
+        if let value = bookStorage[scope]?[key] { return value }
+        if bookScopedKeys[sourceKey]?.contains(key) == true { return nil }
+        return storage[sourceKey]?[key]
+    }
+
+    /// 规则变量写入：有书籍上下文时写书籍级，同时保留书源级副本兼容
+    /// 既有依赖 `java.put` 共享 token 的书源；后续读取由 `bookScopedKeys` 阻止串书。
+    @discardableResult
+    func setScopedVariable(_ value: String,
+                           key: String,
+                           for sourceKey: String,
+                           bookKey: String?) -> String {
+        guard !key.isEmpty else { return value }
+        guard let bookKey, !bookKey.isEmpty else {
+            return setVariable(value, key: key, for: sourceKey)
+        }
+        let scope = Self.bookScope(sourceKey: sourceKey, bookKey: bookKey)
+        lock.lock()
+        storage[sourceKey, default: [:]][key] = value
+        bookStorage[scope, default: [:]][key] = value
+        bookScopedKeys[sourceKey, default: []].insert(key)
+        let sourceSnapshot = storage
+        let bookSnapshot = bookStorage
+        lock.unlock()
+        persist(sourceSnapshot)
+        persistBook(bookSnapshot)
+        if Self.isSensitive(key) {
+            logger.debug("写入敏感书籍变量 \(key, privacy: .public)（值已隐藏）")
+        }
+        return value
+    }
+
+    func removeScopedVariable(_ key: String,
+                              for sourceKey: String,
+                              bookKey: String?) {
+        guard !key.isEmpty else { return }
+        guard let bookKey, !bookKey.isEmpty else {
+            removeVariable(key, for: sourceKey)
+            return
+        }
+        let scope = Self.bookScope(sourceKey: sourceKey, bookKey: bookKey)
+        lock.lock()
+        storage[sourceKey]?.removeValue(forKey: key)
+        if storage[sourceKey]?.isEmpty == true { storage[sourceKey] = nil }
+        bookStorage[scope]?.removeValue(forKey: key)
+        if bookStorage[scope]?.isEmpty == true { bookStorage[scope] = nil }
+        refreshBookScopedKeyLocked(key, sourceKey: sourceKey)
+        let sourceSnapshot = storage
+        let bookSnapshot = bookStorage
+        lock.unlock()
+        persist(sourceSnapshot)
+        persistBook(bookSnapshot)
     }
 
     // MARK: - 书籍级变量（book.getVariable / putVariable）
@@ -118,6 +231,7 @@ final class BookSourceVariableStore {
         let scope = Self.bookScope(sourceKey: sourceKey, bookKey: bookKey)
         lock.lock()
         bookStorage[scope, default: [:]][key] = value
+        bookScopedKeys[sourceKey, default: []].insert(key)
         let snapshot = bookStorage
         lock.unlock()
         persistBook(snapshot)
@@ -130,9 +244,25 @@ final class BookSourceVariableStore {
         lock.lock()
         bookStorage[scope]?.removeValue(forKey: key)
         if bookStorage[scope]?.isEmpty == true { bookStorage[scope] = nil }
+        refreshBookScopedKeyLocked(key, sourceKey: sourceKey)
         let snapshot = bookStorage
         lock.unlock()
         persistBook(snapshot)
+    }
+
+    private func refreshBookScopedKeyLocked(_ key: String, sourceKey: String) {
+        let prefix = sourceKey + Self.bookScopeSeparator
+        let stillBookScoped = bookStorage.contains { scope, values in
+            scope.hasPrefix(prefix) && values[key] != nil
+        }
+        if stillBookScoped {
+            bookScopedKeys[sourceKey, default: []].insert(key)
+        } else {
+            bookScopedKeys[sourceKey]?.remove(key)
+            if bookScopedKeys[sourceKey]?.isEmpty == true {
+                bookScopedKeys[sourceKey] = nil
+            }
+        }
     }
 
     func allBookVariables(for sourceKey: String, bookKey: String) -> [String: String] {
@@ -146,14 +276,18 @@ final class BookSourceVariableStore {
     func clear(for sourceKey: String) {
         lock.lock()
         storage[sourceKey] = nil
+        exploreInfoStorage[sourceKey] = nil
         let prefix = sourceKey + Self.bookScopeSeparator
         for key in Array(bookStorage.keys) where key.hasPrefix(prefix) {
             bookStorage[key] = nil
         }
+        bookScopedKeys[sourceKey] = nil
         let snapshot = storage
+        let exploreSnapshot = exploreInfoStorage
         let bookSnapshot = bookStorage
         lock.unlock()
         persist(snapshot)
+        persistExploreInfo(exploreSnapshot)
         persistBook(bookSnapshot)
     }
 
@@ -168,6 +302,12 @@ final class BookSourceVariableStore {
             storage[newKey] = values
         }
         storage[oldKey] = nil
+        if let values = exploreInfoStorage[oldKey],
+           !values.isEmpty,
+           exploreInfoStorage[newKey] == nil {
+            exploreInfoStorage[newKey] = values
+        }
+        exploreInfoStorage[oldKey] = nil
         let oldPrefix = oldKey + Self.bookScopeSeparator
         for key in Array(bookStorage.keys) where key.hasPrefix(oldPrefix) {
             let suffix = String(key.dropFirst(oldPrefix.count))
@@ -177,10 +317,16 @@ final class BookSourceVariableStore {
             }
             bookStorage[key] = nil
         }
+        if let oldKeys = bookScopedKeys[oldKey] {
+            bookScopedKeys[newKey, default: []].formUnion(oldKeys)
+        }
+        bookScopedKeys[oldKey] = nil
         let snapshot = storage
+        let exploreSnapshot = exploreInfoStorage
         let bookSnapshot = bookStorage
         lock.unlock()
         persist(snapshot)
+        persistExploreInfo(exploreSnapshot)
         persistBook(bookSnapshot)
     }
 
@@ -197,14 +343,36 @@ final class BookSourceVariableStore {
            let decoded = try? JSONDecoder().decode([String: [String: String]].self, from: data) {
             storage = decoded
         }
+        if let exploreData = try? Data(contentsOf: exploreInfoFileURL),
+           let decodedExplore = try? JSONDecoder().decode(
+               [String: [String: String]].self, from: exploreData
+           ) {
+            exploreInfoStorage = decodedExplore
+        }
         if let bookData = try? Data(contentsOf: bookFileURL),
            let decodedBooks = try? JSONDecoder().decode([String: [String: String]].self, from: bookData) {
             bookStorage = decodedBooks
+        }
+        bookScopedKeys.removeAll()
+        for (scope, values) in bookStorage {
+            guard let separator = scope.range(of: Self.bookScopeSeparator, options: .backwards) else {
+                continue
+            }
+            let sourceKey = String(scope[..<separator.lowerBound])
+            bookScopedKeys[sourceKey, default: []].formUnion(values.keys)
         }
     }
 
     private func persist(_ snapshot: [String: [String: String]]) {
         let url = fileURL
+        queue.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private func persistExploreInfo(_ snapshot: [String: [String: String]]) {
+        let url = exploreInfoFileURL
         queue.async {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             try? data.write(to: url, options: .atomic)

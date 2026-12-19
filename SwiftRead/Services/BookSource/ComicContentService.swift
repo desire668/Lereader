@@ -94,7 +94,13 @@ struct ComicContentService {
         var text = BookSourceService.applyReplaceRegex(evaluate(contentRule, page: first),
                                                        rule: replaceRegex,
                                                        context: first.context)
-        var images = ComicImageListExtractor.imageURLs(fromRaw: text, baseURL: first.finalURL)
+        var references = ComicImageListExtractor.imageReferences(fromRaw: text,
+                                                                 baseURL: first.finalURL)
+        var images = references.map(\.url)
+        var imageHeaders: [String: [String: String]] = [:]
+        for reference in references where !reference.headers.isEmpty {
+            imageHeaders[reference.url] = reference.headers
+        }
         var visited = Set([spec.url])
         var pages = 1
 
@@ -120,10 +126,12 @@ struct ComicContentService {
                 let pageText = BookSourceService.applyReplaceRegex(evaluate(contentRule, page: page),
                                                                    rule: replaceRegex,
                                                                    context: page.context)
-                images = ComicImageListExtractor.merged([
-                    images,
-                    ComicImageListExtractor.imageURLs(fromRaw: pageText, baseURL: page.finalURL)
-                ])
+                references = ComicImageListExtractor.imageReferences(fromRaw: pageText,
+                                                                     baseURL: page.finalURL)
+                images = ComicImageListExtractor.merged([images, references.map(\.url)])
+                for reference in references where !reference.headers.isEmpty {
+                    imageHeaders[reference.url] = reference.headers
+                }
                 text += "\n" + pageText
                 // 下一页规则可能要在新页面上重新求值（相对地址 / 页码递增）。
                 queue.append(contentsOf: service.pageRequests(rule: nextRule,
@@ -159,6 +167,7 @@ struct ComicContentService {
                                                               chapterId: chapterKey,
                                                               chapterName: chapter.name,
                                                               imageURLs: images,
+                                                              imageHeaders: imageHeaders.isEmpty ? nil : imageHeaders,
                                                               isLocked: locked,
                                                               lockedNotice: notice))
     }
@@ -329,7 +338,13 @@ struct ComicContentService {
         let resolvedBase = base.isEmpty ? siteURL : base
 
         // 1) 按结构抽图片地址（HTML / JSON / 地址行都认），顺序即分镜顺序。
-        let images = ComicImageListExtractor.imageURLs(fromRaw: text, baseURL: resolvedBase)
+        let references = ComicImageListExtractor.imageReferences(fromRaw: text,
+                                                                 baseURL: resolvedBase)
+        let images = references.map(\.url)
+        var imageHeaders: [String: [String: String]] = [:]
+        for reference in references where !reference.headers.isEmpty {
+            imageHeaders[reference.url] = reference.headers
+        }
 
         // 2) 受限判定：脚本命中 VIP 文案。
         let locked = isLockedOutput(text)
@@ -357,6 +372,7 @@ struct ComicContentService {
                                           chapterId: chapterID,
                                           chapterName: chapter.name,
                                           imageURLs: images,
+                                          imageHeaders: imageHeaders.isEmpty ? nil : imageHeaders,
                                           isLocked: locked,
                                           lockedNotice: notice)
         return ComicContentResult(content: content)

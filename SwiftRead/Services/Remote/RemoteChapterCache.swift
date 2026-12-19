@@ -115,6 +115,9 @@ actor RemoteChapterCache {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw RemoteReadError.emptyChapter
             }
+            // 书源接口可能以 HTTP 200 返回「服务器未返回正文 / 验签失败」等提示；
+            // 新结果同样要过质量闸门，不能只靠旧缓存清理。
+            try BookSourceService.throwIfNotChapterBody(text, json: nil)
             return text
         }
         inflight[key] = task
@@ -124,6 +127,14 @@ actor RemoteChapterCache {
         store(text, for: key)
         Self.writeCache(text, to: file)
         return text
+    }
+
+    /// 删除某章缓存，强制下一次读取重新请求书源。
+    func invalidateText(for chapter: RemoteChapter, link: RemoteBookLink) {
+        let key = Self.cacheKey(chapter: chapter, link: link)
+        memory[key] = nil
+        let file = Self.fileURL(key: key, link: link, root: directory)
+        try? FileManager.default.removeItem(at: file)
     }
 
     /// 删除某本书的全部章节缓存（书架删书时调用）。
@@ -158,11 +169,13 @@ actor RemoteChapterCache {
     /// 预缓存用它在发起请求前跳过已缓存章节。
     func hasCachedText(for chapter: RemoteChapter, link: RemoteBookLink) -> Bool {
         let key = Self.cacheKey(chapter: chapter, link: link)
-        if let entry = memory[key], Date().timeIntervalSince(entry.date) < ttl {
+        if let entry = memory[key], Date().timeIntervalSince(entry.date) < ttl,
+           !Self.isNonChapterBody(entry.text) {
             return true
         }
         let file = Self.fileURL(key: key, link: link, root: directory)
-        return Self.readCache(file, ttl: ttl) != nil
+        guard let disk = Self.readCache(file, ttl: ttl) else { return false }
+        return !Self.isNonChapterBody(disk)
     }
 
     /// 批量查询章节缓存状态（目录灰显用）。

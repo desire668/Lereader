@@ -176,6 +176,7 @@ final class DetailCatalogViewModel: ObservableObject {
         }.value
         if let snapshot,
            snapshot.matches(link: link),
+           !snapshot.needsRequestSpecRecovery,
            !snapshot.entries.isEmpty {
             remoteChapters = snapshot.entries.map(\.remoteChapter)
             entries = DetailCatalogLoader.entries(from: remoteChapters)

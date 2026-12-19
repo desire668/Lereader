@@ -71,7 +71,7 @@ struct SearchResultRow: View {
                 }
 
                 if showsIntro, !hit.book.intro.trimmed.isEmpty {
-                    Text(hit.book.intro)
+                    Text(LegadoTextNormalizer.normalizeIntro(hit.book.intro))
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)

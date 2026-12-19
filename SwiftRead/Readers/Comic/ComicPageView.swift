@@ -181,6 +181,8 @@ struct ComicPageView: View {
     let chapterKey: String
     let sourceID: UUID?
     let referer: String?
+    /// 该图片地址在规则里声明的附加请求头。
+    var headers: [String: String]? = nil
     /// 图片显示宽度（纵向模式=屏宽，单页模式=屏宽）。
     let displayWidth: CGFloat
     /// 是否按容器高度收缩（单页模式：整张图完整可见，不裁剪）。
@@ -353,7 +355,8 @@ struct ComicPageView: View {
         let outcome = await ComicImageLoader.shared.image(for: url,
                                                          chapterKey: chapterKey,
                                                          sourceID: sourceID,
-                                                         referer: referer)
+                                                         referer: referer,
+                                                         extraHeaders: headers)
         switch outcome {
         case .image(let loaded):
             image = loaded
@@ -401,6 +404,7 @@ struct ComicVerticalReader: View {
                                       chapterKey: vm.chapterCacheKey,
                                       sourceID: vm.link.sourceID,
                                       referer: vm.link.bookURL.isEmpty ? vm.link.sourceURL : vm.link.bookURL,
+                                      headers: vm.imageHeaders[url],
                                       displayWidth: size.width,
                                       isActive: abs(index - visibleIndex) <= 2)
                             .id(index)
@@ -554,6 +558,7 @@ struct ComicPagedReader: View {
                           chapterKey: vm.chapterCacheKey,
                           sourceID: vm.link.sourceID,
                           referer: vm.link.bookURL.isEmpty ? vm.link.sourceURL : vm.link.bookURL,
+                          headers: vm.imageHeaders[url],
                           displayWidth: size.width,
                           fitHeight: size.height - insets.top - insets.bottom,
                           isActive: abs(index - vm.currentImage) <= 1)

@@ -11,18 +11,27 @@ struct RemoteCatalogEntry: Codable, Hashable, Sendable {
     var name: String
     var url: String
     var requestBody: String?
+    /// 完整章节请求规格（含 `type` / `headers` / `charset` 等）。
+    /// 旧版快照只保存了 requestBody；七猫的 `type:"qm"` 一丢，正文规则就会拿到
+    /// 明文而不是十六进制，表现为「没有获取到内容」。
+    var requestSpec: LegadoRequestSpec?
 
-    init(name: String, url: String, requestBody: String? = nil) {
+    init(name: String,
+         url: String,
+         requestBody: String? = nil,
+         requestSpec: LegadoRequestSpec? = nil) {
         self.name = name
         self.url = url
         self.requestBody = requestBody
+        self.requestSpec = requestSpec
     }
 
     init(_ chapter: RemoteChapter) {
         let body = chapter.requestSpec?.body
         self.init(name: chapter.name,
                   url: chapter.url,
-                  requestBody: (body?.isEmpty == false) ? body : nil)
+                  requestBody: (body?.isEmpty == false) ? body : nil,
+                  requestSpec: chapter.requestSpec)
     }
 
     var id: String {
@@ -40,10 +49,19 @@ struct RemoteCatalogEntry: Codable, Hashable, Sendable {
 
     var remoteChapter: RemoteChapter {
         var chapter = RemoteChapter(name: name, url: url)
-        if let requestBody, !requestBody.isEmpty {
+        if let requestSpec {
+            chapter.requestSpec = requestSpec
+        } else if let requestBody, !requestBody.isEmpty {
             chapter.requestSpec = LegadoRequestSpec(url: url, method: "POST", body: requestBody)
         }
         return chapter
+    }
+
+    /// 旧版快照缺少完整请求规格时，`data:` 章节地址通常依赖 `type` 选项决定
+    /// 按十六进制还是文本返回，需要刷新一次目录补齐。
+    var needsRequestSpecRecovery: Bool {
+        guard requestSpec == nil, requestBody == nil else { return false }
+        return url.lowercased().hasPrefix("data:")
     }
 
     /// 去掉 HTML 空白实体与多余空格后的标题。
@@ -71,18 +89,29 @@ struct RemoteCatalogSnapshot: Codable, Sendable {
     var entries: [RemoteCatalogEntry]
     /// 章节 id 的滚动指纹，用于判断「和上次一样」以跳过写盘。
     var fingerprint: String
+    /// 该快照是否由保存完整章节请求规格的版本生成。
+    /// 旧快照没有这个字段（解码为 nil），其中 `data:` 章节缺 requestSpec 时要自动补齐。
+    var chapterRequestsPersisted: Bool?
 
     var count: Int { entries.count }
+
+    /// 旧快照缺少章节请求规格：打开阅读器或目录页前需要重新拉一次目录。
+    var needsRequestSpecRecovery: Bool {
+        guard chapterRequestsPersisted != true else { return false }
+        return entries.contains { $0.needsRequestSpecRecovery }
+    }
 
     init(sourceURL: String,
          bookURL: String,
          savedAt: Date,
-         entries: [RemoteCatalogEntry]) {
+         entries: [RemoteCatalogEntry],
+         chapterRequestsPersisted: Bool? = true) {
         self.sourceURL = sourceURL
         self.bookURL = bookURL
         self.savedAt = savedAt
         self.entries = entries
         self.fingerprint = RemoteCatalogSnapshot.fingerprint(of: entries)
+        self.chapterRequestsPersisted = chapterRequestsPersisted
     }
 
     init(link: RemoteBookLink, chapters: [RemoteChapter], savedAt: Date = Date()) {
@@ -169,7 +198,8 @@ enum RemoteCatalogStore {
                                now: Date = Date()) -> Bool {
         guard !chapters.isEmpty else { return false }
         if let existing = load(bookID: bookID, root: root), existing.matches(link: link) {
-            return false
+            // 旧版快照丢掉了 type/headers 等章节请求规格，拿到新目录后覆盖补齐。
+            if !existing.needsRequestSpecRecovery { return false }
         }
         let fresh = RemoteCatalogSnapshot(link: link, chapters: chapters, savedAt: now)
         return save(fresh, bookID: bookID, root: root)

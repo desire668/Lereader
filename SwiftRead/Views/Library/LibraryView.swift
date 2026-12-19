@@ -28,6 +28,9 @@ struct LibraryView: View {
     @State private var isBatchBusy = false
     /// 当前被按住的书籍：只用于封面原地放大，松手即回弹。
     @State private var pressedBookID: UUID?
+    /// 当前长按菜单对应的书籍。SwiftUI 复用网格/列表单元时，菜单闭包里的
+    /// 旧书籍标识会残留，动作必须按本次真正按住的书来执行。
+    @State private var contextMenuBookID: UUID?
     /// 详情页展示请求。每次打开都生成新令牌，避免 Sheet 复用上次书籍内容。
     @State private var detailRoute: BookDetailRoute?
     @State private var refreshCatalogBook: Book?
@@ -139,6 +142,8 @@ struct LibraryView: View {
             // 无论当前停留在哪个 Tab，最终都走同一个导入服务。
             .task {
                 await processPendingExternalFiles()
+                await RemoteShelfService.repairNavigationTitles(books: books,
+                                                                context: context)
                 #if DEBUG
                 // 两个免点击入口互斥：同时触发会让阅读器全屏页与详情 Sheet
                 // 争抢同一个展示入口，表现为目录页和正文来回跳转。
@@ -427,6 +432,7 @@ struct LibraryView: View {
     /// 按下用较高的刚度快速顶起，松手用较低阻尼回弹，做出图标按压的「弹一下」。
     private func setPressed(_ book: Book, _ pressing: Bool) {
         if pressing {
+            contextMenuBookID = book.id
             withAnimation(.interpolatingSpring(stiffness: 360, damping: 26)) {
                 pressedBookID = book.id
             }
@@ -441,22 +447,23 @@ struct LibraryView: View {
     /// 长按菜单用系统 contextMenu（动画与系统菜单一致，系统自带「取消」）。
     @ViewBuilder
     private func bookContextMenu(_ bookID: UUID) -> some View {
-        if let book = currentBook(bookID) {
+        let targetID = contextMenuBookID ?? bookID
+        if let book = currentBook(targetID) {
             Button {
-                guard let target = currentBook(bookID) else { return }
+                guard let target = currentBook(contextMenuBookID ?? bookID) else { return }
                 openDetail(target)
             } label: {
                 Label("书籍详情", systemImage: "info.circle")
             }
             Button {
-                guard let target = currentBook(bookID) else { return }
+                guard let target = currentBook(contextMenuBookID ?? bookID) else { return }
                 LibraryStore.toggleFavorite(target, context: context)
             } label: {
                 Label(book.isFavorite ? "取消收藏" : "收藏",
                       systemImage: book.isFavorite ? "star.slash" : "star")
             }
             Button {
-                guard let target = currentBook(bookID) else { return }
+                guard let target = currentBook(contextMenuBookID ?? bookID) else { return }
                 renameText = target.title
                 renameTarget = target
             } label: {
@@ -465,7 +472,7 @@ struct LibraryView: View {
             if book.isRemote {
                 // 只有远程书籍能换源；TXT / EPUB 没有来源可换。
                 Button {
-                    guard let target = currentBook(bookID) else { return }
+                    guard let target = currentBook(contextMenuBookID ?? bookID) else { return }
                     refreshCatalogBook = target
                 } label: {
                     Label("刷新目录", systemImage: "arrow.clockwise")
@@ -473,7 +480,7 @@ struct LibraryView: View {
             }
             Divider()
             Button(role: .destructive) {
-                guard let target = currentBook(bookID) else { return }
+                guard let target = currentBook(contextMenuBookID ?? bookID) else { return }
                 deleteTarget = target
             } label: {
                 Label("删除", systemImage: "trash")

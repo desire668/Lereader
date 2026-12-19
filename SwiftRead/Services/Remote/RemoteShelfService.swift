@@ -77,38 +77,62 @@ enum RemoteShelfService {
                     detail: RemoteBookDetail?,
                     source: BookSource,
                     context: ModelContext) async -> Book? {
-        if let existing = existing(source: source, bookURL: book.bookURL, context: context) {
-            if let detail, existing.remoteChapterCount != detail.chapters.count {
-                existing.remoteChapterCount = detail.chapters.count
-                try? context.save()
-            }
-            return existing
+        let existing = existing(source: source, bookURL: book.bookURL, context: context)
+        var link = existing?.remoteLink ?? RemoteBookLink(book: book, source: source)
+        let previousLink = link
+        if let detail {
+            link.mergeMetadata(name: detail.name,
+                               author: detail.author,
+                               coverURL: detail.coverURL,
+                               intro: detail.intro)
         }
 
-        let link = RemoteBookLink(book: book, source: source)
-        let shelf = Book(title: detail?.name ?? book.name,
-                         author: detail?.author ?? book.author,
+        let shelf: Book
+        var changed = existing == nil
+        if let existing {
+            shelf = existing
+            shelf.title = link.bookName
+            shelf.author = link.author
+            shelf.publisher = source.name
+        } else {
+            shelf = Book(title: link.bookName,
+                         author: link.author,
                          publisher: source.name,
                          fileName: "",
                          storedFileName: "",
                          format: .remote,
                          identifier: book.bookURL,
                          origin: .remote)
-        shelf.remoteLinkData = link.encoded()
-        shelf.remoteChapterCount = detail?.chapters.count ?? 0
-        context.insert(shelf)
+            context.insert(shelf)
+        }
+
+        let chapterCount = detail?.chapters.count ?? shelf.remoteChapterCount
+        if shelf.remoteChapterCount != chapterCount {
+            shelf.remoteChapterCount = chapterCount
+            changed = true
+        }
 
         // 封面存本地：书架滚动与阅读器都不该为一张封面反复联网。
-        let cover = detail?.coverURL.isEmpty == false ? (detail?.coverURL ?? "") : book.coverURL
-        if !cover.isEmpty {
-            let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
-            if let image = await BookSourceImageLoader.shared.image(for: cover,
-                                                                    sourceID: source.id,
-                                                                    referer: referer),
-               let name = BookFileStore.saveCover(image, bookID: shelf.id) {
+        // 详情页给出的封面与搜索结果不同，或旧封面尚未落盘时重新下载。
+        let coverURLChanged = previousLink.coverURL != link.coverURL
+        let localCoverMissing = BookFileStore.coverURL(for: shelf) == nil
+        if !link.coverURL.isEmpty,
+           existing == nil || coverURLChanged || localCoverMissing {
+            if let name = await downloadCover(link: link, source: source, bookID: shelf.id) {
                 shelf.coverFileName = name
+                CoverImageCache.clear()
+                changed = true
+            } else if coverURLChanged, !previousLink.coverURL.isEmpty {
+                // 新地址暂时下载失败时保留旧地址，下次打开仍会识别到地址变化并重试。
+                link.coverURL = previousLink.coverURL
             }
         }
+
+        if previousLink != link || existing == nil {
+            shelf.remoteLinkData = link.encoded()
+            changed = true
+        }
+        guard changed else { return shelf }
         do {
             try context.save()
             return shelf
@@ -116,5 +140,102 @@ enum RemoteShelfService {
             context.rollback()
             return nil
         }
+    }
+
+    /// 把详情页补全的元信息写回已有书架记录，供详情页打开时修复旧数据。
+    ///
+    /// 只补缺失或质量更好的字段，不清空已有封面和简介；封面地址变化时重新落盘。
+    @discardableResult
+    static func refreshMetadata(book: Book,
+                                detail: RemoteBookDetail,
+                                source: BookSource,
+                                context: ModelContext) async -> Bool {
+        guard var link = book.remoteLink else { return false }
+        let previousLink = link
+        link.mergeMetadata(name: detail.name,
+                           author: detail.author,
+                           coverURL: detail.coverURL,
+                           intro: detail.intro)
+
+        var changed = false
+        let coverURLChanged = previousLink.coverURL != link.coverURL
+        let localCoverMissing = BookFileStore.coverURL(for: book) == nil
+        if !link.coverURL.isEmpty, coverURLChanged || localCoverMissing {
+            if let name = await downloadCover(link: link, source: source, bookID: book.id) {
+                book.coverFileName = name
+                CoverImageCache.clear()
+                changed = true
+            } else if coverURLChanged, !previousLink.coverURL.isEmpty {
+                link.coverURL = previousLink.coverURL
+            }
+        }
+
+        if previousLink != link {
+            book.remoteLinkData = link.encoded()
+            changed = true
+        }
+        if book.title != link.bookName {
+            book.title = link.bookName
+            changed = true
+        }
+        if book.author != link.author {
+            book.author = link.author
+            changed = true
+        }
+        if book.publisher != source.name {
+            book.publisher = source.name
+            changed = true
+        }
+        guard changed else { return false }
+        do {
+            try context.save()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 修复旧版本入架时被详情规则误写成「首页」「返回」等导航文案的书名。
+    ///
+    /// 只处理确实带有远程来源、且书名是导航文案的书；正常书名不会触发网络请求。
+    /// 修复结果仍走 `refreshMetadata` 的合并规则，不会覆盖用户后来改过的书名。
+    static func repairNavigationTitles(books: [Book],
+                                       context: ModelContext) async {
+        let targets = books.filter { book in
+            guard book.isRemote, let link = book.remoteLink else { return false }
+            // 两处都仍是导航文案才说明是旧数据；只要用户改过书架书名就不碰。
+            return LegadoTextNormalizer.isNavigationLabel(link.bookName)
+                && LegadoTextNormalizer.isNavigationLabel(book.title)
+        }
+        guard !targets.isEmpty else { return }
+
+        for book in targets {
+            guard !Task.isCancelled, let link = book.remoteLink,
+                  let source = link.source(in: BookSourceStore.shared.sources) else { continue }
+            guard let detail = try? await BookSourceService.shared.bookInfo(
+                for: link.remoteBook,
+                source: source
+            ), !detail.name.isEmpty,
+                !LegadoTextNormalizer.isNavigationLabel(detail.name) else {
+                continue
+            }
+            _ = await refreshMetadata(book: book,
+                                      detail: detail,
+                                      source: source,
+                                      context: context)
+        }
+    }
+
+    private static func downloadCover(link: RemoteBookLink,
+                                      source: BookSource,
+                                      bookID: UUID) async -> String? {
+        guard !link.coverURL.isEmpty else { return nil }
+        let referer = link.bookURL.isEmpty ? source.sourceURL : link.bookURL
+        guard let image = await BookSourceImageLoader.shared.image(for: link.coverURL,
+                                                                    sourceID: source.id,
+                                                                    referer: referer) else {
+            return nil
+        }
+        return BookFileStore.saveCover(image, bookID: bookID)
     }
 }

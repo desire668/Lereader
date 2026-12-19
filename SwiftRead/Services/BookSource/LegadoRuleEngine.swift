@@ -10,6 +10,12 @@ struct LegadoRuleContext {
     /// 当前章节（正文规则里可用 chapter.title / chapter.url）
     var chapter: [String: String] = [:]
     var page: Int = 1
+
+    /// 当前书籍变量作用域；搜索/发现等无书籍上下文时为空，继续使用书源级变量。
+    var bookScopeKey: String? {
+        let key = book["bookUrl"] ?? book["origin"] ?? ""
+        return key.isEmpty ? nil : key
+    }
 }
 
 /// 阅读 3.0 默认规则引擎。
@@ -70,21 +76,37 @@ enum LegadoRuleEngine {
         // `@get:{key}`：整规则为变量取值（Legado 通用语法，优质粉鲍等短剧集书源使用）。
         if let getKey = BookSourceService.getRuleKey(trimmed) {
             let scope = context.source.sourceURL
-            let stored = BookSourceVariableStore.shared.variable(getKey, for: scope) ?? ""
+            let stored = BookSourceVariableStore.shared.scopedVariable(
+                getKey, for: scope, bookKey: context.bookScopeKey) ?? ""
             return stored.isEmpty ? [] : [stored]
         }
         // `@put:{key:value}` 后缀：剥离后求值主规则，并把 value 存入变量。
         // value 是对同一文档的独立求值，可立即执行（与主规则求值顺序无关）。
-        if let parsed = BookSourceService.splitPutRule(trimmed) {
+        if let parsed = BookSourceService.splitPutRules(trimmed) {
             let scope = context.source.sourceURL
-            let putValue: String
-            if let putRule = parsed.put.rule {
-                putValue = self.value(putRule, in: document, context: context)
-            } else {
-                putValue = parsed.put.literal ?? ""
+            for put in parsed.puts {
+                let putValue: String
+                if let putRule = put.rule {
+                    if putRule.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("$"),
+                       let item, !(item is String) {
+                        putValue = LegadoJSONPath.stringValues(putRule, in: item)
+                            .joined(separator: "\n")
+                    } else {
+                        putValue = self.value(putRule, in: document, context: context,
+                                              text: text, item: item)
+                    }
+                } else {
+                    putValue = put.literal ?? ""
+                }
+                BookSourceVariableStore.shared.setScopedVariable(
+                    putValue, key: put.key, for: scope, bookKey: context.bookScopeKey)
             }
-            BookSourceVariableStore.shared.setVariable(putValue, key: parsed.put.key, for: scope)
             trimmed = parsed.main
+            if trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let text, !text.isEmpty { return [text] }
+                let html = document.root.outerHTML
+                return html.isEmpty ? [] : [html]
+            }
         }
         // 阅读 3.0 的 `{{...}}` 模板：先展开再按普通规则处理。
         // 模板本身可能带 `##正则##替换`；先按模板边界拆出外层正则，避免把模板结果
@@ -234,21 +256,29 @@ enum LegadoRuleEngine {
         // @get 取不到时回退当前书名——短剧集书源的 t 会被列表逐项覆盖。
         if let getKey = BookSourceService.getRuleKey(trimmed) {
             let scope = context.source.sourceURL
-            let stored = BookSourceVariableStore.shared.variable(getKey, for: scope) ?? ""
+            let stored = BookSourceVariableStore.shared.scopedVariable(
+                getKey, for: scope, bookKey: context.bookScopeKey) ?? ""
             if !stored.isEmpty { return [stored] }
             let fallback = context.book["name"] ?? ""
             return fallback.isEmpty ? [] : [fallback]
         }
-        if let parsed = BookSourceService.splitPutRule(trimmed) {
+        if let parsed = BookSourceService.splitPutRules(trimmed) {
             let scope = context.source.sourceURL
-            let putValue: String
-            if let putRule = parsed.put.rule {
-                putValue = self.value(putRule, in: nodes, context: context)
-            } else {
-                putValue = parsed.put.literal ?? ""
+            for put in parsed.puts {
+                let putValue: String
+                if let putRule = put.rule {
+                    putValue = self.value(putRule, in: nodes, context: context)
+                } else {
+                    putValue = put.literal ?? ""
+                }
+                BookSourceVariableStore.shared.setScopedVariable(
+                    putValue, key: put.key, for: scope, bookKey: context.bookScopeKey)
             }
-            BookSourceVariableStore.shared.setVariable(putValue, key: parsed.put.key, for: scope)
             trimmed = parsed.main
+            if trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let html = nodes.map(\.outerHTML).joined()
+                return html.isEmpty ? [] : [html]
+            }
         }
         let templateRegex = splitTemplateAwareRegex(trimmed)
         let templateBody = templateRegex.regex != nil ? templateRegex.body : trimmed
@@ -602,8 +632,12 @@ enum LegadoRuleEngine {
     static func splitSourceRule(_ rule: String) -> [RuleSegment] {
         guard !rule.isEmpty else { return [] }
         let templates = templateSegments(rule)
+        let putRanges = putRuleRanges(rule)
         func insideTemplate(_ index: String.Index) -> Bool {
             templates.contains { $0.range.contains(index) }
+        }
+        func insidePut(_ index: String.Index) -> Bool {
+            putRanges.contains { $0.contains(index) }
         }
         var output: [RuleSegment] = []
         var cursor = rule.startIndex
@@ -613,7 +647,9 @@ enum LegadoRuleEngine {
             let tagOpen = remaining.range(of: "<js>", options: .caseInsensitive)
             var next: (kind: Int, range: Range<String.Index>)?
             for candidate in [(1, jsPrefix), (2, tagOpen)] {
-                guard let range = candidate.1, !insideTemplate(range.lowerBound) else { continue }
+                guard let range = candidate.1,
+                      !insideTemplate(range.lowerBound),
+                      !insidePut(range.lowerBound) else { continue }
                 if next == nil || range.lowerBound < next!.range.lowerBound {
                     next = (candidate.0, range)
                 }
@@ -641,6 +677,52 @@ enum LegadoRuleEngine {
             }
         }
         return output
+    }
+
+    /// `@put:{...}` 的规则值本身可以是 `@js:` / `<js>`，这些脚本属于变量赋值，
+    /// 不是主规则流水线的后续阶段。找出范围让 `splitSourceRule` 跳过它们。
+    private static func putRuleRanges(_ rule: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var cursor = rule.startIndex
+        while cursor < rule.endIndex,
+              let open = rule.range(of: "@put:{", range: cursor..<rule.endIndex) {
+            var depth = 1
+            var index = open.upperBound
+            var quote: Character?
+            var escaped = false
+            var close: String.Index?
+            while index < rule.endIndex {
+                let character = rule[index]
+                if let activeQuote = quote {
+                    if escaped {
+                        escaped = false
+                    } else if character == "\\" {
+                        escaped = true
+                    } else if character == activeQuote {
+                        quote = nil
+                    }
+                    index = rule.index(after: index)
+                    continue
+                }
+                if character == "\"" || character == "'" {
+                    quote = character
+                } else if character == "{" {
+                    depth += 1
+                } else if character == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        close = index
+                        break
+                    }
+                }
+                index = rule.index(after: index)
+            }
+            guard let close else { break }
+            let end = rule.index(after: close)
+            ranges.append(open.lowerBound..<end)
+            cursor = end
+        }
+        return ranges
     }
 
     private static func evaluatePipeline(_ segments: [RuleSegment],

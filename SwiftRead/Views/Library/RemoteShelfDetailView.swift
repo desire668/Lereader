@@ -3,8 +3,8 @@ import SwiftData
 
 /// 书架里远程书籍的详情页。
 ///
-/// 只读：不写 `Book`、不改阅读进度。唯一的写操作发生在用户主动点「书籍来源」
-/// 进入 M16 的换源流程，那里的事务、匹配与回滚都由既有实现负责。
+/// 不改阅读进度。打开详情时只自动修复缺失的封面与简介；书源切换仍由用户主动进入
+/// M16 的换源流程，那里的事务、匹配与回滚都由既有实现负责。
 struct RemoteShelfDetailView: View {
     private enum PresentedSheet: String, Identifiable {
         case sourceSwitch
@@ -185,7 +185,8 @@ struct RemoteShelfDetailView: View {
 
     private var intro: String? {
         let source = detailIntro ?? link?.intro ?? ""
-        let text = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = LegadoTextNormalizer.normalizeIntro(source)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
 
@@ -374,13 +375,13 @@ struct RemoteShelfDetailView: View {
         info = built
         isLoadingCatalog = false
 
-        // 有文档摘要（首次打开远程书时目录详情已顺带返回）就不再请求；
-        // 只有快照路径拿不到简介时，才补一次详情页元信息，绝不重抓目录或正文。
+        // 文档摘要（首次打开远程书时目录详情已顺带返回）先直接展示；
+        // 仍再请求一次详情页元信息并回写，修复旧书架里残留的占位封面与残缺简介。
+        // 只取详情页元信息，绝不重抓目录或正文。
         if let summary = resolved.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
            !summary.isEmpty {
             detailIntro = summary
             isLoadingSummary = false
-            return
         }
 
         guard let bookLink = link, let source = currentSource else {
@@ -392,10 +393,15 @@ struct RemoteShelfDetailView: View {
                                                                      source: source)
             guard book.id == bookID, link?.sourceURL == sourceURL, !Task.isCancelled else { return }
             let summary = detail.intro.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !summary.isEmpty {
+            if !summary.isEmpty,
+               detailIntro == nil || LegadoTextNormalizer.isCompleteIntro(summary) {
                 detailIntro = summary
             }
             isLoadingSummary = false
+            _ = await RemoteShelfService.refreshMetadata(book: book,
+                                                          detail: detail,
+                                                          source: source,
+                                                          context: context)
         } catch {
             guard book.id == bookID, link?.sourceURL == sourceURL, !Task.isCancelled else { return }
             // 请求失败时保留 `link.intro`，不能把简介清空成「暂无简介」。

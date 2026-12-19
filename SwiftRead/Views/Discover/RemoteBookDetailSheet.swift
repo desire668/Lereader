@@ -35,7 +35,7 @@ struct RemoteBookDetailView: View {
                     header
                     statusArea
                     actionArea
-                    Text(detail?.intro ?? book.intro)
+                    Text(LegadoTextNormalizer.normalizeIntro(detail?.intro ?? book.intro))
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .lineSpacing(3)

@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/platform-iOS%2017.0%2B-lightgrey" alt="iOS 17.0+">
   <img src="https://img.shields.io/badge/Swift-5.0-orange" alt="Swift 5.0">
   <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20TextKit%202-blue" alt="SwiftUI + TextKit 2">
-  <img src="https://img.shields.io/badge/version-1.1.8-green" alt="1.1.8">
+  <img src="https://img.shields.io/badge/version-1.1.9-green" alt="1.1.9">
   <img src="https://github.com/desire668/Lereader/actions/workflows/release.yml/badge.svg" alt="Build Unsigned IPA">
 </p>
 
@@ -138,15 +138,21 @@ xcodebuild -project SwiftRead.xcodeproj -scheme SwiftRead \
 仓库内置 GitHub Actions 工作流（`.github/workflows/release.yml`）：推送 `v*` 形式的 tag 时，会在 macOS runner 上以 `CODE_SIGNING_ALLOWED=NO` 编译 Release 版本，把 `.app` 打成未签名 `.ipa` 并作为 Release 附件发布；也可以在 Actions 页面手动触发，仅下载构建产物。
 
 ```bash
-git tag v1.1.8
-git push origin v1.1.8
+git tag v1.1.9
+git push origin v1.1.9
 ```
 
-产物名为 `Lereader-1.1.8-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
+产物名为 `Lereader-1.1.9-unsigned.ipa`，**未签名，不能直接安装**，需要自行用 AltStore / Sideloadly / TrollStore 等工具重签后安装，或使用自己的开发者证书签名。
 
 ## 版本
 
-当前版本 **1.1.8**（`MARKETING_VERSION = 1.1.8`，`CURRENT_PROJECT_VERSION = 20`）。
+当前版本 **1.1.9**（`MARKETING_VERSION = 1.1.9`，`CURRENT_PROJECT_VERSION = 21`）。
+
+v1.1.9：
+
+- 完善阅读 3.0 发现页兼容：支持脚本分类、宽松 JSON、`select` / `toggle` / `text` 控件与按钮动作，修复爱丽丝书屋等书源没有可用分类的问题
+- 完善详情与正文兼容：支持 `init` / `@put` 流水线、JSON 字段规则和语义化页面兜底，修复 69 书吧、起点中文网、楠楠漫画、星星小说网、八零小说等书源的获取、目录与图片显示问题
+- 修复在线书入架后封面丢失、简介不完整或变成首页的问题，并统一清理简介中的 `<br>`、`/n`、`&lrm;` 与零宽方向符
 
 v1.1.8：
 

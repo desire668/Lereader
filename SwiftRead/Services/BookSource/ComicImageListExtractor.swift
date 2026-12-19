@@ -12,6 +12,12 @@ import Foundation
 /// 已知地址字段名只作为取值优先级提示，取不到时再递归扫全部值。
 enum ComicImageListExtractor {
 
+    /// 一条图片引用：地址 + 书源在 URL 后附带 `,{...}` 里声明的请求头。
+    struct Reference: Equatable {
+        let url: String
+        let headers: [String: String]
+    }
+
     /// 图片地址字段的常见命名（Legado 书源生态里的通用写法，不是某个站点专有）。
     static let urlFieldKeys = ["url", "src", "img", "image", "imageurl", "imgurl",
                                "srcurl", "path", "pic", "picture", "original", "origin", "href"]
@@ -40,7 +46,25 @@ enum ComicImageListExtractor {
     ///
     /// - Parameter baseURL: 解析相对地址用的基准（优先章节页地址，其次书源地址）。
     static func imageURLs(fromRaw raw: String, baseURL: String) -> [String] {
-        normalized(candidates(fromRaw: raw), baseURL: baseURL)
+        imageReferences(fromRaw: raw, baseURL: baseURL).map(\.url)
+    }
+
+    /// 与 `imageURLs` 相同的提取顺序，额外保留每个地址自带的请求头。
+    ///
+    /// 阅读 3.0 的图片规则会用 `url + ',' + JSON.stringify({headers:...})`
+    /// 给图床声明 Referer/UA。这里必须拆掉选项再作为图片地址，否则请求会带着
+    /// 整段 JSON 去访问，表现为「正文一张图都显示不出来」。
+    static func imageReferences(fromRaw raw: String, baseURL: String) -> [Reference] {
+        var seen = Set<String>()
+        var output: [Reference] = []
+        for candidate in candidates(fromRaw: raw) {
+            let spec = LegadoRequestSpec.parse(candidate)
+            guard let url = resolve(spec.url, baseURL: baseURL) else { continue }
+            guard !isPlaceholder(url) else { continue }
+            guard seen.insert(url).inserted else { continue }
+            output.append(Reference(url: url, headers: spec.headers))
+        }
+        return output
     }
 
     /// 只取候选地址，不做归一化：调用方需要跨页合并时先合并候选、再统一归一化。
@@ -91,13 +115,126 @@ enum ComicImageListExtractor {
     static func htmlImageSources(from text: String) -> [String] {
         var output: [String] = []
         let document = HTMLDocument.parse(text)
-        for node in document.select("img") {
-            if let value = imageAttribute(of: node) {
+        let nodes = document.select("img")
+        let scanned = scannedImageValues(from: text)
+        for (index, node) in nodes.enumerated() {
+            var resolved = imageAttribute(of: node)
+            // 未转义 JSON 引号会让属性在 `,{` 处被截断；按同一顺序的扫描结果补回完整选项。
+            if let value = resolved, Self.looksTruncatedURLOptions(value),
+               index < scanned.count, let full = scanned[index] {
+                resolved = full
+            }
+            if let value = resolved, !value.isEmpty {
                 output.append(value)
             }
         }
         if !output.isEmpty { return output }
         return regexImageSources(from: text)
+    }
+
+    /// 扫描 `<img>` 上的图片属性。
+    ///
+    /// 书源 JS 常直接拼 `<img src="URL,{"headers":{"Referer":"..."}}">`，
+    /// JSON 里的双引号没有做 HTML 转义，交给标准解析器会在第一个引号处截断。
+    /// 这里对 `,{...}` 做括号配对，保证整段选项完整取出后再交给 LegadoRequestSpec。
+    private static func scannedImageValues(from text: String) -> [String?] {
+        guard text.range(of: "<img", options: .caseInsensitive) != nil else { return [] }
+        var output: [String?] = []
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let open = text.range(of: "<img", options: .caseInsensitive,
+                                    range: searchStart..<text.endIndex) {
+            guard let close = text[open.upperBound...].firstIndex(of: ">") else { break }
+            let tag = String(text[open.lowerBound...close])
+            output.append(scannedAttributeValue(in: tag))
+            searchStart = text.index(after: close)
+        }
+        return output
+    }
+
+    private static func looksTruncatedURLOptions(_ value: String) -> Bool {
+        guard value.contains(",{") else { return false }
+        return !value.hasSuffix("}")
+    }
+
+    private static func scannedAttributeValue(in tag: String) -> String? {
+        for key in lazyAttributes where key != "srcset" && key != "data-srcset" {
+            var searchStart = tag.startIndex
+            while let range = tag.range(of: key, options: .caseInsensitive,
+                                        range: searchStart..<tag.endIndex) {
+                searchStart = range.upperBound
+                // `src` 不能命中 `data-src` 的后半段；属性名左侧必须是空白。
+                if range.lowerBound > tag.startIndex {
+                    let previous = tag[tag.index(before: range.lowerBound)]
+                    if !previous.isWhitespace { continue }
+                }
+                var cursor = range.upperBound
+                while cursor < tag.endIndex, tag[cursor].isWhitespace {
+                    cursor = tag.index(after: cursor)
+                }
+                guard cursor < tag.endIndex, tag[cursor] == "=" else { continue }
+                cursor = tag.index(after: cursor)
+                while cursor < tag.endIndex, tag[cursor].isWhitespace {
+                    cursor = tag.index(after: cursor)
+                }
+                guard cursor < tag.endIndex, tag[cursor] == "\"" || tag[cursor] == "'" else {
+                    return nil
+                }
+                let quote = tag[cursor]
+                let valueStart = tag.index(after: cursor)
+                var index = valueStart
+                while index < tag.endIndex {
+                    if tag[index] == "," {
+                        var optionStart = tag.index(after: index)
+                        while optionStart < tag.endIndex, tag[optionStart].isWhitespace {
+                            optionStart = tag.index(after: optionStart)
+                        }
+                        if optionStart < tag.endIndex, tag[optionStart] == "{",
+                           let optionEnd = balancedBraceEnd(in: tag, from: optionStart) {
+                            let value = String(tag[valueStart..<optionEnd])
+                            return HTMLEntity.decode(value)
+                        }
+                    }
+                    if tag[index] == quote {
+                        let value = String(tag[valueStart..<index])
+                        return value.isEmpty ? nil : HTMLEntity.decode(value)
+                    }
+                    index = tag.index(after: index)
+                }
+                return nil
+            }
+        }
+        return nil
+    }
+
+    /// 从 `{` 开始找到配对的 `}`（含），跳过 JSON 字符串里的括号与转义。
+    private static func balancedBraceEnd(in text: String,
+                                         from start: String.Index) -> String.Index? {
+        var depth = 0
+        var quote: Character?
+        var escaped = false
+        var index = start
+        while index < text.endIndex {
+            let character = text[index]
+            if let activeQuote = quote {
+                if escaped {
+                    escaped = false
+                } else if character == "\\" {
+                    escaped = true
+                } else if character == activeQuote {
+                    quote = nil
+                }
+            } else if character == "\"" || character == "'" {
+                quote = character
+            } else if character == "{" {
+                depth += 1
+            } else if character == "}" {
+                depth -= 1
+                if depth == 0 { return text.index(after: index) }
+            }
+            index = text.index(after: index)
+        }
+        return nil
     }
 
     /// 取一个 `<img>` 节点上最像「真实图片地址」的属性值。
@@ -208,7 +345,9 @@ enum ComicImageListExtractor {
     /// 覆盖：HTML 实体（`&amp;`）、JSON 转义（`\/`）、协议相对、站内绝对、
     /// `./` 与 `../` 相对目录、带空格等非法字符、`data:` 内联图。
     static func resolve(_ raw: String, baseURL: String) -> String? {
-        var value = HTMLEntity.decode(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        // 地址可能带阅读 3.0 的 `,{method,headers,...}` 选项，先拆出真正的 URL。
+        let stripped = LegadoRequestSpec.parse(raw).url
+        var value = HTMLEntity.decode(stripped).trimmingCharacters(in: .whitespacesAndNewlines)
         value = value.replacingOccurrences(of: "\\/", with: "/")
         // 规则里偶尔会把地址再用引号包一层（`'https://…'` / `"https://…"`）。
         value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))

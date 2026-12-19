@@ -36,6 +36,7 @@ final class WebContextSession {
     func touch() { lastUsedAt = Date() }
 
     private var webView: WKWebView?
+    private var renderedWebView: WKWebView?
     private var bridge: WebJavaScriptBridge?
     private var browserWebView: WKWebView?
     private let dataStore = WKWebsiteDataStore.nonPersistent()
@@ -58,6 +59,7 @@ final class WebContextSession {
     var isClosed: Bool { closed }
     /// 是否已经创建过 WebView（池化判据）。
     var hasWebView: Bool { webView != nil }
+    var hasRenderedWebView: Bool { renderedWebView != nil }
     var hasBrowserView: Bool { browserWebView != nil }
     /// 隐藏规则 WebView 当前最终地址（主框架重定向后可能不同于请求地址）。
     var currentURL: URL? { webView?.url }
@@ -194,6 +196,201 @@ final class WebContextSession {
         }
     }
 
+    /// 实际加载一次网页并运行页面自身脚本，供验证页、探测页和 `webView` 请求使用。
+    ///
+    /// 与 `loadIfNeeded` 不同，此入口不会关闭页面 JavaScript，也不会安装规则消息桥。
+    /// 页面稳定后返回执行后的 DOM；仍停留在验证页时由调用方决定是否重试或提示用户。
+    func loadRenderedPage(urlString: String,
+                          referer: String?,
+                          headers: [String: String],
+                          sourceName: String?,
+                          timeout: TimeInterval = 30,
+                          settleTimeout: TimeInterval = 8,
+                          script: String? = nil) async throws -> WebContextRenderedPage {
+        guard let url = BookSourceNetwork.makeURL(urlString) else {
+            throw WebJSError.invalidURL(urlString)
+        }
+        guard policy.allowsNavigation(to: url) else {
+            throw WebJSError.blockedURL(urlString)
+        }
+
+        let view = reusableRenderedWebView()
+        var request = URLRequest(url: url)
+        request.timeoutInterval = max(1, timeout)
+        var merged = BookSourceHTTPHeaderPolicy.merged(base: headers)
+        let userAgent = BookSourceHTTPHeaderPolicy.value(named: "User-Agent", in: merged)
+            ?? BookSourceNetwork.defaultUserAgent
+        BookSourceNetwork.setHeader("User-Agent", value: userAgent, in: &merged)
+        view.customUserAgent = userAgent
+        if let referer, !referer.isEmpty,
+           BookSourceHTTPHeaderPolicy.value(named: "Referer", in: merged) == nil {
+            merged["Referer"] = referer
+        }
+        for (key, value) in BookSourceHTTPHeaderPolicy.sanitizedForRequest(merged) {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        var renderPolicy = policy
+        renderPolicy.maxURLLength = max(renderPolicy.maxURLLength, 32_768)
+        let waiter = SessionNavigationWaiter(policy: renderPolicy,
+                                             requestedURL: url,
+                                             sourceName: sourceName,
+                                             sourceURL: sourceKey)
+        view.navigationDelegate = waiter
+        view.load(request)
+
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
+            waiter.fail(WebJSError.timeout("页面加载超时（\(Int(timeout))s）"))
+        }
+        defer { timeoutTask.cancel() }
+        try await waiter.wait()
+
+        let deadline = Date().addingTimeInterval(max(1, min(settleTimeout, timeout)))
+        var latest: WebContextRenderedPage?
+        var stableKey = ""
+        var stableSamples = 0
+
+        while Date() < deadline {
+            try Task.checkCancellation()
+            if !view.isLoading {
+                if let snapshot = try? await renderedSnapshot(
+                    in: view, fallbackURL: url, statusCode: waiter.lastResponseStatus) {
+                    latest = snapshot
+                    let requirement = BookSourceChallengeDetector.browserLoadRequirement(
+                        statusCode: waiter.lastResponseStatus,
+                        headers: [:],
+                        html: snapshot.html,
+                        title: snapshot.title,
+                        visibleText: snapshot.visibleText,
+                        url: snapshot.finalURL.absoluteString)
+                    if !requirement.needsBrowser {
+                        let key = [
+                            snapshot.finalURL.absoluteString,
+                            snapshot.title,
+                            "\(snapshot.html.count)",
+                            snapshot.visibleText
+                        ].joined(separator: "\u{1F}")
+                        if key == stableKey {
+                            stableSamples += 1
+                        } else {
+                            stableKey = key
+                            stableSamples = 0
+                        }
+                        if stableSamples >= 3 {
+                            return try await applyingScript(script, to: snapshot, in: view)
+                        }
+                    } else {
+                        stableKey = ""
+                        stableSamples = 0
+                    }
+                }
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+
+        if let latest {
+            return try await applyingScript(script, to: latest, in: view)
+        }
+        throw WebJSError.timeout("页面脚本未完成加载")
+    }
+
+    private func applyingScript(_ script: String?,
+                                to snapshot: WebContextRenderedPage,
+                                in view: WKWebView) async throws -> WebContextRenderedPage {
+        guard let script = script?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !script.isEmpty else {
+            return snapshot
+        }
+        let value = try? await evaluateJavaScript(script, in: view, timeout: 5)
+        return WebContextRenderedPage(html: snapshot.html,
+                                      finalURL: snapshot.finalURL,
+                                      statusCode: snapshot.statusCode,
+                                      title: snapshot.title,
+                                      visibleText: snapshot.visibleText,
+                                      scriptResult: Self.stringValue(value))
+    }
+
+    private func renderedSnapshot(in view: WKWebView,
+                                  fallbackURL: URL,
+                                  statusCode: Int?) async throws -> WebContextRenderedPage {
+        let script = """
+        (function () {
+          try {
+            var body = document.body;
+            return JSON.stringify({
+              title: document.title || '',
+              url: (window.location && window.location.href) || '',
+              html: document.documentElement
+                ? document.documentElement.outerHTML
+                : (body ? body.innerHTML : ''),
+              visibleText: body && typeof body.innerText === 'string'
+                ? body.innerText.slice(0, 4000)
+                : ''
+            });
+          } catch (e) {
+            return JSON.stringify({ title: '', url: '', html: '', visibleText: '' });
+          }
+        })()
+        """
+        let raw = try await evaluateJavaScript(script, in: view, timeout: 3)
+        guard let text = raw as? String,
+              let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw WebJSError.scriptFailed("无法读取网页内容")
+        }
+        let rawURL = (object["url"] as? String)
+            .flatMap { BookSourceNetwork.makeURL($0) }
+            ?? view.url
+            ?? fallbackURL
+        let html = WebContextSecurityPolicy.truncated(object["html"] as? String ?? "")
+        return WebContextRenderedPage(
+            html: html,
+            finalURL: rawURL,
+            statusCode: statusCode,
+            title: object["title"] as? String ?? "",
+            visibleText: object["visibleText"] as? String ?? "",
+            scriptResult: nil)
+    }
+
+    private func evaluateJavaScript(_ script: String,
+                                    in view: WKWebView,
+                                    timeout: TimeInterval) async throws -> Any? {
+        let holder = AnyContinuationHolder()
+        let limit = max(0.1, timeout)
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000))
+            holder.fail(WebJSError.timeout("页面脚本执行超时（\(Int(limit))s）"))
+        }
+        defer { timeoutTask.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Any?, Error>) in
+                holder.attach(continuation)
+                view.evaluateJavaScript(script) { value, error in
+                    if let error {
+                        holder.fail(WebJSError.scriptFailed(error.localizedDescription))
+                    } else {
+                        holder.succeed(value is NSNull ? nil : value)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in holder.fail(CancellationError()) }
+        }
+    }
+
+    private static func stringValue(_ value: Any?) -> String {
+        guard let value else { return "" }
+        if let string = value as? String { return string }
+        if let number = value as? NSNumber { return number.stringValue }
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(withJSONObject: value),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return String(describing: value)
+    }
+
     // MARK: - Cookie 存储
 
     /// 读出 WebView Cookie 存储里的全部 Cookie（是否允许共享由 `WebContextCookieStore` 决定）。
@@ -286,6 +483,7 @@ final class WebContextSession {
         cancelIdleTeardown()
         closed = true
         dropWebView()
+        dropRenderedWebView()
         detachBrowserWebView()
         while !waiters.isEmpty {
             waiters.removeFirst().resume(throwing: WebJSError.scriptFailed("网页上下文已释放，请重试"))
@@ -305,6 +503,12 @@ final class WebContextSession {
         bridge = nil
         lastLoadedKey = nil
         lastLoadedHeaderFingerprint = ""
+    }
+
+    private func dropRenderedWebView() {
+        renderedWebView?.stopLoading()
+        renderedWebView?.navigationDelegate = nil
+        renderedWebView = nil
     }
 
     private func reusableWebView() -> WKWebView {
@@ -340,6 +544,27 @@ final class WebContextSession {
         view.customUserAgent = BookSourceNetwork.defaultUserAgent
         view.isHidden = true
         webView = view
+        return view
+    }
+
+    /// 专用于验证页 / 动态页的隐藏 WebView。
+    ///
+    /// 与规则上下文共用同一书源数据存储，但允许页面自身的 JavaScript 执行；
+    /// 不安装内部消息桥，避免页面脚本接触规则桥接能力。
+    private func reusableRenderedWebView() -> WKWebView {
+        if let renderedWebView { return renderedWebView }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = dataStore
+        let preferences = WKWebpagePreferences()
+        preferences.allowsContentJavaScript = true
+        config.defaultWebpagePreferences = preferences
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+                             configuration: config)
+        view.customUserAgent = BookSourceNetwork.defaultUserAgent
+        view.isHidden = true
+        renderedWebView = view
         return view
     }
 
@@ -483,6 +708,8 @@ private final class SessionNavigationWaiter: NSObject, WKNavigationDelegate {
     private var result: Result<Void, Error>?
     private var responseStatus: Int?
     private var redirectedURL: String?
+
+    var lastResponseStatus: Int? { responseStatus }
 
     init(policy: WebContextSecurityPolicy,
          requestedURL: URL,

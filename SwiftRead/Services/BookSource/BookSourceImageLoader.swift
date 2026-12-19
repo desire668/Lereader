@@ -54,7 +54,9 @@ final class BookSourceImageLoader {
               useCache: Bool = true) async -> Result {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return Result(failure: .emptyURL) }
-        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+        // 阅读 3.0 的封面规则允许 `地址,{"headers":{...}}`，先把选项与真实地址拆开。
+        let spec = LegadoRequestSpec.parse(trimmed)
+        guard let url = URL(string: spec.url), let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return Result(failure: .badURL)
         }
@@ -77,7 +79,8 @@ final class BookSourceImageLoader {
             return await existing.value
         }
         let task = Task<Result, Never> {
-            await self.fetch(url: url, sourceID: sourceID, referer: referer, key: key)
+            await self.fetch(url: url, sourceID: sourceID, referer: referer, key: key,
+                             extraHeaders: spec.headers)
         }
         inflight[key] = task
         lock.unlock()
@@ -136,7 +139,8 @@ final class BookSourceImageLoader {
     private func fetch(url: URL,
                        sourceID: UUID?,
                        referer: String?,
-                       key: String) async -> Result {
+                       key: String,
+                       extraHeaders: [String: String]) async -> Result {
         var headers: [String: String] = [:]
         var sourceReferer = referer
         var sourceHost = ""
@@ -167,6 +171,9 @@ final class BookSourceImageLoader {
             if let merged = BookSourceHTTPHeaderPolicy.mergeCookieHeader(existing: explicit, stored: stored) {
                 BookSourceNetwork.setHeader("Cookie", value: merged, in: &headers)
             }
+        }
+        if !extraHeaders.isEmpty {
+            headers = BookSourceNetwork.mergeHeaders(base: headers, override: extraHeaders)
         }
 
         var lastFailure: Failure = .transport

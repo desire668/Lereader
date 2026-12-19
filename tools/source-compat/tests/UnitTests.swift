@@ -687,6 +687,161 @@ struct UnitTests {
         check("M19 JS 分类空 URL 分组保留", jsCategories.first?.url ?? "nil", "")
         check("M19 JS 分类真实地址保留", jsCategories.last?.url ?? "", "/list")
 
+        // 现代阅读 3.0 的发现脚本可以读取 infoMap，并返回 select / toggle 等控件。
+        // 爱丽丝书屋首行就是 `infoMap["分类"]`；缺少这个变量会导致整个脚本抛异常并被当成 0 个分类。
+        let infoMapSource = BookSource(
+            id: UUID(), name: "发现 infoMap 源", group: "",
+            sourceURL: "https://explore-info-\(UUID().uuidString).example",
+            type: 0, enabled: true, enabledExplore: true,
+            exploreURL: #"""
+            <js>
+            var tab = infoMap["分类"] || "分类";
+            var result = [{
+                title: "分类",
+                type: "select",
+                chars: ["分类", "排行"],
+                default: tab,
+                action: "java.refreshExplore()",
+                style: { layout_flexGrow: 1, layout_flexBasisPercent: 1 }
+            }];
+            if (tab == "分类") {
+                result.push({ title: "书库", url: "/books/{{page}}" });
+            } else {
+                result.push({ title: "排行", url: "/rank/{{page}}" });
+            }
+            JSON.stringify(result);
+            </js>
+            """#,
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: Data("{}".utf8))
+        let infoMapInitial = await BookSourceService.shared.categoriesAsync(for: infoMapSource)
+        check("M19 infoMap 脚本可生成分类", "\(infoMapInitial.count)", "2")
+        let selectControl = infoMapInitial.first
+        check("M19 select 控件保留类型",
+              selectControl?.control.rawValue ?? "nil", "select")
+        check("M19 select 控件保留选项",
+              selectControl?.options.joined(separator: ",") ?? "", "分类,排行")
+        check("M19 select 控件默认值进入当前值",
+              selectControl?.selectedValue ?? "nil", "分类")
+        check("M19 select 控件保留动作",
+              selectControl?.action ?? "", "java.refreshExplore()")
+
+        await BookSourceService.shared.performExploreAction(
+            selectControl?.action ?? "",
+            source: infoMapSource,
+            infoKey: selectControl?.name,
+            infoValue: "排行")
+        let infoMapChanged = await BookSourceService.shared.categoriesAsync(for: infoMapSource)
+        check("M19 infoMap 跨 JSContext 保留选择值",
+              infoMapChanged.first?.selectedValue ?? "nil", "排行")
+        check("M19 select 变化后重新生成分类",
+              infoMapChanged.last?.name ?? "nil", "排行")
+        check("M19 select 变化后真实分类地址更新",
+              infoMapChanged.last?.url ?? "", "/rank/{{page}}")
+
+        let toggleCategory = LegadoExplore.category(
+            from: ["title": "排序", "type": "toggle", "chars": ["升", "降"], "default": "升"],
+            source: baseSource,
+            infoMap: [:])
+        check("M19 toggle 控件解析", toggleCategory?.control.rawValue ?? "nil", "toggle")
+        check("M19 toggle 当前值与标题合并展示",
+              toggleCategory?.displayTitle ?? "", "升 排序")
+        let textCategory = LegadoExplore.category(
+            from: ["title": "关键词", "type": "text", "default": "系统"],
+            source: baseSource,
+            infoMap: [:])
+        check("M19 text 控件解析", textCategory?.control.rawValue ?? "nil", "text")
+
+        let doubleAmpCategories = LegadoExplore.categories(
+            from: "科幻::/sf&&排行::/rank", source: baseSource)
+        check("M19 双 && 分类分隔", "\(doubleAmpCategories.count)", "2")
+        let lenientJSONCategories = LegadoExplore.categories(
+            from: #"[{title:'分类',url:'/all',style:{layout_flexGrow:1,},},]"#,
+            source: baseSource)
+        check("M19 宽松 JSON 分类可解析",
+              lenientJSONCategories.first?.name ?? "nil", "分类")
+        check("M19 宽松 JSON 地址保留",
+              lenientJSONCategories.first?.url ?? "nil", "/all")
+
+        let aliceListLibrary = #"""
+        function ASW_ul(sv) {
+            return String(sv.sourceURL || "https://www.alicesw5.homes").replace(/\/+$/, "");
+        }
+        function ASW_lst(j) {
+            var data = j && j.data ? j.data : {};
+            return data.books || data.items || [];
+        }
+        function ASW_tags(t) {
+            var result = [];
+            if (!t) return "";
+            for (var i = 0; i < t.length; i++) {
+                if (typeof t[i] === "string") result.push(t[i]);
+                else if (t[i] && t[i].name) result.push(t[i].name);
+            }
+            return result.join(",");
+        }
+        function ASW_item(b, ul) {
+            if (!b) return null;
+            var book = b.book ? b.book : b;
+            var id = b.book_id ? b.book_id : (book.id ? book.id : 0);
+            if (!id) return null;
+            var author = b.book_author ? b.book_author : (book.author_name || (book.author && book.author.pen_name) || "");
+            var cover = b.book_cover_url ? b.book_cover_url : book.cover_url;
+            return JSON.stringify({
+                "n": String(b.book_title || book.title || ""),
+                "a": String(author || ""),
+                "u": ul + "/books/id/" + id,
+                "i": cover ? String(cover) : "",
+                "s": String(b.book_synopsis || book.synopsis || ""),
+                "k": ASW_tags(book.tags),
+                "l": book.chapter_count ? ("共" + book.chapter_count + "章") : "",
+                "w": book.word_count ? String(book.word_count) : ""
+            });
+        }
+        """#
+        let aliceListSource = BookSource(
+            id: UUID(), name: "爱丽丝列表规则", group: "",
+            sourceURL: "https://www.alicesw5.homes", type: 0,
+            enabled: true, enabledExplore: true, exploreURL: "",
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: try! JSONSerialization.data(withJSONObject: ["jsLib": aliceListLibrary]))
+        let aliceListRule = #"""
+        @js:
+        var out = new Packages.java.util.ArrayList();
+        var ul = ASW_ul(source);
+        try {
+            var json = JSON.parse(String(result));
+            var items = ASW_lst(json);
+            for (var i = 0; i < items.length; i++) {
+                var item = ASW_item(items[i], ul);
+                if (item) out.add(item);
+            }
+        } catch (e) {
+            java.log("ASW列表解析失败:" + e);
+        }
+        out;
+        """#
+        let aliceListResponse = #"{"code":0,"data":{"books":[{"id":48908,"title":"贞子的爱","author":{"pen_name":"小文"},"cover_url":"/api/v1/media/x","synopsis":"简介","chapter_count":4,"word_count":12352,"tags":[{"name":"奇幻"}]}]}}"#
+        let aliceListContext = LegadoRuleContext(
+            source: aliceListSource,
+            baseURL: URL(string: "https://www.alicesw5.homes/api/v1/books?page=1"))
+        let aliceListFragments = LegadoJavaScriptEngine.shared.evaluate(
+            LegadoRuleEngine.jsBody(aliceListRule) ?? "",
+            result: aliceListResponse,
+            context: aliceListContext)
+        let aliceListObject = aliceListFragments.first
+            .flatMap { $0.data(using: .utf8) }
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        check("M19 爱丽丝列表脚本经 ArrayList 输出结果", "\(aliceListFragments.count)", "1")
+        check("M19 爱丽丝列表保留书名", aliceListObject?["n"] as? String ?? "nil", "贞子的爱")
+        check("M19 爱丽丝列表保留作者", aliceListObject?["a"] as? String ?? "nil", "小文")
+        check("M19 爱丽丝列表保留书籍地址",
+              aliceListObject?["u"] as? String ?? "nil",
+              "https://www.alicesw5.homes/books/id/48908")
+        check("M19 爱丽丝列表保留标签", aliceListObject?["k"] as? String ?? "nil", "奇幻")
+
         let buttonSource = BookSource(
             id: UUID(), name: "JS按钮分类源", group: "",
             sourceURL: "https://buttons.example", type: 0,
@@ -791,6 +946,51 @@ struct UnitTests {
         check("M19 发现按钮本身不发起书籍列表请求",
               requestedCategories.joined(separator: ","), "男频分类,女频分类")
 
+        actor M19SelectState {
+            private var value = "分类"
+            func set(_ next: String) { value = next }
+            func current() -> String { value }
+        }
+        let selectState = M19SelectState()
+        let selectCategory = BookSourceCategory(
+            name: "频道", url: "", action: "java.refreshExplore()",
+            control: .select, options: ["分类", "排行"], selectedValue: "分类")
+        let selectBrowseSource = BookSource(
+            id: UUID(), name: "发现选择框浏览源", group: "",
+            sourceURL: "https://browse-select-\(UUID().uuidString).example",
+            type: 0, enabled: true, enabledExplore: true, exploreURL: "",
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: Data("{}".utf8))
+        let selectVM = await MainActor.run {
+            SourceBrowseViewModel(
+                source: selectBrowseSource,
+                defaults: UserDefaults(suiteName: "M19-select-\(UUID().uuidString)")!,
+                categoriesLoader: { _ in
+                    let selected = await selectState.current()
+                    return [
+                        selectCategory,
+                        BookSourceCategory(name: "列表", url: "https://lists.example/same")
+                    ]
+                },
+                booksLoader: { _, source, _, _ in
+                    let selected = await selectState.current()
+                    return [RemoteBook(sourceID: source.id, name: selected,
+                                       author: "作者", kind: "", intro: "", coverURL: "",
+                                       bookURL: "https://lists.example/book",
+                                       lastChapter: "")]
+                },
+                categoryValueRunner: { _, value, _ in
+                    await selectState.set(value)
+                })
+        }
+        await selectVM.start()
+        let beforeSelect = await selectVM.books.first?.name ?? "nil"
+        check("M19 选择控件首次加载默认值", beforeSelect, "分类")
+        await selectVM.selectValue(selectCategory, value: "排行")
+        let afterSelect = await selectVM.books.first?.name ?? "nil"
+        check("M19 infoMap 变化且地址不变时仍重新加载", afterSelect, "排行")
+
         actor M19CallCounter {
             private var calls = 0
             func note() { calls += 1 }
@@ -861,6 +1061,15 @@ struct UnitTests {
               BookSourceNetwork.makeURL("https://999.1.1.1/") == nil ? "nil" : "ok", "nil")
         check("M19 缺少主机名的 HTTPS 被拒绝",
               BookSourceNetwork.makeURL("https:///path") == nil ? "nil" : "ok", "nil")
+        check("M19 带备注书源地址不作为 Referer",
+              BookSourceNetwork.refererHeaderValue("https://www.example.com（备注）") ?? "nil",
+              "nil")
+        check("M19 合法书源地址作为 Referer",
+              BookSourceNetwork.refererHeaderValue("https://www.example.com/") ?? "nil",
+              "https://www.example.com/")
+        check("M19 非 HTTP Referer 被忽略",
+              BookSourceNetwork.refererHeaderValue("file:///tmp/book") ?? "nil",
+              "nil")
 
         let malformedSource = BookSource(
             id: UUID(), name: "畸形地址源", group: "",
@@ -957,6 +1166,210 @@ struct UnitTests {
               navDiag.navigationPhase ?? "", "didFailProvisionalNavigation")
         check("M19 WebView 诊断保留重定向地址",
               navDiag.redirectedURL ?? "", "https://m.example.com/")
+    }
+
+    static func runM19SemanticFallbackTests() async {
+        print("\n—— M19 现代页面语义兜底 ——")
+        let base = URL(string: "https://www.alicesw5.homes/search?category=25")!
+        let source = BookSource(
+            id: UUID(), name: "语义兜底源", group: "",
+            sourceURL: "https://www.alicesw5.homes", type: 0,
+            enabled: true, enabledExplore: true, exploreURL: "",
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: Data("{}".utf8))
+
+        let listHTML = #"""
+        <html><body>
+          <header><a href="/books/999">站内推荐</a></header>
+          <nav><a href="/login">登录</a><a href="/search">搜索</a></nav>
+          <main>
+            <article class="book-feature">
+              <a class="book-feature__link" href="/books/653014">
+                <div class="book-feature__cover"><img src="/media/cover-a.jpg" alt=""></div>
+                <div class="book-feature__info">
+                  <h3 class="book-title book-feature__title">贞子的爱</h3>
+                  <p class="book-feature__author">作者：小文</p>
+                  <p class="book-feature__meta book-meta">奇幻 · 12万字 · 连载</p>
+                  <p class="book-feature__summary">一封来自雪夜的来信。</p>
+                  <p class="work-tags"><span class="work-tag">奇幻</span><span class="work-tag">悬疑</span></p>
+                </div>
+              </a>
+            </article>
+            <article class="book-feature">
+              <a class="book-feature__link" href="/books/653015">
+                <div class="book-feature__cover"><img data-src="/media/cover-b.jpg"></div>
+                <div class="book-feature__info">
+                  <h3 class="book-title book-feature__title">长夜行者</h3>
+                  <p class="book-feature__author">林川</p>
+                  <p class="book-feature__meta book-meta">科幻 · 连载</p>
+                </div>
+              </a>
+            </article>
+          </main>
+          <footer><a href="/privacy">隐私政策</a></footer>
+        </body></html>
+        """#
+        let books = LegadoSemanticFallback.books(
+            in: HTMLDocument.parse(listHTML), base: base, source: source)
+        check("M19 语义兜底识别新版书籍卡片数量", "\(books.count)", "2")
+        check("M19 语义兜底保留书名", books.first?.name ?? "", "贞子的爱")
+        check("M19 语义兜底保留作者", books.first?.author ?? "", "小文")
+        check("M19 语义兜底保留新版书籍地址",
+              books.first?.bookURL ?? "",
+              "https://www.alicesw5.homes/books/653014")
+        check("M19 语义兜底保留简介", books.first?.intro ?? "", "一封来自雪夜的来信。")
+        check("M19 语义兜底保留标签", books.first?.kind ?? "", "奇幻,悬疑")
+        check("M19 语义兜底解析懒加载封面",
+              books.last?.coverURL ?? "",
+              "https://www.alicesw5.homes/media/cover-b.jpg")
+        check("M19 语义兜底排除导航页脚链接", "\(books.count)", "2")
+
+        let detailHTML = #"""
+        <html><body>
+          <main>
+            <h1 class="page_title__4Sgj6">贞子的爱</h1>
+            <p class="page_author__x">作者：小文</p>
+            <p class="book-meta">分类：奇幻</p>
+            <p id="book-summary" class="page_summary__rvrcK">一封来自雪夜的来信。</p>
+            <div class="book-cover page_cover___5FK2">
+              <img src="https://img.example/cover-a.jpg">
+            </div>
+            <p class="latest-chapter">最新章节：第 4 章 归途</p>
+          </main>
+        </body></html>
+        """#
+        let detail = LegadoSemanticFallback.detail(
+            in: HTMLDocument.parse(detailHTML),
+            base: URL(string: "https://www.alicesw5.homes/books/653014")!)
+        check("M19 语义兜底识别详情书名", detail?.name ?? "", "贞子的爱")
+        check("M19 语义兜底识别详情作者", detail?.author ?? "", "小文")
+        check("M19 语义兜底识别详情分类", detail?.kind ?? "", "奇幻")
+        check("M19 语义兜底识别详情简介", detail?.intro ?? "", "一封来自雪夜的来信。")
+        check("M19 语义兜底识别详情封面",
+              detail?.coverURL ?? "",
+              "https://img.example/cover-a.jpg")
+        check("M19 语义兜底识别最新章节", detail?.lastChapter ?? "", "最新章节：第 4 章 归途")
+
+        let chaptersHTML = #"""
+        <html><body>
+          <div class="ChapterList_container__x">
+            <a class="ChapterList_row__yAf4E CatalogHover_entry__ArNFN" href="/read/34949898">
+              <span class="ChapterList_title__lKOhT">第 1 章 雪夜</span>
+              <span class="ChapterList_meta__NecW6">5,389 字 · 刚刚</span>
+            </a>
+            <a class="ChapterList_row__yAf4E CatalogHover_entry__ArNFN" href="/read/34949899">
+              <span class="ChapterList_title__lKOhT">第 2 章 来信</span>
+              <span class="ChapterList_meta__NecW6">4,821 字 · 昨天</span>
+            </a>
+          </div>
+          <a class="related-book" href="/books/999">无关书籍</a>
+        </body></html>
+        """#
+        let tocRaw = try! JSONSerialization.data(withJSONObject: [
+            "ruleToc": ["chapterList": "//div[@class='clearfix rec_rullist']/ul"]
+        ])
+        let tocSource = BookSource(
+            id: UUID(), name: "旧目录规则源", group: "",
+            sourceURL: "https://www.alicesw5.homes", type: 0,
+            enabled: true, enabledExplore: true, exploreURL: "",
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: tocRaw)
+        let book = RemoteBook(
+            sourceID: tocSource.id, name: "贞子的爱", author: "小文",
+            kind: "", intro: "", coverURL: "",
+            bookURL: "https://www.alicesw5.homes/books/653014", lastChapter: "")
+        let toc = try? await BookSourceService.shared.chapters(
+            inHTML: chaptersHTML,
+            source: tocSource,
+            book: book,
+            base: URL(string: "https://www.alicesw5.homes/books/653014")!)
+        check("M19 旧目录规则无命中时语义兜底", "\(toc?.chapters.count ?? -1)", "2")
+        check("M19 语义兜底章节名不夹带字数",
+              toc?.chapters.first?.name ?? "",
+              "第 1 章 雪夜")
+        check("M19 语义兜底章节地址补全",
+              toc?.chapters.first?.url ?? "",
+              "https://www.alicesw5.homes/read/34949898")
+        check("M19 语义兜底目录不误收书籍链接",
+              "\(toc?.chapters.count ?? -1)", "2")
+
+        let priorityHTML = #"""
+        <div class="old-catalog">
+          <a href="/read/1"><span class="chapter-title">第 1 章 规则命中</span></a>
+        </div>
+        <a class="ChapterList_row__yAf4E" href="/read/2">
+          <span class="ChapterList_title__lKOhT">第 2 章 兜底项</span>
+        </a>
+        """#
+        let priorityRaw = try! JSONSerialization.data(withJSONObject: [
+            "ruleToc": ["chapterList": "//div[@class='old-catalog']//a"]
+        ])
+        let prioritySource = BookSource(
+            id: UUID(), name: "目录规则优先源", group: "",
+            sourceURL: "https://www.alicesw5.homes", type: 0,
+            enabled: true, enabledExplore: true, exploreURL: "",
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: priorityRaw)
+        let priorityToc = try? await BookSourceService.shared.chapters(
+            inHTML: priorityHTML,
+            source: prioritySource,
+            book: book,
+            base: URL(string: "https://www.alicesw5.homes/books/653014")!)
+        check("M19 配置目录规则优先于语义兜底",
+              "\(priorityToc?.chapters.count ?? -1)",
+              "1")
+        check("M19 规则命中时无需回退",
+              priorityToc?.chapters.first?.url ?? "",
+              "https://www.alicesw5.homes/read/1")
+
+        let jsonPipelineRaw = try! JSONSerialization.data(withJSONObject: [
+            "ruleToc": [
+                "chapterList": #"""
+                @js:
+                var out = new Packages.java.util.ArrayList();
+                var items = JSON.parse(String(result)).data.chapters || [];
+                for (var i = 0; i < items.length; i++) {
+                    out.add(JSON.stringify({
+                        "t": String(items[i].title),
+                        "u": String(items[i].chapter_no)
+                    }));
+                }
+                out;
+                """#,
+                "chapterName": "$.t",
+                "chapterUrl": "$.u\n@js: 'https://www.alicesw5.homes/api/v1/chapters/' + result;"
+            ]
+        ])
+        let jsonPipelineSource = BookSource(
+            id: UUID(), name: "JSON 字段流水线源", group: "",
+            sourceURL: "https://www.alicesw5.homes", type: 0,
+            enabled: true, enabledExplore: true, exploreURL: "",
+            searchURL: "", header: "", comment: "", weight: 0,
+            lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: jsonPipelineRaw)
+        let jsonPipelineText = #"""
+        {"data":{"chapters":[
+          {"title":"第 1 章 雪夜","chapter_no":"34949898"},
+          {"title":"第 2 章 来信","chapter_no":"34949899"}
+        ]}}
+        """#
+        let jsonPipelineValue = try? JSONSerialization.jsonObject(
+            with: Data(jsonPipelineText.utf8))
+        let jsonPipelineToc = try? await BookSourceService.shared.chapters(
+            inHTML: jsonPipelineText,
+            source: jsonPipelineSource,
+            book: book,
+            base: URL(string: "https://www.alicesw5.homes/api/v1/books/653014/chapters")!,
+            json: jsonPipelineValue)
+        check("M19 JSON 字段流水线保留目录数量",
+              "\(jsonPipelineToc?.chapters.count ?? -1)",
+              "2")
+        check("M19 JSON 字段流水线拼接章节地址",
+              jsonPipelineToc?.chapters.first?.url ?? "",
+              "https://www.alicesw5.homes/api/v1/chapters/34949898")
     }
 
     static func runM20Tests() async {
@@ -1483,9 +1896,12 @@ struct UnitTests {
         check("删除变量", store.variable("token", for: "https://a.com") ?? "", "")
 
         store.setVariable("persist-me", key: "token", for: "https://a.com")
+        store.setExploreInfo(["分类": "排行"], for: "https://explore.example")
         store.flush()
         let reloaded = BookSourceVariableStore(directory: tempDir)
         check("重启后仍可读（模拟）", reloaded.variable("token", for: "https://a.com") ?? "", "persist-me")
+        check("发现控件状态重启后仍可读",
+              reloaded.exploreInfo(for: "https://explore.example")["分类"] ?? "", "排行")
         check("敏感键识别", "\(BookSourceVariableStore.isSensitive("Cookie"))", "true")
         try? FileManager.default.removeItem(at: tempDir)
 
@@ -1920,6 +2336,50 @@ struct UnitTests {
             check("缓存流程异常", "\(error)", "")
         }
         try? FileManager.default.removeItem(at: remoteDir)
+
+        print("M17 旧错误正文缓存失效")
+        do {
+            let badCacheDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("remote-bad-cache-\(UUID().uuidString)", isDirectory: true)
+            let badChapter = RemoteChapter(name: "第6章", url: "https://a.example/read/6")
+            let badProvider = FakeProvider(
+                toc: RemoteBookDetail(name: "缓存修复书", author: "", kind: "", intro: "",
+                                      coverURL: "", lastChapter: "",
+                                      chapters: [badChapter]),
+                texts: [badChapter.id: "这一章已经恢复正常，正文内容来自重新请求。"])
+            let badCache = RemoteChapterCache(provider: badProvider, directory: badCacheDir)
+            let badFile = RemoteChapterCache.fileURL(
+                key: RemoteChapterCache.cacheKey(chapter: badChapter, link: linkA),
+                link: linkA, root: badCacheDir)
+            try FileManager.default.createDirectory(at: badFile.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try "七猫服务器未返回本章正文：参数错误".write(to: badFile, atomically: true, encoding: .utf8)
+
+            let recovered = try await badCache.text(for: badChapter, link: linkA)
+            check("旧错误缓存失效后重新取正文",
+                  recovered, "这一章已经恢复正常，正文内容来自重新请求。")
+            check("旧错误缓存触发一次重取",
+                  "\(badProvider.calls.filter { $0.id == badChapter.id }.count)", "1")
+
+            let freshBad = RemoteChapter(name: "第7章", url: "https://a.example/read/7")
+            badProvider.texts[freshBad.id] = "七猫服务器未返回本章正文：参数错误"
+            var rejected = false
+            do {
+                _ = try await badCache.text(for: freshBad, link: linkA)
+            } catch {
+                rejected = true
+            }
+            check("接口错误新响应不落缓存", rejected ? "true" : "false", "true")
+            let freshFile = RemoteChapterCache.fileURL(
+                key: RemoteChapterCache.cacheKey(chapter: freshBad, link: linkA),
+                link: linkA, root: badCacheDir)
+            check("接口错误新响应无缓存文件",
+                  FileManager.default.fileExists(atPath: freshFile.path) ? "true" : "false",
+                  "false")
+            try? FileManager.default.removeItem(at: badCacheDir)
+        } catch {
+            check("旧错误缓存流程异常", "\(error)", "")
+        }
 
 
         print("书源管理（M15-A）")
@@ -2706,6 +3166,69 @@ struct UnitTests {
         check("换源后旧基线被替换",
               "\(RemoteCatalogStore.recordIfAbsent(chapters: baseChapters, link: otherSourceLink, bookID: reclaimID, root: m17Root))",
               "true")
+
+        // 七猫等 APP 接口书源的章节地址是 data URL + type:qm，快照必须保留完整请求规格，
+        // 否则第二次打开书籍时正文规则会把明文当成十六进制解析，显示「没有获取到内容」。
+        let qmChapterURL = "data:;base64,MTcxMDQ4NjAyMDAwMDEvNjkxNWE3MGY5MGY2Y2QxYWNlY2ZkOGQ1M2ZlMDcxZmMvMA=="
+        let qmSpec = LegadoRequestSpec(url: qmChapterURL, method: "GET", type: "qm")
+        let qmChapterID = UUID()
+        let qmChapter = RemoteChapter(name: "第1章 起点", url: qmChapterURL, requestSpec: qmSpec)
+        _ = RemoteCatalogStore.save(RemoteCatalogSnapshot(link: m17Link, chapters: [qmChapter]),
+                                    bookID: qmChapterID,
+                                    root: m17Root)
+        let qmLoaded = RemoteCatalogStore.load(bookID: qmChapterID, root: m17Root)
+        check("七猫快照保留章节 type 规格",
+              qmLoaded?.entries.first?.remoteChapter.requestSpec?.type ?? "",
+              "qm")
+        check("七猫快照无需恢复",
+              "\(qmLoaded?.needsRequestSpecRecovery ?? true)", "false")
+        check("七猫章节稳定 ID 不变",
+              qmLoaded?.entries.first?.id ?? "",
+              qmChapter.id)
+        check("七猫章节 anchor 不变",
+              qmLoaded?.entries.first?.anchor ?? "",
+              qmChapterURL)
+
+        // 旧版快照没有 requestSpec / chapterRequestsPersisted 字段：data URL 章节要触发一次恢复。
+        let legacyID = UUID()
+        let legacySnapshot = RemoteCatalogSnapshot(
+            sourceURL: m17Link.sourceURL,
+            bookURL: m17Link.bookURL,
+            savedAt: Date(),
+            entries: [RemoteCatalogEntry(name: "第1章 旧缓存", url: qmChapterURL)],
+            chapterRequestsPersisted: nil)
+        _ = RemoteCatalogStore.save(legacySnapshot, bookID: legacyID, root: m17Root)
+        check("旧版 data URL 快照需要恢复",
+              "\(RemoteCatalogStore.load(bookID: legacyID, root: m17Root)?.needsRequestSpecRecovery ?? false)",
+              "true")
+        check("旧版快照恢复时允许覆盖",
+              "\(RemoteCatalogStore.recordIfAbsent(chapters: [qmChapter], link: m17Link, bookID: legacyID, root: m17Root))",
+              "true")
+        let recovered = RemoteCatalogStore.load(bookID: legacyID, root: m17Root)
+        check("恢复后快照保留 type 规格",
+              recovered?.entries.first?.remoteChapter.requestSpec?.type ?? "",
+              "qm")
+        check("恢复后不再触发恢复",
+              "\(recovered?.needsRequestSpecRecovery ?? true)", "false")
+        check("恢复后不重复覆盖",
+              "\(RemoteCatalogStore.recordIfAbsent(chapters: [qmChapter], link: m17Link, bookID: legacyID, root: m17Root))",
+              "false")
+        check("普通 HTTP 快照不需要恢复",
+              "\(RemoteCatalogStore.load(bookID: m17BookID, root: m17Root)?.needsRequestSpecRecovery ?? true)",
+              "false")
+        let legacyPostID = UUID()
+        let legacyPost = RemoteCatalogSnapshot(
+            sourceURL: m17Link.sourceURL,
+            bookURL: m17Link.bookURL,
+            savedAt: Date(),
+            entries: [RemoteCatalogEntry(name: "第2章 旧 POST",
+                                         url: "data:text/plain;base64,eyJzZXEiOjF9",
+                                         requestBody: #"{"seq":1}"#)],
+            chapterRequestsPersisted: nil)
+        _ = RemoteCatalogStore.save(legacyPost, bookID: legacyPostID, root: m17Root)
+        check("旧版 POST 快照可按请求体恢复，不触发恢复",
+              "\(RemoteCatalogStore.load(bookID: legacyPostID, root: m17Root)?.needsRequestSpecRecovery ?? true)",
+              "false")
 
         print("M17 目录差异")
 
@@ -5122,6 +5645,9 @@ struct UnitTests {
         checkEntity("&hellip; → …", "&hellip;&hellip;", "……")
         checkEntity("&mdash;/&middot;", "&mdash;&middot;", "—·")
         checkEntity("大小写不敏感", "&EMSP;&Nbsp;", "\u{3000}\u{00A0}")
+        checkEntity("&lrm; → 左到右标记", "&lrm;", "\u{200E}")
+        checkEntity("&rlm; → 右到左标记", "&rlm;", "\u{200F}")
+        checkEntity("&sol; → 斜杠", "&sol;", "/")
         // 关键防双重解码用例
         checkEntity("&amp;emsp; 保留字面", "&amp;emsp;", "&emsp;")
         checkEntity("&amp;amp;emsp; 单遍展开", "&amp;amp;emsp;", "&amp;emsp;")
@@ -5218,6 +5744,21 @@ struct UnitTests {
               js("var u=Packages.java.util.UUID.randomUUID();/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u)"),
               "true")
         check("Arrays.copyOfRange", js("JSON.stringify(Packages.java.util.Arrays.copyOfRange([1,2,3,4,5],1,3))"), "[2,3]")
+        check("ArrayList add/size/get",
+              js("var out=new Packages.java.util.ArrayList();out.add('a');out.add('b');''+out.size()+','+out.get(1)"),
+              "2,b")
+        check("ArrayList iterator",
+              js("var out=new Packages.java.util.ArrayList();out.add('a');out.add('b');var it=out.iterator();var text='';while(it.hasNext())text+=it.next();text"),
+              "ab")
+        check("Arrays.asList 支持列表方法",
+              js("var out=Packages.java.util.Arrays.asList('a','b');out.add('c');''+out.size()+','+out.get(2)"),
+              "3,c")
+        check("HashMap put/get/keySet",
+              js("var map=new Packages.java.util.HashMap();map.put('a',1);map.put('b',2);var keys=map.keySet();''+map.size()+','+map.get('b')+','+keys.contains('a')"),
+              "2,2,true")
+        check("HashMap JSON 序列化",
+              js("var map=new Packages.java.util.HashMap();map.put('a',1);JSON.stringify(map)"),
+              #"{"a":1}"#)
         check("SecureRandom.generateSeed", js("new Packages.java.security.SecureRandom().generateSeed(16).length===16"), "true")
         // java.net.URL + 流垫片（不联网，验证接口形态与错误兜底）。
         check("URL Connection 接口",
@@ -5279,6 +5820,35 @@ struct UnitTests {
                  c.decryptStr(String.fromCharCode.apply(null,bs))
                  """),
               "x")
+        // 阅读 3.0 的 java.* 字节工具：漫画正文解密规则常用。
+        check("java.strToBytes ISO-8859-1",
+              js("JSON.stringify(java.strToBytes('é', 'ISO-8859-1'))"),
+              "[233]")
+        check("java.bytesToStr ISO-8859-1",
+              js("java.bytesToStr([233], 'ISO-8859-1')"),
+              "é")
+        check("java.base64DecodeToByteArray 往返",
+              js("JSON.stringify(java.strToBytes(java.bytesToStr(java.base64DecodeToByteArray('5Lit5paH', 0), 'UTF-8')))"),
+              "[228,184,173,230,150,135]")
+        check("java.base64DecodeToByteArray URL safe",
+              js("JSON.stringify(java.base64DecodeToByteArray('-_8', 8))"),
+              "[251,255]")
+        check("java.base64EncodeToString NO_PADDING",
+              js("java.base64EncodeToString([228,184,173], 1)"),
+              "5Lit")
+        // 真实漫画解密链路（IV 拼在密文前、ISO-8859-1 往返、AES-256-CBC）：
+        // 密文由 openssl 生成，明文为两张图片地址的 JSON 数组。
+        check("createSymmetricCrypto 接受字节数组密钥与 IV",
+              js("""
+                 var raw = java.base64DecodeToByteArray('MDEyMzQ1Njc4OWFiY2RlZrNbVkpeaxTAv4GemIa/KwgkAa5nOXbqzYySBuSkUpsH9ptAc+RJzjUrrf0OZCbTat5PVjf4KpBzUGAZ9BynDxs=', 0);
+                 var rawStr = java.bytesToStr(raw, 'ISO-8859-1');
+                 var ivBytes = java.strToBytes(rawStr.substring(0, 16), 'ISO-8859-1');
+                 var ctBytes = java.strToBytes(rawStr.substring(16), 'ISO-8859-1');
+                 var key = java.strToBytes('tH1rU6qZ4vU1sK7pN1wO7mX4bY6dQ9gX');
+                 var cipher = java.createSymmetricCrypto('aes/cbc/pkcs7padding', key, ivBytes);
+                 java.bytesToStr(cipher.decrypt(ctBytes), 'UTF-8');
+                 """),
+              #"["https://img.example/a.jpg","https://img.example/b.jpg"]"#)
         // 回归：charCodeAt 返回 double，push 构造的数组曾使 JSC 自动 [Int] 桥接
         // Fatal crash（Unable to bridge NSNumber to Int）。改为 Any 手工转换后必须正常。
         check("charCodeAt double 数组桥接不崩",
@@ -5309,6 +5879,9 @@ struct UnitTests {
         check("splitPutRule 字面量 value",
               BookSourceService.splitPutRule("a@href@put:{host:example.com}")?.put.literal ?? "",
               "example.com")
+        let m23QuotedPut = BookSourceService.splitPutRule(#"title@put:{"bid":"$.id"}"#)
+        check("splitPutRule JSON 引号键", m23QuotedPut?.put.key ?? "", "bid")
+        check("splitPutRule JSONPath value", m23QuotedPut?.put.rule ?? "", "$.id")
         check("splitPutRule 无后缀返回 nil",
               String(describing: BookSourceService.splitPutRule("h3@text") == nil),
               "true")
@@ -5719,6 +6292,15 @@ struct UnitTests {
               "true")
         check("缓存识别待补章文案",
               "\(RemoteChapterCache.isNonChapterBody("这一章正在补，还没拿到可读正文。墨阁正在从多个来源取这一章。"))",
+              "true")
+        check("缓存识别接口未返回正文文案",
+              "\(RemoteChapterCache.isNonChapterBody("七猫服务器未返回本章正文：参数错误"))",
+              "true")
+        check("缓存识别章节接口错误码",
+              "\(RemoteChapterCache.isNonChapterBody("七猫服务器未返回本章正文：章节内容获取失败[17010104]"))",
+              "true")
+        check("缓存识别验签失败文案",
+              "\(RemoteChapterCache.isNonChapterBody("正文获取失败：验签失败"))",
               "true")
         check("缓存放行正常正文",
               "\(RemoteChapterCache.isNonChapterBody("乌坦城，萧家。\n望着测验魔石碑上面闪亮的四个大字，萧炎的脸上，满是平淡之色。"))",
@@ -7461,6 +8043,8 @@ struct UnitTests {
             check("urlEncode 空格转加号", m18dEvaluate("result = java.urlEncode('a b')")["value"] as? String ?? "nil", "a+b")
             check("base64 编码", m18dEvaluate("result = java.base64Encode('中文')")["value"] as? String ?? "nil", "5Lit5paH")
             check("base64 解码", m18dEvaluate("result = java.base64Decode('5Lit5paH')")["value"] as? String ?? "nil", "中文")
+            check("hex 编码", m18dEvaluate("result = java.hexEncodeToString('中文')")["value"] as? String ?? "nil", "e4b8ade69687")
+            check("hex 解码", m18dEvaluate("result = java.hexDecodeToString('e4b8ade69687')")["value"] as? String ?? "nil", "中文")
 
             let md5Empty = m18dEvaluate("result = java.md5Encode('')")["value"] as? String ?? "nil"
             check("MD5 空串", md5Empty, "d41d8cd98f00b204e9800998ecf8427e")
@@ -8800,6 +9384,7 @@ struct UnitTests {
                        url: String,
                        type: Int = 0,
                        search: [String: String] = [:],
+                       info: [String: String] = [:],
                        toc: [String: String] = [:],
                        content: [String: String] = [:]) -> BookSource {
             var dict: [String: Any] = [
@@ -8809,6 +9394,7 @@ struct UnitTests {
                 "enabled": true
             ]
             if !search.isEmpty { dict["ruleSearch"] = search }
+            if !info.isEmpty { dict["ruleBookInfo"] = info }
             if !toc.isEmpty { dict["ruleToc"] = toc }
             if !content.isEmpty { dict["ruleContent"] = content }
             let raw = (try? JSONSerialization.data(withJSONObject: dict)) ?? Data()
@@ -9038,6 +9624,30 @@ struct UnitTests {
               m23VarReloaded.bookVariable("k", for: "https://m23-var.example",
                                           bookKey: "https://m23-var.example/3") ?? "",
               "")
+        m23VarReloaded.setVariable("global", key: "token", for: "https://m23-var.example")
+        check("M23 scopedVariable 当前书优先",
+              m23VarReloaded.scopedVariable("k", for: "https://m23-var.example",
+                                            bookKey: "https://m23-var.example/1") ?? "",
+              "b1")
+        check("M23 scopedVariable 书籍键不回退到其他书",
+              m23VarReloaded.scopedVariable("k", for: "https://m23-var.example",
+                                            bookKey: "https://m23-var.example/3") ?? "",
+              "")
+        check("M23 scopedVariable 普通全局变量仍可回退",
+              m23VarReloaded.scopedVariable("token", for: "https://m23-var.example",
+                                            bookKey: "https://m23-var.example/3") ?? "",
+              "global")
+        m23VarReloaded.setScopedVariable("scoped", key: "bid",
+                                         for: "https://m23-var.example",
+                                         bookKey: "https://m23-var.example/1")
+        check("M23 scopedVariable 写入后本书记住",
+              m23VarReloaded.scopedVariable("bid", for: "https://m23-var.example",
+                                            bookKey: "https://m23-var.example/1") ?? "",
+              "scoped")
+        check("M23 scopedVariable 写入不串到另一书",
+              m23VarReloaded.scopedVariable("bid", for: "https://m23-var.example",
+                                            bookKey: "https://m23-var.example/2") ?? "",
+              "")
         m23VarReloaded.clear(for: "https://m23-var.example")
         check("M23 清理书源变量时同步清书籍变量",
               "\(m23VarReloaded.allBookVariables(for: "https://m23-var.example", bookKey: "https://m23-var.example/1").isEmpty)-\(m23VarReloaded.allBookVariables(for: "https://m23-var.example", bookKey: "https://m23-var.example/2").isEmpty)",
@@ -9046,6 +9656,55 @@ struct UnitTests {
               m23VarReloaded.variable("k", for: "https://m23-var.example") ?? "",
               "")
         try? FileManager.default.removeItem(at: m23VarDir)
+
+        let m23ScopedURL = "https://m23-scoped.example/\(UUID().uuidString)"
+        let m23ScopedSource = m23Source("作用域源", url: m23ScopedURL)
+        let m23ScopedCtxA = LegadoRuleContext(
+            source: m23ScopedSource,
+            baseURL: URL(string: m23ScopedURL),
+            book: ["bookUrl": "https://m23-scoped.example/book/A", "name": "书A"])
+        let m23ScopedCtxB = LegadoRuleContext(
+            source: m23ScopedSource,
+            baseURL: URL(string: m23ScopedURL),
+            book: ["bookUrl": "https://m23-scoped.example/book/B", "name": "书B"])
+        check("M23 java.put 写当前书籍",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.put('bid', 'A'); java.get('bid')",
+                result: "", context: m23ScopedCtxA).first ?? "",
+              "A")
+        check("M23 java.get 不读另一本书的值",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.get('bid')", result: "", context: m23ScopedCtxB).first ?? "",
+              "")
+        check("M23 java.put 第二本书独立",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.put('bid', 'B'); java.get('bid')",
+                result: "", context: m23ScopedCtxB).first ?? "",
+              "B")
+        check("M23 第一本书变量未被覆盖",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.get('bid')", result: "", context: m23ScopedCtxA).first ?? "",
+              "A")
+        _ = LegadoJavaScriptEngine.shared.evaluate(
+            "source.put('token', 'global-token')", result: "", context: m23ScopedCtxA)
+        check("M23 java.get 仍可读书源全局变量",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.get('token')", result: "", context: m23ScopedCtxB).first ?? "",
+              "global-token")
+        let m23ScopedDoc = HTMLDocument.parse("<h1>标题</h1>")
+        check("M23 @put 主规则正常",
+              LegadoRuleEngine.value(#"h1@text@put:{"bid":"@js:'PUT-A'"}"#,
+                                     in: m23ScopedDoc, context: m23ScopedCtxA),
+              "标题")
+        check("M23 @put 写当前书籍变量",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.get('bid')", result: "", context: m23ScopedCtxA).first ?? "",
+              "PUT-A")
+        check("M23 @put 不串到另一本书",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.get('bid')", result: "", context: m23ScopedCtxB).first ?? "",
+              "B")
+        BookSourceVariableStore.shared.clear(for: m23ScopedURL)
 
         print("M23 请求描述与网络工具")
         let m23Spec = LegadoRequestSpec.parse(
@@ -9089,6 +9748,16 @@ struct UnitTests {
         check("M23 header 合并不重复", "\(m23Merged.count)", "3")
         check("M23 header 合并保留 Cookie",
               BookSourceNetwork.headerValue("cookie", in: m23Merged) ?? "", "a=1")
+        let m23EmptyHeaders = BookSourceNetwork.mergeHeaders(
+            base: ["AUTHORIZATION": "", "qm-params": ""])
+        check("M23 空值请求头不被合并丢弃",
+              "\(m23EmptyHeaders["AUTHORIZATION"] == nil)-\(m23EmptyHeaders["qm-params"] == nil)",
+              "false-false")
+        let m23SanitizedEmpty = BookSourceHTTPHeaderPolicy.sanitizedForRequest(
+            ["AUTHORIZATION": "", "qm-params": ""])
+        check("M23 空值请求头进入 URLRequest",
+              "\(m23SanitizedEmpty["AUTHORIZATION"] == nil)-\(m23SanitizedEmpty["qm-params"] == nil)",
+              "false-false")
         check("M23 Content-Type 提取 charset",
               BookSourceNetwork.charsetFromContentType("text/html; charset=GBK") ?? "", "GBK")
         check("M23 meta charset 识别",
@@ -9119,6 +9788,65 @@ struct UnitTests {
         check("M23 data URL GBK 解码", m23DataGbk?.text ?? "", "中文")
         let m23DataBase64 = BookSourceNetwork.decodeDataURL("data:text/html;base64,PGh0bWw+PC9odG1sPg==")
         check("M23 data URL base64 解析", m23DataBase64?.text ?? "", "<html></html>")
+        check("M23 java.hexEncodeToString UTF-8",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.hexEncodeToString('中文')", result: "", context: m23Ctx).first ?? "",
+              "e4b8ade69687")
+        check("M23 java.hexDecodeToString UTF-8",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.hexDecodeToString('e4b8ade69687')", result: "", context: m23Ctx).first ?? "",
+              "中文")
+        check("M23 java.hexDecodeToByteArray",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.hexDecodeToByteArray('00ff7f').join(',')", result: "", context: m23Ctx).first ?? "",
+              "0,255,127")
+
+        let m23QmPayload = "17059185630001/225e6b3ab7af5a83d0814a34e5055ef4/0"
+        let m23QmDataURL = "data:;base64," + Data(m23QmPayload.utf8).base64EncodedString()
+        let m23QmResponse = try? await BookSourceNetwork.shared.fetch(
+            urlString: m23QmDataURL, responseType: "qm")
+        check("M23 data URL type 返回十六进制",
+              m23QmResponse?.text ?? "",
+              "31373035393138353633303030312f32323565366233616237616635613833643038313461333465353035356566342f30")
+        check("M23 七猫 data URL hex 正文规则",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "String(java.hexDecodeToString(result)).split('/').join('|')",
+                result: m23QmResponse?.text ?? "",
+                context: m23Ctx).first ?? "",
+              "17059185630001|225e6b3ab7af5a83d0814a34e5055ef4|0")
+
+        let m23QmPutSource = m23Source(
+            "七猫变量", url: "https://qm-put.example",
+            info: ["init": "data", "name": #"title@put:{"bid":"$.id"}"#])
+        let m23QmDetailJSON = #"{"data":{"id":"7788","title":"测试"}}"#
+        let m23QmDetailURL = "data:application/json;base64,"
+            + Data(m23QmDetailJSON.utf8).base64EncodedString()
+        let m23QmBook = RemoteBook(sourceID: m23QmPutSource.id, name: "旧书名",
+                                   author: "", kind: "", intro: "", coverURL: "",
+                                   bookURL: m23QmDetailURL, lastChapter: "")
+        let m23QmDetail = try? await BookSourceService.shared.bookInfo(
+            for: m23QmBook, source: m23QmPutSource)
+        check("M23 JSON 引号 @put 主规则", m23QmDetail?.name ?? "", "测试")
+        check("M23 JSON 引号 @put 写入变量",
+              BookSourceVariableStore.shared.variable("bid", for: m23QmPutSource.sourceURL) ?? "",
+              "7788")
+        check("M23 JSON 引号 @put 写入当前书籍变量",
+              BookSourceVariableStore.shared.bookVariable(
+                "bid", for: m23QmPutSource.sourceURL, bookKey: m23QmBook.bookURL) ?? "",
+              "7788")
+        let m23MissHTML = "<html><body><div>页面正文</div></body></html>"
+        let m23MissURL = "data:text/html;base64,"
+            + Data(m23MissHTML.utf8).base64EncodedString()
+        let m23MissSource = m23Source(
+            "正文选择器未命中", url: "https://m23-miss.example",
+            content: ["content": "div.missing@text"])
+        let m23MissBook = RemoteBook(sourceID: m23MissSource.id, name: "测试",
+                                     author: "", kind: "", intro: "", coverURL: "",
+                                     bookURL: m23MissURL, lastChapter: "")
+        let m23MissChapter = RemoteChapter(name: "第一章", url: m23MissURL)
+        let m23Miss = try? await BookSourceService.shared.content(
+            for: m23MissChapter, book: m23MissBook, source: m23MissSource)
+        check("M23 正文选择器未命中不返回整页", m23Miss?.text ?? "空", "空")
 
         check("M23 timeout 可重试", "\(BookSourceNetwork.shouldRetry(.timeout))", "true")
         check("M23 transport 可重试", "\(BookSourceNetwork.shouldRetry(.transport("x")))", "true")
@@ -9160,8 +9888,15 @@ struct UnitTests {
         check("M23 分页继承 headers 并展开", m23Inherited?.headers["X-Auth"] ?? "", "斗破")
         check("M23 分页继承 bodyJs", m23Inherited?.bodyJs ?? "", "clean(result)")
         check("M23 分页继承 retry", "\(m23Inherited?.retry ?? -1)", "2")
+        check("M23 分页继承 type", m23Inherited?.type ?? "", "json")
         check("M23 分页地址与 js 变换",
               m23Inherited?.url ?? "", "https://pager.example/api/page?p=2&s=1")
+
+        let m23QmBaseSpec = LegadoRequestSpec.parse(
+            "data:;base64,PGh0bWw+,{\"type\":\"qm\"}")
+        let m23QmPrepared = BookSourceService.shared.prepareRequest(
+            m23QmBaseSpec.url, source: m23PageSource, base: m23QmBaseSpec)
+        check("M23 data URL 请求继承 type", m23QmPrepared?.type ?? "", "qm")
 
         let m23PagerDoc = HTMLDocument.parse(#"<a class="next" href="chapter-2.html">下一页</a>"#)
         let m23PageCtx = LegadoRuleContext(source: m23PageSource, baseURL: m23PageBase, page: 2)
@@ -9382,6 +10117,480 @@ struct UnitTests {
         check("M23 搜索 bookUrl 取首个链接",
               m23SearchHits.first?.bookURL ?? "",
               "https://m23-search.example/book/1.html")
+
+        print("\n—— M23 网页动态页与简介兼容 ——")
+
+        check("M23 简介 br 转换行",
+              LegadoTextNormalizer.normalizeIntro("第一段<br>第二段"),
+              "第一段\n第二段")
+        check("M23 简介块标签保留换行",
+              LegadoTextNormalizer.normalizeIntro("<p>甲</p><div>乙<br>丙</div>"),
+              "甲\n乙\n丙")
+        check("M23 简介实体解码",
+              LegadoTextNormalizer.normalizeIntro("甲&nbsp;&amp;&nbsp;乙"),
+              "甲 & 乙")
+        check("M23 简介移除 &lrm; 方向标记",
+              LegadoTextNormalizer.normalizeIntro("<p>标签</p>\n&lrm;\n<p>正文</p>"),
+              "标签\n正文")
+        check("M23 简介清理转义后的 br 标签",
+              LegadoTextNormalizer.normalizeIntro("甲&lt;br&gt;乙"),
+              "甲\n乙")
+        check("M23 简介清理转义后的自闭合 br 标签",
+              LegadoTextNormalizer.normalizeIntro("甲&lt;BR /&gt;乙"),
+              "甲\n乙")
+        check("M23 简介实体解码后的 /n 转换行",
+              LegadoTextNormalizer.normalizeIntro("甲&sol;n乙"),
+              "甲\n乙")
+        check("M23 简介数字实体解码后的 /n 转换行",
+              LegadoTextNormalizer.normalizeIntro("甲&#47;n乙"),
+              "甲\n乙")
+        check("M23 简介不重复展开双重转义",
+              LegadoTextNormalizer.normalizeIntro("甲&amp;lt;br&amp;gt;乙"),
+              "甲&lt;br&gt;乙")
+        check("M23 简介字面量反斜杠换行",
+              LegadoTextNormalizer.normalizeIntro(#"甲\n乙"#),
+              "甲\n乙")
+        check("M23 简介错写 /n 转换行",
+              LegadoTextNormalizer.normalizeIntro("甲/n乙"),
+              "甲\n乙")
+        check("M23 简介英文 /n 转换行",
+              LegadoTextNormalizer.normalizeIntro("Hello/nWorld"),
+              "Hello\nWorld")
+        check("M23 简介 URL 中 /n 不误替换",
+              LegadoTextNormalizer.normalizeIntro(
+                "来源 https://example.com/news/123/none 结束"),
+              "来源 https://example.com/news/123/none 结束")
+        check("M23 简介绝对路径 /n 不误替换",
+              LegadoTextNormalizer.normalizeIntro("文件 /novel/123"),
+              "文件 /novel/123")
+        check("M23 简介清理零宽字符",
+              LegadoTextNormalizer.normalizeIntro("甲\u{200B}乙\u{FEFF}"),
+              "甲乙")
+        check("M23 简介识别空标签模板",
+              "\(LegadoTextNormalizer.isCompleteIntro("""
+              📕书 名：
+              ✏️作 者：
+              *创作字数：天
+              📜简 介：
+              """))",
+              "false")
+        check("M23 简介识别完整模板",
+              "\(LegadoTextNormalizer.isCompleteIntro("""
+              书名：示例
+              简介：主角踏上了漫长的旅途。
+              """))",
+              "true")
+
+        let lazyCoverHTML = """
+        <html><body>
+          <h1>懒加载封面书</h1>
+          <div class="book-cover">
+            <img src="https://img.example/placeholder.png"
+                 data-src="//img.example/real-cover.jpg">
+          </div>
+        </body></html>
+        """
+        let lazyCoverDetail = LegadoSemanticFallback.detail(
+            in: HTMLDocument.parse(lazyCoverHTML),
+            base: URL(string: "https://www.example.com/book/1")!)
+        check("M23 语义封面优先真实懒加载地址",
+              lazyCoverDetail?.coverURL ?? "",
+              "https://img.example/real-cover.jpg")
+
+        let metaIntroHTML = """
+        <html><head>
+          <meta property="og:description" content="来自结构化元数据的完整简介。">
+        </head><body><h1>元数据简介书</h1></body></html>
+        """
+        let metaIntroDetail = LegadoSemanticFallback.detail(
+            in: HTMLDocument.parse(metaIntroHTML),
+            base: URL(string: "https://www.example.com/book/2")!)
+        check("M23 简介从结构化元数据兜底",
+              metaIntroDetail?.intro ?? "",
+              "来自结构化元数据的完整简介。")
+
+        let qidianLikeHTML = """
+        <html><head>
+          <meta property="og:novel:book_name" content="长夜行舟">
+          <meta property="og:novel:author" content="示例作者">
+          <meta property="og:description" content="长夜行舟上的旅人穿过风雪，最终抵达群山之后的旧城。">
+        </head><body>
+          <img class="detail__header-cover__img"
+               src="https://imgservices.example/placeholder.png"
+               data-src="//bookcover.example/qdbimg/350/123456/180">
+          <div class="detail__summary__wrapper">
+            <div class="title">简介</div>
+            <p class="detail__summary__content">长夜行舟上的旅人穿过风雪，最终抵达群山之后的旧城。</p>
+          </div>
+        </body></html>
+        """
+        let qidianLikeURL = "data:text/html;base64,"
+            + Data(qidianLikeHTML.utf8).base64EncodedString()
+        let qidianLikeSource = m23Source(
+            "旧版详情选择器源", url: "https://legacy-detail.example",
+            info: [
+                "name": "[property=\"og:novel:book_name\"]@content",
+                "author": "[property=\"og:novel:author\"]@content",
+                "intro": """
+                &nbsp;&nbsp;
+                📕书 名：{{@@.book-info-top@id.bookName@text}}
+                ✏️作 者：{{@@.book-meta@.author@text##[作者:]*}}
+                *作品总数：{{@@class.work-number@em.1@text}}
+                *累计字数：{{@@class.write@em@text}}
+                📜简 介：
+                {{@@class.intro@text}}
+                {{@@id.book-intro-detail@html}}
+                """
+            ])
+        let qidianLikeBook = RemoteBook(
+            sourceID: qidianLikeSource.id,
+            name: "长夜行舟", author: "示例作者", kind: "", intro: "",
+            coverURL: "https://imgservices.example/placeholder.png",
+            bookURL: qidianLikeURL, lastChapter: "")
+        let qidianLikeDetail = try? await BookSourceService.shared.bookInfo(
+            for: qidianLikeBook, source: qidianLikeSource)
+        check("M23 空标签简介回退到页面正文",
+              qidianLikeDetail?.intro ?? "",
+              "长夜行舟上的旅人穿过风雪，最终抵达群山之后的旧城。")
+        check("M23 详情封面替换占位图",
+              qidianLikeDetail?.coverURL ?? "",
+              "https://bookcover.example/qdbimg/350/123456/180")
+
+        // 八零小说：`text.查看更多章节` 必须按「文本包含」匹配（页面实际是「查看更多章节>>」），
+        // 精确相等会让 tocUrl 求值失败，详情页没有章节列表就表现为「无法获取目录」。
+        let textSelectorHTML = """
+        <html><body>
+          <div class="book_more"><a href="/426/page-1.html">查看更多章节&gt;&gt;</a></div>
+          <p>作者：天蚕土豆</p>
+          <p>分类：<a href="/class1-1.html">异术超能</a></p>
+          <div class="listpage"><a href="/426/page-2.html">下一页</a></div>
+        </body></html>
+        """
+        let textSelectorDoc = HTMLDocument.parse(textSelectorHTML)
+        let textSelectorContext = LegadoRuleContext(
+            source: qidianLikeSource,
+            baseURL: URL(string: "https://www.example.com/426/"))
+        let moreHref = LegadoRuleEngine.firstValue("text.查看更多章节@href",
+                                                   in: textSelectorDoc,
+                                                   context: textSelectorContext)
+        check("M23 text.选择器按包含匹配", moreHref.hasSuffix("/426/page-1.html") ? "yes" : "no",
+              "yes")
+        check("M23 text.选择器匹配带值的作者",
+              LegadoRuleEngine.value("text.作者@text##作者：",
+                                     in: textSelectorDoc,
+                                     context: textSelectorContext),
+              "天蚕土豆")
+        check("M23 text.选择器匹配带子节点的分类",
+              LegadoRuleEngine.value("text.分类@text##分类：",
+                                     in: textSelectorDoc,
+                                     context: textSelectorContext),
+              "异术超能")
+
+        // 楠楠漫画：JS 直接拼未转义引号的 img 选项，解析器必须在配对花括号处收尾，
+        // 拆出纯图片地址并把 headers 留给图片加载器。
+        let optionImageHTML = #"""
+        <img src="https://img.example/a.jpg,{"headers":{"Referer":"https://site.example/"}}">
+        <img src="https://img.example/b.jpg,{'headers':{'Referer':'https://site.example/'}}">
+        """#
+        let optionRefs = ComicImageListExtractor.imageReferences(
+            fromRaw: optionImageHTML, baseURL: "https://site.example/ch/1")
+        check("M23 图片地址剥离 URL 选项并保留顺序",
+              optionRefs.map(\.url).joined(separator: "|"),
+              "https://img.example/a.jpg|https://img.example/b.jpg")
+        check("M23 图片 URL 选项中的请求头被保留",
+              optionRefs.first?.headers["Referer"] ?? "",
+              "https://site.example/")
+        check("M23 图片 URL 选项不混入图片地址",
+              optionRefs.contains(where: { $0.url.contains("{") }) ? "yes" : "no",
+              "no")
+
+        // 星星小说网：jsLib 是 JSON Map，且正文脚本会调用 jsLib 的 rateLimit。
+        let jsLibRaw = try! JSONSerialization.data(withJSONObject: [
+            "bookSourceName": "jsLib 映射源",
+            "bookSourceUrl": "https://jslib.example",
+            "jsLib": #"{"utils":"function helperFromLib(){ return 'ok'; }"}"#
+        ])
+        let jsLibSource = BookSource(id: UUID(), name: "jsLib 映射源", group: "",
+                                     sourceURL: "https://jslib.example", type: 0,
+                                     enabled: true, enabledExplore: false, exploreURL: "",
+                                     searchURL: "", header: "", comment: "", weight: 0,
+                                     lastUpdateTime: 0, importedAt: Date(),
+                                     collectionName: nil, rawJSON: jsLibRaw)
+        let jsLibContext = LegadoRuleContext(source: jsLibSource,
+                                             baseURL: URL(string: "https://jslib.example"))
+        let jsLibResult = LegadoJavaScriptEngine.shared.evaluate(
+            "rateLimit(2000); helperFromLib()", result: "", context: jsLibContext).first ?? ""
+        check("M23 jsLib JSON Map 与 rateLimit 兜底",
+              jsLibResult, "ok")
+
+        // 星星小说网正文规则：先取 #txt@html，再由 @js 调用 rateLimit 后返回 result。
+        let starHtml = """
+        <html><body><div id="txt"><p>第一章正文内容</p></div></body></html>
+        """
+        let starSource = m23Source(
+            "星星正文规则", url: "https://star.example",
+            content: ["content": """
+            #txt@html
+            @js:
+            ;for(var R=1;R;' '){(R<2||(result,R-=2,void 0))&&(R=2,rateLimit(2000));}
+            result;
+            """])
+        let starContext = LegadoRuleContext(
+            source: starSource, baseURL: URL(string: "https://star.example/book/1/"))
+        let starBody = LegadoRuleEngine.value(starSource.ruleDictionary("ruleContent")["content"] ?? "",
+                                              in: HTMLDocument.parse(starHtml),
+                                              context: starContext)
+        check("M23 正文规则在 rateLimit 下仍返回结果",
+              starBody.contains("第一章正文内容") ? "yes" : "no",
+              "yes")
+
+        check("M23 HTTPS 握手失败可回退同主机 HTTP",
+              BookSourceNetwork.httpFallbackURL(from: "https://www.example.com/search.php?key=1") ?? "",
+              "http://www.example.com/search.php?key=1")
+        check("M23 HTTP 地址不重复回退",
+              BookSourceNetwork.httpFallbackURL(from: "http://www.example.com/search.php") ?? "nil",
+              "nil")
+
+        var mergedLink = RemoteBookLink(
+            sourceID: qidianLikeSource.id,
+            sourceURL: qidianLikeSource.sourceURL,
+            sourceName: qidianLikeSource.name,
+            bookURL: qidianLikeBook.bookURL,
+            bookName: "搜索名",
+            author: "",
+            coverURL: "",
+            intro: "")
+        mergedLink.mergeMetadata(name: "详情书名",
+                                 author: "详情作者",
+                                 coverURL: "https://bookcover.example/qdbimg/350/123456/180",
+                                 intro: "详情页返回的完整简介。")
+        check("M23 入架链接合并详情元信息",
+              "\(mergedLink.bookName)|\(mergedLink.author)|\(mergedLink.coverURL)|\(mergedLink.intro)",
+              "详情书名|详情作者|https://bookcover.example/qdbimg/350/123456/180|详情页返回的完整简介。")
+        mergedLink.mergeMetadata(intro: "📜简 介：\n")
+        check("M23 残缺模板不覆盖已有完整简介",
+              mergedLink.intro,
+              "详情页返回的完整简介。")
+        mergedLink.mergeMetadata(name: "首页")
+        check("M23 导航文案不覆盖书架书名",
+              mergedLink.bookName,
+              "详情书名")
+
+        // 部分网站的旧书源仍用 `a.1@text` 取书名，实际命中页头「首页」。
+        // 规则的返回值虽然非空，仍应让语义标题兜底，不能把导航文案写进书架。
+        let navigationTitleHTML = """
+        <html><body>
+          <div class="back"><a href="javascript:history.go(-1);">返回</a></div>
+          <div class="back_r"><a href="/">首页</a></div>
+          <p><a href="/228223/"><h2>小故事大道理大全集</h2></a></p>
+        </body></html>
+        """
+        let navigationTitleURL = "data:text/html;base64,"
+            + Data(navigationTitleHTML.utf8).base64EncodedString()
+        let navigationTitleSource = m23Source(
+            "导航标题兼容源", url: "https://navigation-title.example",
+            info: ["name": "a.1@text"])
+        let navigationTitleBook = RemoteBook(
+            sourceID: navigationTitleSource.id,
+            name: "搜索书名", author: "", kind: "", intro: "", coverURL: "",
+            bookURL: navigationTitleURL, lastChapter: "")
+        let navigationTitleDetail = try? await BookSourceService.shared.bookInfo(
+            for: navigationTitleBook, source: navigationTitleSource)
+        check("M23 详情规则命中首页时回退语义书名",
+              navigationTitleDetail?.name ?? "",
+              "小故事大道理大全集")
+
+        let noHeadingHTML = """
+        <html><body>
+          <div class="back"><a href="/back">返回</a></div>
+          <div class="back_r"><a href="/">首页</a></div>
+        </body></html>
+        """
+        let noHeadingURL = "data:text/html;base64,"
+            + Data(noHeadingHTML.utf8).base64EncodedString()
+        let noHeadingBook = RemoteBook(
+            sourceID: navigationTitleSource.id,
+            name: "保留的搜索书名", author: "", kind: "", intro: "", coverURL: "",
+            bookURL: noHeadingURL, lastChapter: "")
+        let noHeadingDetail = try? await BookSourceService.shared.bookInfo(
+            for: noHeadingBook, source: navigationTitleSource)
+        check("M23 无标题节点时保留搜索书名",
+              noHeadingDetail?.name ?? "",
+              "保留的搜索书名")
+
+        let cfRequirement = BookSourceChallengeDetector.browserLoadRequirement(
+            statusCode: 403,
+            headers: ["cf-mitigated": "challenge"],
+            body: "")
+        check("M23 CF 响应要求网页验证", cfRequirement == .challenge ? "yes" : "no", "yes")
+        let probeBody = """
+        <html><head><script>
+        document.cookie = "buid=abc; path=/";
+        var s = document.createElement("script");
+        s.src = "/probe.js";
+        document.head.appendChild(s);
+        </script></head><body></body></html>
+        """
+        let probeRequirement = BookSourceChallengeDetector.browserLoadRequirement(
+            statusCode: 202, headers: [:], body: probeBody)
+        check("M23 空壳脚本探测页要求网页渲染",
+              probeRequirement == .javascriptProbe ? "yes" : "no",
+              "yes")
+        let normalBody = "<html><body><main>\(String(repeating: "正常正文内容", count: 30))"
+            + "<script>var cookieName = 'document.cookie';</script></main></body></html>"
+        let normalRequirement = BookSourceChallengeDetector.browserLoadRequirement(
+            statusCode: 200, headers: [:], body: normalBody)
+        check("M23 正常长页面不误判脚本探测",
+              normalRequirement == .none ? "yes" : "no",
+              "yes")
+        let renderedRequirement = BookSourceChallengeDetector.browserLoadRequirement(
+            statusCode: 200,
+            headers: [:],
+            html: normalBody,
+            title: "月票榜 - 起点中文网",
+            visibleText: String(repeating: "正常正文内容", count: 30),
+            url: "https://www.qidian.com/rank/yuepiao/")
+        check("M23 渲染后的正常页面不误判",
+              renderedRequirement == .none ? "yes" : "no",
+              "yes")
+        let renderedChallenge = BookSourceChallengeDetector.browserLoadRequirement(
+            statusCode: 200,
+            headers: [:],
+            html: "<html><body>Just a moment...</body></html>",
+            title: "Just a moment...",
+            visibleText: "Just a moment...",
+            url: "https://www.example.com/")
+        check("M23 渲染后仍停留验证页",
+              renderedChallenge == .challenge ? "yes" : "no",
+              "yes")
+
+        let cookieDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("m23-browser-cookie-\(UUID().uuidString)",
+                                    isDirectory: true)
+        let cookieStore = BookSourceCookieStore(directory: cookieDirectory)
+        let cookieNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let cookieSource = m23Source("跨域验证 Cookie 源", url: "https://101kanshu.com/")
+        cookieStore.store([
+            WebCookie(name: "cf_clearance", value: "ok", domain: "101kks.com",
+                      path: "/", expires: cookieNow.addingTimeInterval(3600),
+                      hostOnly: true),
+            WebCookie(name: "sid", value: "outside", domain: "101kks.com",
+                      path: "/", expires: cookieNow.addingTimeInterval(3600),
+                      hostOnly: true),
+            WebCookie(name: "__cf_bm", value: "expired", domain: "101kks.com",
+                      path: "/", expires: cookieNow.addingTimeInterval(-1),
+                      hostOnly: true),
+            WebCookie(name: "ads", value: "track", domain: "ads.example",
+                      path: "/", expires: cookieNow.addingTimeInterval(3600),
+                      hostOnly: true)
+        ], scope: cookieSource.sourceURL, now: cookieNow)
+        let browserSeed = WebContextCookieStore.browserSeed(
+            source: cookieSource, store: cookieStore, now: cookieNow)
+        check("M23 验证 Cookie 跨镜像域可注入",
+              browserSeed.map { "\($0.domain)|\($0.name)" }.sorted().joined(separator: ","),
+              "101kks.com|cf_clearance")
+        let requestSeed = WebContextCookieStore.seed(
+            for: URL(string: "https://101kanshu.com/book/1")!,
+            source: cookieSource, store: cookieStore, now: cookieNow)
+        check("M23 初始请求域可带出镜像域验证 Cookie",
+              requestSeed.map(\.name).joined(separator: ","),
+              "cf_clearance")
+        check("M23 镜像域普通 Cookie 不越界注入",
+              requestSeed.contains { $0.name == "sid" } ? "leaked" : "clean",
+              "clean")
+        try? FileManager.default.removeItem(at: cookieDirectory)
+
+        let javaSurface = """
+        [
+          typeof java.startBrowserAwait,
+          typeof java.webView,
+          typeof java.getWebViewUA,
+          typeof java.setContent,
+          typeof java.initUrl,
+          typeof java.refreshTocUrl,
+          typeof java.t2s,
+          typeof java.s2t
+        ].join("|");
+        """
+        check("M23 阅读 3.0 网页与简繁接口齐全",
+              LegadoJavaScriptEngine.shared.evaluate(javaSurface, result: "",
+                                                     context: m23Ctx).first ?? "",
+              "function|function|function|function|function|function|function|function")
+        check("M23 java.t2s 繁体转简体",
+              LegadoJavaScriptEngine.shared.evaluate("java.t2s('繁體中文')", result: "",
+                                                     context: m23Ctx).first ?? "",
+              "繁体中文")
+        check("M23 java.s2t 简体转繁体",
+              LegadoJavaScriptEngine.shared.evaluate("java.s2t('繁体中文')", result: "",
+                                                     context: m23Ctx).first ?? "",
+              "繁體中文")
+        let setContentResult = """
+        var before = result;
+        java.setContent("新内容");
+        before + "|" + result + "|" + src;
+        """
+        check("M23 java.setContent 更新 result/src",
+              LegadoJavaScriptEngine.shared.evaluate(setContentResult, result: "旧内容",
+                                                     context: m23Ctx).first ?? "",
+              "旧内容|新内容|新内容")
+        check("M23 网页兼容接口空参不报错",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "java.startBrowserAwait().body() + '|' + java.webView()",
+                result: "", context: m23Ctx).first ?? "error",
+              "|")
+
+        let initHTML = """
+        <html><head>
+          <meta property="book_name" content="繁體書名">
+          <meta property="author" content="繁體作者">
+          <meta property="description" content="第一段&lt;br&gt;第二段">
+        </head><body><p class="tag">仙俠</p></body></html>
+        """
+        let initURL = "data:text/html;base64,"
+            + Data(initHTML.utf8).base64EncodedString()
+        let initRule = """
+        <js>java.setContent(java.t2s(result))</js>
+        @put:{"n":"[property$=book_name]@content","a":"[property$=author]@content","o":"[property$=description]@content"}
+        @js:result;
+        """
+        let initSource = m23Source(
+            "初始化流水线源", url: "https://m23-init.example",
+            info: [
+                "init": initRule,
+                "name": "@get:{n}",
+                "author": "@get:{a}",
+                "intro": "@get:{o}",
+                "kind": ".tag@text"
+            ])
+        let initBook = RemoteBook(sourceID: initSource.id, name: "占位", author: "",
+                                  kind: "", intro: "", coverURL: "",
+                                  bookURL: initURL, lastChapter: "")
+        let initDetail = try? await BookSourceService.shared.bookInfo(
+            for: initBook, source: initSource)
+        check("M23 init 多段流水线写入变量",
+              "\(initDetail?.name ?? "")|\(initDetail?.author ?? "")",
+              "繁体书名|繁体作者")
+        check("M23 init 转换后的页面继续参与详情规则",
+              initDetail?.kind ?? "",
+              "仙侠")
+        check("M23 init 描述进入简介规整",
+              initDetail?.intro ?? "",
+              "第一段\n第二段")
+
+        let putOnlySource = m23Source(
+            "仅变量初始化源", url: "https://m23-put-init.example",
+            info: [
+                "init": #"@put:{"n":"[property$=book_name]@content"}"#,
+                "name": "@get:{n}"
+            ])
+        let putOnlyBook = RemoteBook(sourceID: putOnlySource.id, name: "占位", author: "",
+                                     kind: "", intro: "", coverURL: "",
+                                     bookURL: initURL, lastChapter: "")
+        let putOnlyDetail = try? await BookSourceService.shared.bookInfo(
+            for: putOnlyBook, source: putOnlySource)
+        check("M23 init 仅 @put 也能写入详情变量",
+              putOnlyDetail?.name ?? "",
+              "繁體書名")
 
         print("\n—— M24 书籍详情更换封面 ——")
 
@@ -10447,6 +11656,7 @@ struct UnitTests {
 
         await runM20Tests()
         await runM19NetTests()
+        await runM19SemanticFallbackTests()
         await runM18NetTests()
 
         print("\n结果：\(passed) 通过，\(failed) 失败")

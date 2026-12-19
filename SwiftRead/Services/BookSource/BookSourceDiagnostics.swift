@@ -168,7 +168,7 @@ final class BookSourceDiagnostics: ObservableObject {
         var books: [RemoteBook] = []
         // 分类的「全部 / 首页」项常常是空 URL，落到书源首页后没有列表节点。
         // 检测时按顺序最多试 3 个真实分类，避免把「首个分类是首页」误判成书源不可用。
-        let candidates = categories.filter { !$0.url.isEmpty }.prefix(3)
+        let candidates = categories.filter(\.isRequestable).prefix(3)
         if !candidates.isEmpty {
             var lastOutcome: Outcome<[RemoteBook]>?
             for category in candidates {

@@ -237,6 +237,15 @@ enum BookSourceHTTPFailureCategory: String, Codable, Sendable {
     case redirect
 }
 
+/// 普通 HTTP 请求返回后，是否需要再走一次真实网页渲染。
+enum BookSourceBrowserLoadRequirement: Equatable, Sendable {
+    case none
+    case challenge
+    case javascriptProbe
+
+    var needsBrowser: Bool { self != .none }
+}
+
 /// 403 的子归因。只有明确命中 Cloudflare 挑战特征时才归为 `.cloudflareChallenge`，
 /// 其余普通权限拒绝、登录失效、IP 限制和 WAF 拦截分别保留，不能一概当成 CF。
 enum BookSourceForbiddenReason: String, Codable, Sendable {
@@ -273,6 +282,57 @@ enum BookSourceChallengeDetector {
             .lowercased() ?? ""
         return server.contains("cloudflare")
             && (lower.contains("challenge-platform") || lower.contains("cloudflare"))
+    }
+
+    /// 判断一次 URLSession 响应是否只是验证页 / 浏览器探测页。
+    ///
+    /// 这里只依据响应特征，不识别站点域名，也不构造或伪造任何凭据。
+    static func browserLoadRequirement(statusCode: Int?,
+                                       headers: [String: String],
+                                       body: String) -> BookSourceBrowserLoadRequirement {
+        if hasExplicitChallenge(headers: headers, body: body) {
+            return .challenge
+        }
+        if isJavaScriptProbe(body) {
+            return .javascriptProbe
+        }
+        return .none
+    }
+
+    /// 渲染后再次检查最终页面：此时脚本已经执行，应优先看标题和可见正文，
+    /// 不能把正常页面里的安全脚本标签误认成仍在挑战中。
+    static func browserLoadRequirement(statusCode: Int?,
+                                       headers: [String: String],
+                                       html: String,
+                                       title: String?,
+                                       visibleText: String?,
+                                       url: String?) -> BookSourceBrowserLoadRequirement {
+        if SourceBrowserChallengeDetector.challengeState(
+            url: url, title: title, body: visibleText) != .none {
+            return .challenge
+        }
+        if isJavaScriptProbe(html) {
+            return .javascriptProbe
+        }
+        return .none
+    }
+
+    /// 空壳页面先由页面脚本设置 Cookie / 请求探测脚本，再跳转到真正内容。
+    /// 阅读规则拿到的只是空壳，必须交给 WebKit 执行页面自己的脚本。
+    static func isJavaScriptProbe(_ body: String) -> Bool {
+        guard !body.isEmpty, body.utf8.count <= 32_768 else { return false }
+        let lower = body.lowercased()
+        guard lower.contains("<script") else { return false }
+        let compact = lower.components(separatedBy: .whitespacesAndNewlines).joined()
+        let markers = [
+            "probe.js", "document.cookie", "location.reload",
+            "location.replace", "location.href=", "window.location=",
+            "onloadturnstilecallback"
+        ]
+        guard markers.contains(where: { compact.contains($0) }) else { return false }
+        let visible = HTMLDocument.parse(body).root.jsoupText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return visible.count <= 120
     }
 
     static func forbiddenReason(headers: [String: String], body: String) -> BookSourceForbiddenReason {
@@ -780,7 +840,8 @@ enum BookSourceNetworkErrorMapper {
         case .secureConnectionFailed, .serverCertificateUntrusted,
              .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
              .serverCertificateNotYetValid, .clientCertificateRejected,
-             .clientCertificateRequired:
+             .clientCertificateRequired,
+             .appTransportSecurityRequiresSecureConnection:
             return .tlsFailure(error.localizedDescription)
         case .httpTooManyRedirects, .redirectToNonExistentLocation:
             return .redirectFailed(error.localizedDescription)

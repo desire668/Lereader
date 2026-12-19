@@ -24,6 +24,7 @@ enum DetailCatalogLoader {
         }.value
         if let snapshot,
            snapshot.matches(link: link),
+           !snapshot.needsRequestSpecRecovery,
            !snapshot.entries.isEmpty {
             let chapters = snapshot.entries.map(\.remoteChapter)
             return DetailCatalogResult(entries: entries(from: chapters),

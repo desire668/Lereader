@@ -53,7 +53,9 @@ final class RemoteBookDocument: BookDocument {
         let snapshot = await Task.detached(priority: .userInitiated) {
             RemoteCatalogStore.load(bookID: bookID)
         }.value
-        if let snapshot, snapshot.matches(link: link) {
+        if let snapshot,
+           snapshot.matches(link: link),
+           !snapshot.needsRequestSpecRecovery {
             let chapters = snapshot.entries.map(\.remoteChapter)
             if !chapters.isEmpty {
                 return RemoteBookDocument(bookID: bookID,
@@ -107,11 +109,35 @@ final class RemoteBookDocument: BookDocument {
         if let cached = purifiedTextCache[chapterIndex] { return cached }
 
         let remote = remoteChapters[chapterIndex]
-        let cachedText = try await cache.text(for: remote, link: link)
+        var rawText = try await cache.text(for: remote, link: link)
+        var candidate = try await purifiedCandidate(rawText, remote: remote)
+
+        // 旧缓存可能把接口错误提示保存成 17 字短正文，质量闸门会拦住它。
+        // 首次命中这类缓存时删掉并重新请求一次；新结果仍不合格才展示真实失败，
+        // 不能继续把错误文案固化成缓存。
+        if candidate.quality.verdict == .fail && candidate.quality.characters < 200 {
+            await cache.invalidateText(for: remote, link: link)
+            rawText = try await cache.text(for: remote, link: link)
+            candidate = try await purifiedCandidate(rawText, remote: remote)
+            if candidate.quality.verdict == .fail && candidate.quality.characters < 200 {
+                await cache.invalidateText(for: remote, link: link)
+                throw RemoteReadError.lowQuality(score: candidate.quality.score,
+                                                 characters: candidate.quality.characters)
+            }
+        }
+
+        if purifiedTextCache.count > 20 { purifiedTextCache.removeAll() }
+        purifiedTextCache[chapterIndex] = candidate.text
+        return candidate.text
+    }
+
+    private func purifiedCandidate(_ rawText: String,
+                                   remote: RemoteChapter) async throws -> (text: String,
+                                                                           quality: ContentQuality) {
         // 旧版缓存的正文可能仍带着 `&emsp;` 这类未解码实体（修复前纯文本/JSON 路径
         // 不做实体解码）。检测到已知实体才单遍解码一次：新缓存已正确解码，零成本跳过；
         // 不清空旧缓存，靠读取时兜底保证显示正确。
-        let raw = HTMLEntity.containsKnownEntity(cachedText) ? HTMLEntity.decode(cachedText) : cachedText
+        let raw = HTMLEntity.containsKnownEntity(rawText) ? HTMLEntity.decode(rawText) : rawText
         // 净化在后台线程执行：规则引擎的耗时随正文规模与规则数量线性增长，
         // 绝不能阻塞主线程（content(of:) 本身在 MainActor 上）。
         // 传入的是磁盘缓存里的原始正文；净化结果不回写缓存，保证关掉净化后能还原。
@@ -130,13 +156,7 @@ final class RemoteBookDocument: BookDocument {
         let quality = ContentQuality.evaluate(text,
                                               chapterTitle: remote.name,
                                               bookTitle: displayTitle)
-        if quality.verdict == .fail && quality.characters < 200 {
-            throw RemoteReadError.lowQuality(score: quality.score, characters: quality.characters)
-        }
-
-        if purifiedTextCache.count > 20 { purifiedTextCache.removeAll() }
-        purifiedTextCache[chapterIndex] = text
-        return text
+        return (text, quality)
     }
 
     func setTextPurifier(_ purifier: ((String) -> String)?) {

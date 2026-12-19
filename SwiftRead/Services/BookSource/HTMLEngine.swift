@@ -365,6 +365,9 @@ final class HTMLDocument {
         while normalized.lowercased().hasPrefix("@css:") {
             normalized = String(normalized.dropFirst(5))
         }
+        if XPathEngine.isXPath(normalized) {
+            return XPathEngine.evaluate(normalized, in: root)
+        }
         let steps = normalized.split(separator: "@", omittingEmptySubsequences: false).map(String.init)
         for rawStep in steps {
             let step = rawStep.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -412,11 +415,19 @@ final class HTMLDocument {
             return nodes.flatMap { $0.children.filter { !$0.isText } }
                 .filter { seen.insert(ObjectIdentifier($0)).inserted }
         }
-        // `text.下一章`：按文本内容定位元素（阅读 3.0 的文本选择器）
+        // `text.下一章`：按自身文本内容定位元素（阅读 3.0 的文本选择器）。
+        // 规则文档写的是「文本内容的一部分」：真实页面常见 `查看更多章节>>`、
+        // `作者：天蚕土豆`，精确相等会把整条规则判成未命中。
         if normalizedStep.hasPrefix("text.") {
             let target = String(normalizedStep.dropFirst(5))
-            let pool = nodes.flatMap { $0.descendants() }
-            return pool.filter { $0.ownTextForSelector == target }
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty else { return [] }
+            var pool = nodes.flatMap { $0.descendants() }
+            if includeSelf { pool = nodes + pool }
+            return pool.filter { node in
+                let own = node.ownTextForSelector
+                return !own.isEmpty && own.localizedCaseInsensitiveContains(target)
+            }
         }
 
         var selector = normalizedStep
