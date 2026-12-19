@@ -3078,7 +3078,6 @@ struct UnitTests {
                     key: String,
                     index: Int = 0,
                     offset: Int = 0,
-                    force: Bool = false,
                     verify: Bool = true,
                     length: Int? = nil,
                     lengthFailure: Bool = false,
@@ -3090,7 +3089,6 @@ struct UnitTests {
                 chapterKey: key,
                 storedIndex: index,
                 offset: offset,
-                force: force,
                 baselineRoot: m17Root,
                 verifyOffset: verify,
                 tocFetcher: { _ in
@@ -3284,8 +3282,9 @@ struct UnitTests {
             check("标题变化：计入改名", "\(plan.diff?.renamed.count ?? -1)", "1")
             check("标题变化：不算增删",
                   "\((plan.diff?.added.count ?? 0) + (plan.diff?.removed.count ?? 0))", "0")
-            check("标题变化：进度按标题规范化匹配", plan.progress.match.kind.rawValue, "normalized")
+            check("标题变化：按章节地址匹配", plan.progress.match.kind.rawValue, "exact")
             check("标题变化：偏移保留", "\(plan.progress.newOffset)", "88")
+            check("标题变化：采用新名称", plan.chapters[1].name, "第2章 承（修订）")
         } catch {
             check("标题变化：不应报错", "\(error)", "成功")
         }
@@ -3312,6 +3311,31 @@ struct UnitTests {
             check("顺序调整：进度跟随章节", "\(plan.progress.newIndex ?? -1)", "2")
         } catch {
             check("顺序调整：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let old = (1...5).map { cat("第\($0)章", "https://m.example/\($0)") }
+            saveBase(old)
+            let inserted = [cat("第0章 上", "https://m.example/0a"),
+                            cat("第0章 下", "https://m.example/0b")] + old
+            let plan = try await planOf(inserted, key: old[2].id, index: 2, offset: 321)
+            check("中间章节刷新：索引跟随", "\(plan.progress.newIndex ?? -1)", "4")
+            check("中间章节刷新：偏移保留", "\(plan.progress.newOffset)", "321")
+            check("中间章节刷新：策略保留", plan.progress.policy.rawValue, "preserved")
+            check("中间章节刷新：可直接提交", "\(plan.canCommit)", "true")
+        } catch {
+            check("中间章节刷新：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let mapping = RemoteCatalogChapterMappingService.map(
+                oldEntries: baseChapters.map(RemoteCatalogEntry.init),
+                newChapters: [baseChapters[2], baseChapters[0], baseChapters[1]]
+            )
+            check("章节映射：旧首章映射到新索引 1",
+                  "\(mapping.newIndex(forOldIndex: 0) ?? -1)", "1")
+            check("章节映射：旧末章映射到新索引 0",
+                  "\(mapping.newIndex(forOldIndex: 2) ?? -1)", "0")
         }
 
         do {
@@ -3372,22 +3396,47 @@ struct UnitTests {
             let ambiguous = [cat("第5章 试炼", "https://e.example/5a"),
                              cat("第5章 试炼", "https://e.example/5b")]
             let plan = try await planOf(ambiguous, key: "https://e.example/2#第2章 试炼", index: 1)
-            check("歧义：匹配类型", plan.progress.match.kind.rawValue, "ambiguous")
-            check("歧义：不给新索引", "\(plan.progress.newIndex == nil)", "true")
-            check("歧义：要求用户选择", plan.progress.policy.rawValue, "needsChoice")
-            check("歧义：给出候选", "\(plan.progress.candidates.count)", "2")
-            check("歧义：不能直接提交", "\(plan.canCommit)", "false")
+            check("同名多候选：按顺序匹配", "\(plan.progress.newIndex ?? -1)", "0")
+            check("同名多候选：直接保留进度", plan.progress.policy.rawValue, "preserved")
+            check("同名多候选：可直接提交", "\(plan.canCommit)", "true")
         } catch {
-            check("歧义：不应报错", "\(error)", "成功")
+            check("同名多候选：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let old = [cat("第1话", "https://comic.example/1"),
+                       cat("第2话", "https://comic.example/2")]
+            saveBase(old)
+            let new = [cat("第1话", "https://comic.example/1-v2"),
+                       cat("第2话", "https://comic.example/2-v2"),
+                       cat("第2话", "https://comic.example/2-extra")]
+            let plan = try await planOf(new, key: old[1].id, index: 1, offset: 0)
+            check("漫画同名章：按顺序取第一个候选",
+                  "\(plan.progress.newIndex ?? -1)", "1")
+            check("漫画同名章：可直接提交", "\(plan.canCommit)", "true")
+            check("漫画同名章：保留全部新章", "\(plan.newCount)", "3")
+        } catch {
+            check("漫画同名章：不应报错", "\(error)", "成功")
         }
 
         do {
             saveBase([cat("第1章 孤章", "https://f.example/1")])
             let plan = try await planOf([cat("第9章 无关", "https://f.example/9")],
                                         key: "https://f.example/1#第1章 孤章", index: 0)
-            check("未匹配且无邻章：交给用户", plan.progress.policy.rawValue, "needsChoice")
+            check("未匹配且无邻章：保留旧进度", plan.progress.policy.rawValue, "keptOld")
             check("未匹配：不跳第一章", "\(plan.progress.newIndex == nil)", "true")
-            check("未匹配：不能直接提交", "\(plan.canCommit)", "false")
+            check("未匹配：仍可直接更新目录", "\(plan.canCommit)", "true")
+            let fake = FakeSwitchBook(chapterKey: "https://f.example/1#第1章 孤章",
+                                      chapterCount: 1,
+                                      lastReadChapter: 0,
+                                      offset: 42,
+                                      page: 2,
+                                      progress: 0.4)
+            _ = RemoteCatalogCommit.apply(plan, to: fake)
+            check("未匹配：保留原章节键", fake.remoteChapterKey,
+                  "https://f.example/1#第1章 孤章")
+            check("未匹配：保留原偏移", "\(fake.lastReadCharOffset)", "42")
+            check("未匹配：保留原页码", "\(fake.lastReadPage)", "2")
         } catch {
             check("未匹配：不应报错", "\(error)", "成功")
         }
@@ -3401,7 +3450,7 @@ struct UnitTests {
             check("模糊匹配：类型", plan.progress.match.kind.rawValue, "fuzzy")
             check("模糊匹配：从章首开始", "\(plan.progress.newOffset)", "0")
             check("模糊匹配：策略为归零", plan.progress.policy.rawValue, "dropped")
-            check("模糊匹配：仍可提交（需确认）", "\(plan.canCommit)", "true")
+            check("模糊匹配：可直接提交", "\(plan.canCommit)", "true")
         } catch {
             check("模糊匹配：不应报错", "\(error)", "成功")
         }
@@ -3441,6 +3490,9 @@ struct UnitTests {
             check("空目录被拒绝", "没有报错", "应报错")
         } catch {
             checkContains("空目录给出原因", error.localizedDescription, "没有取到目录")
+            check("空目录不覆盖旧基线",
+                  "\(RemoteCatalogStore.load(bookID: m17BookID, root: m17Root)?.count ?? -1)",
+                  "1")
         }
 
         do {
@@ -3464,18 +3516,14 @@ struct UnitTests {
         do {
             saveBase(shrinkBase)
             _ = try await planOf(shrinkNew, key: "https://h.example/1#第1章 内1")
-            check("章数腰斩需确认", "没有报错", "应报错")
+            check("章数异常减少被拒绝", "没有报错", "应报错")
         } catch {
-            check("章数腰斩可强制继续",
-                  "\((error as? RemoteCatalogRefreshError)?.isForceable ?? false)", "true")
-            checkContains("章数腰斩给出原因", error.localizedDescription, "少了超过一半")
-        }
-        do {
-            let forced = try await planOf(shrinkNew, key: "https://h.example/1#第1章 内1", force: true)
-            check("确认后继续刷新", "\(forced.newCount)", "5")
-            check("确认后仍保留进度", "\(forced.progress.newIndex ?? -1)", "0")
-        } catch {
-            check("确认后不应报错", "\(error)", "成功")
+            check("章数异常减少不要求确认",
+                  "\((error as? RemoteCatalogRefreshError)?.errorDescription?.contains("已保留原目录") ?? false)",
+                  "true")
+            check("异常目录不覆盖旧基线",
+                  "\(RemoteCatalogStore.load(bookID: m17BookID, root: m17Root)?.count ?? -1)",
+                  "20")
         }
 
         do {
@@ -3483,6 +3531,9 @@ struct UnitTests {
             check("请求失败被上报", "没有报错", "应报错")
         } catch {
             checkContains("请求失败给出原因", error.localizedDescription, "获取目录失败")
+            check("请求失败不覆盖旧基线",
+                  "\(RemoteCatalogStore.load(bookID: m17BookID, root: m17Root)?.count ?? -1)",
+                  "20")
         }
 
         do {
@@ -3546,31 +3597,39 @@ struct UnitTests {
 
         do {
             let plan = try await planOf(addedChapters, key: baseChapters[1].id, index: 1, offset: 60)
-            let kept = RemoteCatalogRefreshService.keepingOldProgress(plan)
-            let fake = FakeSwitchBook(chapterKey: "old-key",
+            let fake = FakeSwitchBook(chapterKey: baseChapters[1].id,
                                       chapterCount: 3,
                                       lastReadChapter: 1,
-                                      offset: 200,
+                                      offset: 60,
                                       page: 3,
-                                      progress: 0.5)
-            _ = RemoteCatalogCommit.apply(kept, to: fake)
-            check("保留旧进度：章节键不变", fake.remoteChapterKey, "old-key")
-            check("保留旧进度：偏移不变", "\(fake.lastReadCharOffset)", "200")
-            check("保留旧进度：页码不变", "\(fake.lastReadPage)", "3")
-            check("保留旧进度：章数仍更新", "\(fake.remoteChapterCount)", "4")
-            check("保留旧进度：可提交", "\(kept.canCommit)", "true")
+                                      progress: 0.3)
+            _ = RemoteCatalogCommit.apply(plan, to: fake)
+            check("新增章节：直接提交新章数", "\(fake.remoteChapterCount)", "4")
+            check("新增章节：进度索引不变", "\(fake.lastReadChapter)", "1")
+            check("新增章节：章节键不变", fake.remoteChapterKey, baseChapters[1].id)
+            check("新增章节：偏移不变", "\(fake.lastReadCharOffset)", "60")
         } catch {
-            check("保留旧进度：不应报错", "\(error)", "成功")
+            check("新增章节：不应报错", "\(error)", "成功")
         }
 
         do {
-            let plan = try await planOf(baseChapters, key: baseChapters[1].id, index: 1)
-            let manual = RemoteCatalogRefreshService.applyingManualSelection(plan, index: 2, reason: "手动选章")
-            check("手动选章：采用该章", "\(manual.progress.newIndex ?? -1)", "2")
-            check("手动选章：不伪装成 exact", manual.progress.match.kind.rawValue, "manual")
-            check("手动选章：从章首开始", "\(manual.progress.newOffset)", "0")
+            let reordered = [baseChapters[0], baseChapters[2], baseChapters[1]]
+            let plan = try await planOf(reordered,
+                                        key: baseChapters[1].id,
+                                        index: 1,
+                                        offset: 66)
+            let fake = FakeSwitchBook(chapterKey: baseChapters[1].id,
+                                      chapterCount: 3,
+                                      lastReadChapter: 1,
+                                      offset: 66,
+                                      page: 2,
+                                      progress: 0.3)
+            _ = RemoteCatalogCommit.apply(plan, to: fake)
+            check("顺序变化：按 URL 跟随章节", "\(fake.lastReadChapter)", "2")
+            check("顺序变化：章节键保持", fake.remoteChapterKey, baseChapters[1].id)
+            check("顺序变化：偏移保持", "\(fake.lastReadCharOffset)", "66")
         } catch {
-            check("手动选章：不应报错", "\(error)", "成功")
+            check("顺序变化：不应报错", "\(error)", "成功")
         }
 
         print("M17 缓存剪枝")
@@ -7556,6 +7615,28 @@ struct UnitTests {
             check("小说目录分页结果", m18cNames(novel.chapters), "1,2")
             check("漫画目录分页结果与小说一致", m18cNames(comic.chapters), m18cNames(novel.chapters))
             check("分页终止状态一致", comic.report.stop.rawValue, novel.report.stop.rawValue)
+            let comicLink = RemoteBookLink(sourceID: comicSource.id,
+                                           sourceURL: comicSource.sourceURL,
+                                           sourceName: comicSource.name,
+                                           bookURL: "https://toc.example/comic/1",
+                                           bookName: "漫画目录")
+            let oldComic = [RemoteChapter(name: "1", url: "https://toc.example/c/1")]
+            if let comicPlan = try? RemoteCatalogRefreshService.makePlan(
+                bookID: UUID(),
+                link: comicLink,
+                previousEntries: oldComic.map(RemoteCatalogEntry.init),
+                newChapters: comic.chapters,
+                chapterKey: oldComic[0].id,
+                storedIndex: 0,
+                offset: 0
+            ) {
+                check("分页漫画目录直接生成更新计划", "\(comicPlan.newCount)", "2")
+                check("分页漫画目录可直接提交", "\(comicPlan.canCommit)", "true")
+                check("分页漫画目录保留当前章",
+                      "\(comicPlan.progress.newIndex ?? -1)", "0")
+            } else {
+                check("分页漫画目录直接生成更新计划", "失败", "成功")
+            }
         }
 
 

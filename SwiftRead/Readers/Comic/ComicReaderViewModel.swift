@@ -412,36 +412,51 @@ final class ComicReaderViewModel: ObservableObject {
         await loadChapter(at: currentChapter, restoreImageIndex: currentImage)
     }
 
-    /// 刷新目录：重新读站点详情，章节列表变化时尽量保住当前章节。
+    /// 刷新目录：重新读站点详情，成功校验后直接替换目录，不要求用户确认差异。
     ///
-    /// 与小说链路一致：不静默替换章节索引，而是按稳定键找回当前章；
-    /// 找不到就停在同序号位置，并把目录快照更新掉，供下次打开使用。
-    func refreshCatalog() async {
+    /// 与小说链路共用 `RemoteCatalogRefreshService.makePlan`：优先按 URL/稳定 ID，
+    /// 其次按标题和顺序迁移当前章节；无法匹配时保留旧位置，不重置到第一章。
+    @discardableResult
+    func refreshCatalog() async -> Bool {
         isLoadingCatalog = true
         defer { isLoadingCatalog = false }
         let previousKey = chapters.indices.contains(currentChapter) ? chapters[currentChapter].id : ""
         let previousIndex = currentChapter
+        let previousImage = currentImage
         do {
             let detail = try await service.detail(for: link.remoteBook, source: source)
-            guard !detail.chapters.isEmpty else {
-                errorMessage = "刷新后目录为空，已保留原目录。"
-                return
+            let previousEntries = chapters.isEmpty ? nil : chapters.map(RemoteCatalogEntry.init)
+            let plan = try RemoteCatalogRefreshService.makePlan(
+                bookID: book.id,
+                link: link,
+                previousEntries: previousEntries,
+                newChapters: detail.chapters,
+                chapterKey: previousKey,
+                storedIndex: previousIndex,
+                offset: 0
+            )
+            let newBaseline = RemoteCatalogSnapshot(link: link, chapters: detail.chapters)
+            guard RemoteCatalogStore.save(newBaseline, bookID: book.id) else {
+                errorMessage = "保存新目录失败，已保留原目录。"
+                return false
             }
             chapters = detail.chapters
-            // 用户主动刷新 = 明确确认：这里用 save 覆盖基线，而不是 recordIfAbsent。
-            RemoteCatalogStore.save(RemoteCatalogSnapshot(link: link, chapters: detail.chapters),
-                                    bookID: book.id)
-            // 按稳定键找回原章节，找不到就退回同序号。
             let target: Int
-            if !previousKey.isEmpty,
-               let matched = chapters.firstIndex(where: { $0.id == previousKey }) {
+            if let matched = plan.progress.newIndex, chapters.indices.contains(matched) {
                 target = matched
             } else {
                 target = min(previousIndex, chapters.count - 1)
             }
-            await loadChapter(at: target, restoreImageIndex: 0)
+            let restoreImage = plan.progress.policy == .preserved ? previousImage : 0
+            await loadChapter(at: target, restoreImageIndex: restoreImage)
+            return true
+        } catch let error as RemoteCatalogRefreshError {
+            errorMessage = error.errorDescription ?? "刷新目录失败，已保留原目录。"
+            return false
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = (error as? LocalizedError)?.errorDescription
+                ?? "刷新目录失败，已保留原目录。"
+            return false
         }
     }
 

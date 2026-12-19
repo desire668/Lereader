@@ -33,7 +33,6 @@ struct LibraryView: View {
     @State private var contextMenuBookID: UUID?
     /// 详情页展示请求。每次打开都生成新令牌，避免 Sheet 复用上次书籍内容。
     @State private var detailRoute: BookDetailRoute?
-    @State private var refreshCatalogBook: Book?
 
     private var visibleBooks: [Book] { vm.visibleBooks(from: books) }
 
@@ -408,6 +407,28 @@ struct LibraryView: View {
         }
     }
 
+    /// 单本刷新：不打开对比页，成功后直接提交并刷新书架章节信息。
+    private func refreshRemoteCatalog(_ book: Book) async {
+        do {
+            let outcome = try await RemoteCatalogRefreshCoordinator.refresh(
+                book: book,
+                context: context
+            )
+            chapterInfoStore.reload(for: book)
+            vm.alertTitle = "目录已更新"
+            vm.alertMessage = "共 \(outcome.commit.chapterCount) 章"
+        } catch let error as RemoteCatalogRefreshError {
+            if case .cancelled = error { return }
+            vm.alertTitle = "刷新目录失败"
+            vm.alertMessage = error.errorDescription ?? "刷新失败"
+        } catch is CancellationError {
+            return
+        } catch {
+            vm.alertTitle = "刷新目录失败"
+            vm.alertMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
     /// 管理模式下的圆形选择框：选中为强调色实心 + 白色勾选，未选中为中性描边。
     private func selectionBadge(_ selected: Bool) -> some View {
         ZStack {
@@ -473,7 +494,7 @@ struct LibraryView: View {
                 // 只有远程书籍能换源；TXT / EPUB 没有来源可换。
                 Button {
                     guard let target = currentBook(contextMenuBookID ?? bookID) else { return }
-                    refreshCatalogBook = target
+                    Task { await refreshRemoteCatalog(target) }
                 } label: {
                     Label("刷新目录", systemImage: "arrow.clockwise")
                 }

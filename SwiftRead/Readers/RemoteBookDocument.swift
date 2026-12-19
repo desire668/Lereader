@@ -48,7 +48,7 @@ final class RemoteBookDocument: BookDocument {
         // 优先用本地目录快照打开。正文有 RemoteChapterCache、分页有 ChapterLayoutStore，
         // 之前每次打开仍要卡在实时取目录这一步，等一次网络往返才能见到正文；
         // 改为快照命中时全程零网络，再次打开直接显示正文（断网也能读）。
-        // 目录是否过期交给显式的「刷新目录」流程（带差异确认与进度迁移）：
+        // 目录是否过期交给显式的「刷新目录」流程（直接更新并迁移进度）：
         // 静默热替换章节索引会破坏阅读进度，这里不做。
         let snapshot = await Task.detached(priority: .userInitiated) {
             RemoteCatalogStore.load(bookID: bookID)
@@ -72,7 +72,7 @@ final class RemoteBookDocument: BookDocument {
             let reason = detail.tocIssue?.label ?? "目录为空"
             throw BookDocumentError.corruptedFile("没有取到目录：\(reason)")
         }
-        // 顺手记一份目录基线：刷新目录时要靠它算差异、迁移进度。
+        // 顺手记一份目录基线：刷新目录时要靠它迁移进度、同步关联记录。
         // 只在还没有基线时写入——每次打开都覆盖会把「站点新增了哪些章」这条信息吞掉。
         let chapters = detail.chapters
         Task.detached(priority: .utility) {

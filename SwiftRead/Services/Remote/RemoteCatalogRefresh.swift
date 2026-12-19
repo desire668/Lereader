@@ -9,7 +9,7 @@ enum RemoteCatalogRefreshError: LocalizedError {
     case tocEmpty(String)
     case tocIncomplete(String)
     case suspectedIncomplete(previous: Int, current: Int)
-    case needsChapterChoice
+    case alreadyRefreshing
     case saveFailed(String)
     case cancelled
 
@@ -24,20 +24,14 @@ enum RemoteCatalogRefreshError: LocalizedError {
         case .tocIncomplete(let reason):
             return "目录不完整：\(reason)"
         case .suspectedIncomplete(let previous, let current):
-            return "新目录只有 \(current) 章，比原来的 \(previous) 章少了超过一半，可能是站点返回了残缺目录。确认无误后可继续。"
-        case .needsChapterChoice:
-            return "原阅读章节无法自动定位，请手动选择章节后再更新目录。"
+            return "新目录只有 \(current) 章，比原来的 \(previous) 章少了超过一半，疑似不完整，已保留原目录。"
+        case .alreadyRefreshing:
+            return "这本书正在刷新目录，请稍候。"
         case .saveFailed(let reason):
             return "保存新目录失败：\(reason)"
         case .cancelled:
             return "目录刷新已取消。"
         }
-    }
-
-    /// 用户可以显式确认后继续的错误。
-    var isForceable: Bool {
-        if case .suspectedIncomplete = self { return true }
-        return false
     }
 }
 
@@ -72,13 +66,12 @@ enum RemoteCatalogValidator {
             throw RemoteCatalogRefreshError.tocIncomplete("有 \(duplicated) 个章节标识重复，无法区分")
         }
 
-        var result = RemoteCatalogValidation()
         if previousCount >= incompleteThreshold,
            chapters.count * 2 < previousCount {
-            result.suspectedIncomplete = true
-            result.warnings.append("章数由 \(previousCount) 变为 \(chapters.count)，疑似目录不完整")
+            throw RemoteCatalogRefreshError.suspectedIncomplete(previous: previousCount,
+                                                                current: chapters.count)
         }
-        return result
+        return RemoteCatalogValidation()
     }
 }
 
@@ -94,9 +87,7 @@ enum ProgressMigrationPolicy: String, Sendable {
     case locatedAtPrevious
     /// 原章节已删除，定位到原下一章开头。
     case locatedAtNext
-    /// 无法自动定位，必须由用户选章。
-    case needsChoice
-    /// 用户明确选择保留旧进度（只更新目录基线，不动进度字段）。
+    /// 无法可靠匹配时保留旧进度（只更新目录基线，不动进度字段）。
     case keptOld
 
     var label: String {
@@ -105,9 +96,101 @@ enum ProgressMigrationPolicy: String, Sendable {
         case .dropped: return "定位到章节开头"
         case .locatedAtPrevious: return "已定位到原上一章"
         case .locatedAtNext: return "已定位到原下一章"
-        case .needsChoice: return "需要手动选择章节"
         case .keptOld: return "保留旧进度"
         }
+    }
+}
+
+/// 旧目录到新目录的章节位置映射。
+///
+/// 映射不依赖网络和 UI：提交阶段用它同步当前进度、阅读记录、书签和划线索引。
+struct RemoteCatalogChapterMapping: Sendable {
+    var oldToNew: [Int: Int]
+
+    func newIndex(forOldIndex index: Int) -> Int? {
+        oldToNew[index]
+    }
+}
+
+/// 新旧目录的章节对应关系。
+///
+/// 匹配优先级：稳定 ID → URL/请求参数 → URL → 规范化标题。标题有重复时，
+/// 按章节顺序选择最接近的目标位置，避免同名章节全部落到第一条。
+enum RemoteCatalogChapterMappingService {
+    static func map(oldEntries: [RemoteCatalogEntry],
+                    newChapters: [RemoteChapter]) -> RemoteCatalogChapterMapping {
+        let newEntries = newChapters.map(RemoteCatalogEntry.init)
+        var oldToNew: [Int: Int] = [:]
+        var usedNew = Set<Int>()
+
+        func pick(_ candidates: [Int], oldIndex: Int) -> Int? {
+            guard !candidates.isEmpty else { return nil }
+            let oldCount = oldEntries.count
+            let newCount = newEntries.count
+            let expected = oldCount > 1 && newCount > 1
+                ? Double(oldIndex) * Double(newCount - 1) / Double(oldCount - 1)
+                : 0
+            return candidates.min { lhs, rhs in
+                let lhsDistance = abs(Double(lhs) - expected)
+                let rhsDistance = abs(Double(rhs) - expected)
+                if lhsDistance == rhsDistance { return lhs < rhs }
+                return lhsDistance < rhsDistance
+            }
+        }
+
+        func pair(_ oldIndices: [Int], candidates: (Int) -> [Int]) {
+            for oldIndex in oldIndices where oldToNew[oldIndex] == nil {
+                let available = candidates(oldIndex).filter { !usedNew.contains($0) }
+                guard let newIndex = pick(available, oldIndex: oldIndex) else { continue }
+                oldToNew[oldIndex] = newIndex
+                usedNew.insert(newIndex)
+            }
+        }
+
+        let allOld = Array(oldEntries.indices)
+        pair(allOld) { oldIndex in
+            newEntries.indices.filter { newEntries[$0].id == oldEntries[oldIndex].id }
+        }
+        pair(allOld) { oldIndex in
+            let anchor = oldEntries[oldIndex].anchor
+            guard !anchor.isEmpty else { return [] }
+            return newEntries.indices.filter { newEntries[$0].anchor == anchor }
+        }
+        pair(allOld) { oldIndex in
+            let url = oldEntries[oldIndex].url
+            guard !url.isEmpty else { return [] }
+            return newEntries.indices.filter { newEntries[$0].url == url }
+        }
+
+        let oldGroups = Dictionary(grouping: allOld.filter { oldToNew[$0] == nil }) {
+            titleKey(oldEntries[$0].name)
+        }.filter { !$0.key.isEmpty }
+        let newGroups = Dictionary(grouping: Array(newEntries.indices)) {
+            titleKey(newEntries[$0].name)
+        }
+        for (key, oldIndices) in oldGroups.sorted(by: {
+            ($0.value.first ?? 0) < ($1.value.first ?? 0)
+        }) {
+            let available = (newGroups[key] ?? [])
+                .filter { !usedNew.contains($0) }
+                .sorted()
+            let unmapped = oldIndices.sorted().filter { oldToNew[$0] == nil }
+            for (oldIndex, newIndex) in zip(unmapped, available) {
+                oldToNew[oldIndex] = newIndex
+                usedNew.insert(newIndex)
+            }
+        }
+
+        return RemoteCatalogChapterMapping(oldToNew: oldToNew)
+    }
+
+    private static func titleKey(_ raw: String) -> String {
+        let core = ChapterMatcher.coreTitle(raw)
+        if !core.isEmpty { return core }
+        return raw.lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 }
 
@@ -170,12 +253,42 @@ enum RemoteProgressMigrationService {
         }
 
         let originRemoved = !newChapters.contains { $0.id == chapterKey }
-        let match = ChapterMatcher.match(originTitle: oldTitle,
+        let mapping = oldEntries.map {
+            RemoteCatalogChapterMappingService.map(oldEntries: $0, newChapters: newChapters)
+        }
+        let originEntry = oldEntries.flatMap {
+            $0.indices.contains(oldIndex) ? $0[oldIndex] : nil
+        }
+        var match: ChapterMatchResult
+        if let mappedIndex = mapping?.newIndex(forOldIndex: oldIndex),
+           newTitles.indices.contains(mappedIndex) {
+            let newEntry = RemoteCatalogEntry(newChapters[mappedIndex])
+            let kind: ChapterMatchKind
+            let reason: String
+            if let originEntry, newEntry.id == originEntry.id {
+                kind = .exact
+                reason = "章节标识一致"
+            } else if let originEntry, newEntry.anchor == originEntry.anchor {
+                kind = .exact
+                reason = "章节地址一致"
+            } else if let originEntry, newEntry.url == originEntry.url {
+                kind = .normalized
+                reason = "章节地址一致，请求参数已更新"
+            } else {
+                kind = .normalized
+                reason = "章节标题一致"
+            }
+            match = ChapterMatchResult(kind: kind, targetIndex: mappedIndex,
+                                       targetTitle: newTitles[mappedIndex],
+                                       confidence: 1.0, reason: reason, candidates: [])
+        } else {
+            match = ChapterMatcher.match(originTitle: oldTitle,
                                          originIndex: oldIndex,
                                          originTotal: max(oldCount, storedIndex + 1, 1),
                                          previousTitle: previousTitle,
                                          nextTitle: nextTitle,
                                          targetTitles: newTitles)
+        }
 
         var result = RemoteProgressMigration(oldIndex: oldIndex,
                                              oldTitle: oldTitle,
@@ -185,7 +298,7 @@ enum RemoteProgressMigrationService {
                                              match: match,
                                              newIndex: match.targetIndex,
                                              newOffset: 0,
-                                             policy: .needsChoice,
+                                             policy: .keptOld,
                                              offsetNeedsVerification: false,
                                              verifiedLength: nil,
                                              note: match.reason,
@@ -213,31 +326,41 @@ enum RemoteProgressMigrationService {
         case .manual:
             result.policy = .dropped
             result.newOffset = 0
-        case .ambiguous:
-            result.policy = .needsChoice
-            result.newIndex = nil
-            result.note = match.reason
-        case .unmatched:
-            // 原章节没了：先看原上一章，再看原下一章，都不行就交给用户。
-            if let previousTitle,
-               let index = uniqueIndex(for: previousTitle, in: newTitles) {
-                result.policy = .locatedAtPrevious
-                result.newIndex = index
+        case .ambiguous, .unmatched:
+            // 原章节无法可靠对应时，先找最近的已匹配章节；没有映射则原样保留旧进度，
+            // 绝不能把用户直接送回第一章。
+            if let mapping,
+               let fallback = nearestMappedIndex(from: oldIndex, mapping: mapping) {
+                result.policy = fallback.isPrevious ? .locatedAtPrevious : .locatedAtNext
+                result.newIndex = fallback.index
                 result.newOffset = 0
-                result.note = "原章节「\(oldTitle)」已不在新目录中，已定位到原上一章「\(newTitles[index])」开头"
-            } else if let nextTitle,
-                      let index = uniqueIndex(for: nextTitle, in: newTitles) {
-                result.policy = .locatedAtNext
-                result.newIndex = index
-                result.newOffset = 0
-                result.note = "原章节「\(oldTitle)」已不在新目录中，已定位到原下一章「\(newTitles[index])」开头"
+                result.match.targetIndex = fallback.index
+                result.match.targetTitle = newTitles[fallback.index]
+                result.note = "原章节「\(oldTitle)」无法可靠匹配，已定位到最近的「\(newTitles[fallback.index])」"
             } else {
-                result.policy = .needsChoice
+                result.policy = .keptOld
                 result.newIndex = nil
-                result.note = "原章节「\(oldTitle)」已不在新目录中，且前后章节也无法对应，请手动选择"
+                result.newOffset = 0
+                result.note = "原章节「\(oldTitle)」无法可靠匹配，已保留原阅读进度并更新目录"
             }
         }
         return result
+    }
+
+    private static func nearestMappedIndex(from oldIndex: Int,
+                                           mapping: RemoteCatalogChapterMapping)
+        -> (index: Int, isPrevious: Bool)? {
+        var best: (index: Int, oldIndex: Int, distance: Int)?
+        for (old, new) in mapping.oldToNew where old != oldIndex {
+            let distance = abs(old - oldIndex)
+            if best == nil
+                || distance < best!.distance
+                || (distance == best!.distance && old < oldIndex) {
+                best = (new, old, distance)
+            }
+        }
+        guard let best else { return nil }
+        return (best.index, best.oldIndex < oldIndex)
     }
 
     /// 邻章兜底只认唯一同名，多个候选一律不下结论。
@@ -257,7 +380,7 @@ enum RemoteProgressMigrationService {
 
 // MARK: - 计划
 
-/// 一次目录刷新的全部准备结果。只有准备成功、用户确认后才允许提交。
+/// 一次目录刷新的全部准备结果。校验通过后可直接提交。
 struct RemoteCatalogRefreshPlan: Sendable {
     var bookID: UUID
     var link: RemoteBookLink
@@ -268,6 +391,7 @@ struct RemoteCatalogRefreshPlan: Sendable {
     var baselineDate: Date?
     var previousCount: Int
     var progress: RemoteProgressMigration
+    var chapterMapping: RemoteCatalogChapterMapping
     var warnings: [String]
 
     var newCount: Int { chapters.count }
@@ -278,7 +402,10 @@ struct RemoteCatalogRefreshPlan: Sendable {
     }
 
     var canCommit: Bool {
-        progress.newIndex != nil || progress.policy == .keptOld
+        if let index = progress.newIndex {
+            return chapters.indices.contains(index)
+        }
+        return progress.policy == .keptOld
     }
 
     /// 书架进度条用的粗估值：按章节位置比例，阅读器打开后会按实际分页重算。
@@ -287,11 +414,6 @@ struct RemoteCatalogRefreshPlan: Sendable {
         return min(max(Double(index) / Double(newCount), 0), 1)
     }
 
-    func overriding(progress: RemoteProgressMigration) -> RemoteCatalogRefreshPlan {
-        var copy = self
-        copy.progress = progress
-        return copy
-    }
 }
 
 // MARK: - 准备
@@ -300,7 +422,45 @@ enum RemoteCatalogRefreshService {
     typealias TocFetcher = @Sendable (RemoteBookLink) async throws -> RemoteBookDetail
     typealias ChapterLengthFetcher = @Sendable (RemoteChapter, RemoteBookLink) async throws -> Int
 
-    /// 拉取新目录并算出差异与进度迁移。**不修改任何书籍字段、不写任何文件**。
+    /// 把已取到的目录整理成可直接提交的计划。**不修改任何书籍字段、不写任何文件**。
+    ///
+    /// 目录刷新不再要求用户确认差异：校验、进度迁移和章节映射都在这里完成，
+    /// 返回的计划可以直接交给提交事务。
+    static func makePlan(bookID: UUID,
+                         link: RemoteBookLink,
+                         previousEntries: [RemoteCatalogEntry]?,
+                         newChapters: [RemoteChapter],
+                         chapterKey: String,
+                         storedIndex: Int,
+                         offset: Int,
+                         baselineDate: Date? = nil) throws -> RemoteCatalogRefreshPlan {
+        let previousCount = previousEntries?.count ?? 0
+        let validation = try RemoteCatalogValidator.validate(chapters: newChapters,
+                                                              previousCount: previousCount)
+        let mapping = previousEntries.map {
+            RemoteCatalogChapterMappingService.map(oldEntries: $0, newChapters: newChapters)
+        } ?? RemoteCatalogChapterMapping(oldToNew: [:])
+        let progress = RemoteProgressMigrationService.migrate(oldEntries: previousEntries,
+                                                              newChapters: newChapters,
+                                                              chapterKey: chapterKey,
+                                                              storedIndex: storedIndex,
+                                                              offset: offset)
+        let diff = previousEntries.map {
+            RemoteCatalogDiff.compare(old: $0, new: newChapters.map(RemoteCatalogEntry.init))
+        }
+        return RemoteCatalogRefreshPlan(bookID: bookID,
+                                        link: link,
+                                        sourceName: link.sourceName,
+                                        chapters: newChapters,
+                                        diff: diff,
+                                        baselineDate: baselineDate,
+                                        previousCount: previousCount,
+                                        progress: progress,
+                                        chapterMapping: mapping,
+                                        warnings: validation.warnings)
+    }
+
+    /// 拉取新目录并生成可直接提交的计划。**不修改任何书籍字段、不写任何文件**。
     ///
     /// 取数方式由调用方注入：App 内传真实的书源取数（见 `RemoteCatalogRefresh+Book.swift`），
     /// 离线测试传假实现，保证这段逻辑不联网也能完整覆盖。
@@ -309,14 +469,12 @@ enum RemoteCatalogRefreshService {
                         chapterKey: String,
                         storedIndex: Int,
                         offset: Int,
-                        force: Bool = false,
                         baselineRoot: URL? = nil,
                         verifyOffset: Bool = true,
                         tocFetcher: @escaping TocFetcher,
                         chapterLengthFetcher: @escaping ChapterLengthFetcher) async throws -> RemoteCatalogRefreshPlan {
         let baseline = RemoteCatalogStore.load(bookID: bookID, root: baselineRoot)
         let oldEntries = baseline?.matches(link: link) == true ? baseline?.entries : nil
-        let previousCount = oldEntries?.count ?? 0
 
         let detail: RemoteBookDetail
         do {
@@ -331,79 +489,40 @@ enum RemoteCatalogRefreshService {
             throw RemoteCatalogRefreshError.tocFailed(text)
         }
 
-        let validation = try RemoteCatalogValidator.validate(chapters: detail.chapters,
-                                                            previousCount: previousCount)
-        if validation.suspectedIncomplete && !force {
-            throw RemoteCatalogRefreshError.suspectedIncomplete(previous: previousCount,
-                                                                current: detail.chapters.count)
-        }
-
-        var progress = RemoteProgressMigrationService.migrate(oldEntries: oldEntries,
-                                                             newChapters: detail.chapters,
-                                                             chapterKey: chapterKey,
-                                                             storedIndex: storedIndex,
-                                                             offset: offset)
+        var plan = try makePlan(bookID: bookID,
+                                link: link,
+                                previousEntries: oldEntries,
+                                newChapters: detail.chapters,
+                                chapterKey: chapterKey,
+                                storedIndex: storedIndex,
+                                offset: offset,
+                                baselineDate: baseline?.savedAt)
 
         // 只有「章节地址变了」的情况才校验偏移；同一次请求的正文必然一致，不必多打一次站点。
         if verifyOffset,
-           progress.offsetNeedsVerification,
-           let newIndex = progress.newIndex,
-           detail.chapters.indices.contains(newIndex),
-           progress.oldOffset > 0 {
+           plan.progress.offsetNeedsVerification,
+           let newIndex = plan.progress.newIndex,
+           plan.chapters.indices.contains(newIndex),
+           plan.progress.oldOffset > 0 {
             do {
-                let length = try await chapterLengthFetcher(detail.chapters[newIndex], link)
-                let clamped = RemoteProgressMigrationService.clampOffset(progress.oldOffset, textLength: length)
-                progress.verifiedLength = length
-                if clamped != progress.oldOffset {
-                    progress.newOffset = clamped
-                    progress.note += "；新章节正文较短，章内位置已收拢到 \(clamped) 字"
+                let length = try await chapterLengthFetcher(plan.chapters[newIndex], link)
+                let clamped = RemoteProgressMigrationService.clampOffset(plan.progress.oldOffset,
+                                                                         textLength: length)
+                plan.progress.verifiedLength = length
+                if clamped != plan.progress.oldOffset {
+                    plan.progress.newOffset = clamped
+                    plan.progress.note += "；新章节正文较短，章内位置已收拢到 \(clamped) 字"
                 }
             } catch is CancellationError {
                 throw RemoteCatalogRefreshError.cancelled
             } catch {
                 // 取不到正文不影响刷新：偏移照原样带走，由阅读器按实际分页落页。
-                progress.note += "；未能校验新章节长度，章内位置按原值保留"
+                plan.progress.note += "；未能校验新章节长度，章内位置按原值保留"
             }
-            progress.offsetNeedsVerification = false
+            plan.progress.offsetNeedsVerification = false
         }
 
-        let diff = oldEntries.map { RemoteCatalogDiff.compare(old: $0, new: detail.chapters.map(RemoteCatalogEntry.init)) }
-
-        return RemoteCatalogRefreshPlan(bookID: bookID,
-                                        link: link,
-                                        sourceName: link.sourceName,
-                                        chapters: detail.chapters,
-                                        diff: diff,
-                                        baselineDate: baseline?.savedAt,
-                                        previousCount: previousCount,
-                                        progress: progress,
-                                        warnings: validation.warnings)
-    }
-
-    /// 用户手动选章 / 从第一章开始。
-    static func applyingManualSelection(_ plan: RemoteCatalogRefreshPlan,
-                                        index: Int,
-                                        reason: String) -> RemoteCatalogRefreshPlan {
-        let titles = plan.chapters.map(\.name)
-        guard titles.indices.contains(index) else { return plan }
-        var progress = plan.progress
-        progress.match = ChapterMatcher.manual(index: index, targetTitles: titles, reason: reason)
-        progress.newIndex = index
-        progress.newOffset = 0
-        progress.policy = .dropped
-        progress.note = reason
-        progress.candidates = []
-        return plan.overriding(progress: progress)
-    }
-
-    /// 用户明确选择「保留旧进度，只更新目录」。
-    static func keepingOldProgress(_ plan: RemoteCatalogRefreshPlan) -> RemoteCatalogRefreshPlan {
-        var progress = plan.progress
-        progress.policy = .keptOld
-        progress.newIndex = nil
-        progress.newOffset = 0
-        progress.note = "已按你的选择保留原阅读进度，新目录只作为之后的基线"
-        return plan.overriding(progress: progress)
+        return plan
     }
 }
 

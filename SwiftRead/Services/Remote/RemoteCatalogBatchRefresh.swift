@@ -7,13 +7,8 @@ import os
 /// 书架下拉刷新的调度层。
 ///
 /// 只做「筛选 → 限流 → 逐本调 M17 → 汇总」，**不重写目录解析**：
-/// 取目录、算差异、迁移进度、提交事务全部复用
+/// 取目录、校验、迁移进度、提交事务全部复用
 /// `RemoteCatalogRefreshService` / `RemoteCatalogRefreshCoordinator`。
-///
-/// 与 M17 单本刷新的差别：
-/// - M17 面向「用户想看差异并确认」，会因「疑似残缺」停下来等确认；
-/// - 这里面向「书架静默巡检」，遇到疑似残缺**直接判失败并保留原目录**，
-///   不弹窗、不阻塞其他书 —— 批量场景下让用户逐本确认几十次是不可用的。
 @MainActor
 enum RemoteCatalogBatchRefresh {
 
@@ -94,43 +89,14 @@ enum RemoteCatalogBatchRefresh {
 
         if Task.isCancelled { return result(.cancelled) }
 
-        // 3) 与单本刷新共用闸门：同一本书正在刷新时跳过，避免两次提交互相覆盖。
-        guard RemoteCatalogRefreshGate.begin(book.id) else {
-            return result(.failed("这本书正在刷新目录"))
-        }
-        defer { RemoteCatalogRefreshGate.end(book.id) }
-
         do {
-            // 4) 准备：取目录 + 校验 + 算差异 + 迁移进度。不写任何字段。
-            //
-            //    刻意**不传 force**：M17 在「新目录不足原来一半」时会抛
-            //    `suspectedIncomplete`。书架巡检没有人可以确认「残缺也要更新」，
-            //    所以让它在 prepare 阶段就失败，原目录原样保留 —— 用户之后
-            //    在书籍详情里手动刷新时，M17 的弹窗会给他确认的机会。
-            let plan = try await RemoteCatalogRefreshService.prepare(bookID: book.id,
-                                                                      link: link,
-                                                                      chapterKey: book.remoteChapterKey,
-                                                                      storedIndex: book.lastReadChapter,
-                                                                      offset: book.lastReadCharOffset,
-                                                                      force: false,
-                                                                      verifyOffset: false)
-
-            if Task.isCancelled { return result(.cancelled) }
-
-            // 5) 进度无法自动定位：批量场景不能弹窗让用户选章。
-            //    用 `keepingOldProgress` 保留原进度，只更新目录基线 ——
-            //    这正是任务要求的「不能因为刷新把进度重置」。
-            let finalPlan: RemoteCatalogRefreshPlan
-            if plan.canCommit {
-                finalPlan = plan
-            } else {
-                finalPlan = RemoteCatalogRefreshService.keepingOldProgress(plan)
-            }
-
-            // 7) 提交：写基线 + 改进度字段 + save，失败自动回滚。
-            let commitResult = try RemoteCatalogRefreshCoordinator.commit(plan: finalPlan,
-                                                                          book: book,
-                                                                          context: context)
+            // 与单本刷新共用同一入口：请求、校验、迁移、保存和回滚都走 M17。
+            let outcome = try await RemoteCatalogRefreshCoordinator.refresh(
+                book: book,
+                context: context,
+                verifyOffset: false
+            )
+            let plan = outcome.plan
 
             // 8) 汇总：首次建立基线单独区分，避免把「第一次看到 500 章」
             //    误报成「新增 500 章」。
@@ -146,17 +112,15 @@ enum RemoteCatalogBatchRefresh {
                 }
                 return result(.updated(added: added, removed: removed))
             }
-            return result(.baselineCreated(commitResult.chapterCount))
+            return result(.baselineCreated(outcome.commit.chapterCount))
         } catch is CancellationError {
             return result(.cancelled)
         } catch let error as RemoteCatalogRefreshError {
             switch error {
             case .cancelled:
                 return result(.cancelled)
-            case .suspectedIncomplete(let previous, let current):
-                // M17 的原文是「…确认无误后可继续」，书架巡检没有确认入口，
-                // 给一句能自解释的短提示，指向用户该去哪里处理。
-                return result(.failed("目录疑似残缺（\(previous) → \(current) 章），已保留原目录，可在书籍详情里手动确认刷新"))
+            case .alreadyRefreshing:
+                return result(.failed(error.localizedDescription))
             default:
                 // 失败保留原目录：prepare 阶段不写字段，commit 失败会回滚。
                 return result(.failed(error.errorDescription ?? "刷新失败"))

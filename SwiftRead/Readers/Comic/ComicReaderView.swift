@@ -422,8 +422,11 @@ struct ComicReaderView: View {
             }
             panelAction("list.bullet.indent", "刷新目录") {
                 Task {
-                    await vm.refreshCatalog()
-                    showToast("目录已更新")
+                    if await vm.refreshCatalog() {
+                        showToast("目录已更新")
+                    } else {
+                        showToast(vm.errorMessage ?? "刷新目录失败")
+                    }
                 }
             }
             panelAction("arrow.2.squarepath", "换源") {
