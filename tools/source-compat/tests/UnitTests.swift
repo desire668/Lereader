@@ -2335,6 +2335,174 @@ struct UnitTests {
         } catch {
             check("缓存流程异常", "\(error)", "")
         }
+
+        print("M14 正文刷新")
+        do {
+            let refreshedChapter = RemoteChapter(name: "第8章", url: "https://a.example/read/8")
+            provider.texts[refreshedChapter.id] = "刷新前旧正文"
+            let beforeRefresh = try await cache.text(for: refreshedChapter, link: linkA)
+            check("刷新前已有正文缓存", beforeRefresh, "刷新前旧正文")
+
+            provider.texts[refreshedChapter.id] = "刷新后新正文"
+            let callsBefore = provider.calls.filter { $0.id == refreshedChapter.id }.count
+            let refreshed = try await cache.refreshText(for: refreshedChapter, link: linkA)
+            check("刷新绕过内存与磁盘缓存", refreshed, "刷新后新正文")
+            check("刷新真正重新请求书源",
+                  "\(provider.calls.filter { $0.id == refreshedChapter.id }.count - callsBefore)",
+                  "1")
+            check("刷新成功覆盖内存缓存",
+                  await cache.cachedText(for: refreshedChapter, link: linkA) ?? "",
+                  "刷新后新正文")
+            let diskReader = RemoteChapterCache(provider: provider, directory: remoteDir)
+            let refreshedFromDisk = try await diskReader.text(for: refreshedChapter, link: linkA)
+            check("刷新成功覆盖磁盘缓存", refreshedFromDisk, "刷新后新正文")
+
+            _ = try await cache.text(for: postChapter, link: linkA)
+            let otherChapterCalls = provider.calls.filter { $0.id == postChapter.id }.count
+            _ = try await cache.text(for: postChapter, link: linkA)
+            check("刷新不影响其他章节缓存",
+                  "\(provider.calls.filter { $0.id == postChapter.id }.count - otherChapterCalls)",
+                  "0")
+
+            let sameURLOtherBook = RemoteChapter(name: refreshedChapter.name,
+                                                 url: refreshedChapter.url)
+            provider.texts[sameURLOtherBook.id] = "另一本书的正文"
+            _ = try await cache.refreshText(for: sameURLOtherBook, link: linkA2)
+            check("相同章节地址在不同书籍中缓存隔离",
+                  RemoteChapterCache.cacheKey(chapter: refreshedChapter, link: linkA)
+                    == RemoteChapterCache.cacheKey(chapter: sameURLOtherBook, link: linkA2)
+                    ? "相同" : "不同",
+                  "不同")
+            let originalStill = try await cache.text(for: refreshedChapter, link: linkA)
+            check("刷新其他书不覆盖当前书缓存", originalStill, "刷新后新正文")
+
+            let uncachedChapter = RemoteChapter(name: "第9章", url: "https://a.example/read/9")
+            provider.texts[uncachedChapter.id] = "无缓存也能刷新"
+            let uncached = try await cache.refreshText(for: uncachedChapter, link: linkA)
+            check("当前章节无缓存时刷新成功", uncached, "无缓存也能刷新")
+
+            let failureChapter = RemoteChapter(name: "第10章", url: "https://a.example/read/10")
+            provider.texts[failureChapter.id] = "失败时保留的旧正文"
+            _ = try await cache.text(for: failureChapter, link: linkA)
+            provider.failOnce.insert(failureChapter.id)
+            var refreshFailed = false
+            do {
+                _ = try await cache.refreshText(for: failureChapter, link: linkA)
+            } catch {
+                refreshFailed = true
+            }
+            check("刷新失败抛出错误", refreshFailed ? "是" : "否", "是")
+            let fallbackText = try await cache.text(for: failureChapter, link: linkA)
+            check("刷新失败保留旧章节缓存", fallbackText, "失败时保留的旧正文")
+
+            let concurrentChapter = RemoteChapter(name: "第11章", url: "https://a.example/read/11")
+            provider.texts[concurrentChapter.id] = "连续刷新只请求一次"
+            provider.delayNanoseconds = 120_000_000
+            async let refreshOne = cache.refreshText(for: concurrentChapter, link: linkA)
+            async let refreshTwo = cache.refreshText(for: concurrentChapter, link: linkA)
+            let concurrentValues = try await [refreshOne, refreshTwo]
+            provider.delayNanoseconds = 0
+            check("连续点击刷新合并请求",
+                  "\(provider.calls.filter { $0.id == concurrentChapter.id }.count)",
+                  "1")
+            check("连续刷新结果一致", concurrentValues[0], concurrentValues[1])
+
+            let postCallsBefore = provider.calls.filter { $0.id == postChapter.id }.count
+            _ = try await cache.refreshText(for: postChapter, link: linkA)
+            let refreshCall = provider.calls.last
+            check("刷新保留章节请求参数", refreshCall?.requestSpec?.method ?? "", "POST")
+            check("刷新保留章节请求体",
+                  refreshCall?.requestSpec?.body?.contains("seq") == true ? "是" : "否",
+                  "是")
+            check("刷新重新发出请求",
+                  "\(provider.calls.filter { $0.id == postChapter.id }.count - postCallsBefore)",
+                  "1")
+
+            var webChapter = RemoteChapter(name: "第12章 WebContext",
+                                           url: "https://a.example/web/read/12")
+            webChapter.requestSpec = LegadoRequestSpec(
+                url: webChapter.url,
+                webView: true,
+                webJs: "document.querySelector('#content').innerHTML")
+            provider.texts[webChapter.id] = "WebContext 旧正文"
+            _ = try await cache.text(for: webChapter, link: linkA)
+            provider.texts[webChapter.id] = "WebContext 刷新后的正文"
+            let webCallsBefore = provider.calls.filter { $0.id == webChapter.id }.count
+            let webRefreshed = try await cache.refreshText(for: webChapter, link: linkA)
+            let webRefreshCall = provider.calls.last
+            check("WebContext 章节刷新重新请求",
+                  "\(provider.calls.filter { $0.id == webChapter.id }.count - webCallsBefore)",
+                  "1")
+            check("WebContext 章节刷新保留 webView 标记",
+                  webRefreshCall?.requestSpec?.webView == true ? "是" : "否",
+                  "是")
+            check("WebContext 章节刷新保留 webJs 脚本",
+                  webRefreshCall?.requestSpec?.webJs ?? "",
+                  "document.querySelector('#content').innerHTML")
+            check("WebContext 章节刷新得到新正文", webRefreshed, "WebContext 刷新后的正文")
+
+            let reenterCache = RemoteChapterCache(provider: provider, directory: remoteDir)
+            let afterReenter = try await reenterCache.text(for: refreshedChapter, link: linkA)
+            check("刷新后退出重进仍读新正文", afterReenter, "刷新后新正文")
+        } catch {
+            check("正文刷新流程异常", "\(error)", "")
+        }
+
+        print("正文刷新位置恢复")
+        let pageAnchor = ReaderChapterRefreshPosition.anchor(
+            pageRange: NSRange(location: 120, length: 10),
+            pendingAnchor: nil,
+            storedOffset: 300,
+            storedChapterMatches: true)
+        check("刷新锚点优先当前页起点",
+              "\(pageAnchor)",
+              "120")
+        let pendingRefreshAnchor = ReaderChapterRefreshPosition.anchor(
+            pageRange: NSRange(location: 120, length: 10),
+            pendingAnchor: 80,
+            storedOffset: 300,
+            storedChapterMatches: true)
+        check("刷新锚点保留待消费位置",
+              "\(pendingRefreshAnchor)",
+              "80")
+        let storedRefreshAnchor = ReaderChapterRefreshPosition.anchor(
+            pageRange: nil,
+            pendingAnchor: nil,
+            storedOffset: 300,
+            storedChapterMatches: true)
+        check("刷新无页锚点时回退存储偏移",
+              "\(storedRefreshAnchor)",
+              "300")
+        let foreignRefreshAnchor = ReaderChapterRefreshPosition.anchor(
+            pageRange: nil,
+            pendingAnchor: nil,
+            storedOffset: 300,
+            storedChapterMatches: false)
+        check("刷新不把其他章节偏移带进来",
+              "\(foreignRefreshAnchor)",
+              "0")
+        let refreshedRanges = [NSRange(location: 0, length: 100),
+                               NSRange(location: 100, length: 100),
+                               NSRange(location: 200, length: 50)]
+        check("刷新后定位原字符位置",
+              "\(ReaderChapterRefreshPosition.pageIndex(for: 150, in: refreshedRanges))", "1")
+        check("刷新后正文变短落末页",
+              "\(ReaderChapterRefreshPosition.pageIndex(for: 999, in: refreshedRanges))", "2")
+        check("刷新后无分页安全返回首页",
+              "\(ReaderChapterRefreshPosition.pageIndex(for: 150, in: []))", "0")
+
+        var localCache: [String: ChapterContent] = [
+            "1-0": ChapterContent(chapterIndex: 1, title: "", attributed: NSAttributedString(string: "旧"),
+                                  plainText: "旧", anchors: [:]),
+            "1-1": ChapterContent(chapterIndex: 1, title: "", attributed: NSAttributedString(string: "旧"),
+                                  plainText: "旧", anchors: [:]),
+            "2-0": ChapterContent(chapterIndex: 2, title: "", attributed: NSAttributedString(string: "保留"),
+                                  plainText: "保留", anchors: [:])
+        ]
+        ChapterContentCacheRefresh.invalidate(chapterIndex: 1, in: &localCache)
+        check("TXT 刷新只清当前章节两种标题缓存", "\(localCache.count)", "1")
+        check("TXT 刷新保留其他章节缓存", localCache["2-0"]?.plainText ?? "", "保留")
+
         try? FileManager.default.removeItem(at: remoteDir)
 
         print("M17 旧错误正文缓存失效")

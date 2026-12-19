@@ -75,6 +75,10 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var bookmarks: [Bookmark] = []
     @Published var toast: String?
     @Published private(set) var pageSize: CGSize = .zero
+    /// 当前章正文刷新中（菜单与页面加载提示用）。
+    @Published private(set) var isRefreshingCurrentChapter = false
+    /// 当前章正文内容版本；刷新成功后自增，驱动分页与滚动视图重建。
+    @Published private(set) var contentRevision = 0
     /// 当前生效的替换净化规则指纹，用于页面缓存与滚动内容刷新。
     @Published private(set) var purificationVersion = "none"
     /// 替换净化开关（全局持久化）。
@@ -694,6 +698,10 @@ final class ReaderViewModel: ObservableObject {
     func firstPageTopInset(for chapter: Int) -> CGFloat {
         guard settings.showChapterTitle,
               let styled = styledContents[chapter] else { return 0 }
+        return firstPageTopInset(forStyled: styled)
+    }
+
+    private func firstPageTopInset(forStyled styled: NSAttributedString) -> CGFloat {
         let info = ChapterHeaderMarker.headerInfo(in: styled)
         guard info.isMarked, !info.hasLogo else { return 0 }
         return CGFloat(max(0, settings.chapterTitle.titleTopSpacing))
@@ -724,7 +732,7 @@ final class ReaderViewModel: ObservableObject {
         // 版本必须包含页面尺寸：旋转后分页范围与正文区域都变了，
         // 若版本相同，UIPageViewController 会认为「还是同一页」而不重建宿主，
         // 继续显示旧尺寸切出来的正文 —— 表现为横屏丢行、返回上一页又正常。
-        let version = "\(chapter)-\(page)|\(settings.layoutSignature)|\(Int(pageSize.width))x\(Int(pageSize.height))|\(theme.id)|\(chapterHighlights.count)|\(highlightKey)|\(searchKey)|\(purificationVersion)"
+        let version = "\(chapter)-\(page)|\(settings.layoutSignature)|\(Int(pageSize.width))x\(Int(pageSize.height))|\(theme.id)|\(chapterHighlights.count)|\(highlightKey)|\(searchKey)|\(purificationVersion)|r\(contentRevision)"
         return PageSnapshot(chapterIndex: chapter,
                             chapterCount: chapters.count,
                             pageIndex: page,
@@ -872,6 +880,86 @@ final class ReaderViewModel: ObservableObject {
         contents[currentChapter] = nil
         styledContents[currentChapter] = nil
         await relayout(anchor: nil, chapter: currentChapter)
+    }
+
+    /// 刷新当前章正文：绕过正文缓存重新请求书源，成功后再替换当前页面。
+    ///
+    /// 刷新期间保留旧页面与旧排版，失败不会把阅读页清空；成功后按刷新前的
+    /// 字符锚点在新分页结果中重新定位，当前书籍和章节始终不变。
+    func refreshCurrentChapter() async {
+        guard !isRefreshingCurrentChapter,
+              !isLoading,
+              let document,
+              chapters.indices.contains(currentChapter) else { return }
+
+        let chapter = currentChapter
+        let previousState = chapterStates[chapter] ?? .pending
+        let anchor = ReaderChapterRefreshPosition.anchor(
+            pageRange: currentPageRange,
+            pendingAnchor: pendingAnchor,
+            storedOffset: book.lastReadCharOffset,
+            storedChapterMatches: currentChapter == book.lastReadChapter)
+
+        isRefreshingCurrentChapter = true
+        defer { isRefreshingCurrentChapter = false }
+
+        do {
+            let content = try await document.refreshContent(
+                of: chapter,
+                includeChapterTitle: settings.showChapterTitle)
+            // 请求期间用户已经跳章：只让文档缓存拿到新正文，不改动当前阅读页。
+            guard currentChapter == chapter else { return }
+
+            let styled = TypographyRenderer(settings: settings,
+                                            contentWidth: pageSize.width,
+                                            contentHeight: pageSize.height).styled(content.attributed)
+            let ranges = Paginator.pageRanges(
+                for: styled,
+                pageSize: pageSize,
+                firstPageTopInset: firstPageTopInset(forStyled: styled))
+            guard !ranges.isEmpty else { throw BookDocumentError.emptyChapter }
+
+            layoutGeneration &+= 1
+            contents[chapter] = content
+            styledContents[chapter] = styled
+            pageRanges[chapter] = ranges
+            layoutStoreChapters[chapter] = ranges
+            warmedLayouts[chapter] = nil
+            chapterFailures[chapter] = nil
+            if browserVerificationRequest?.chapter == chapter {
+                browserVerificationRequest = nil
+            }
+            chapterErrorText = nil
+            contentUnavailable = false
+            let saved = ChapterLayoutStore.save(bookID: book.id,
+                                                signature: layoutCacheSignature,
+                                                chapter: chapter,
+                                                ranges: ranges)
+            chapterStates[chapter] = saved ? .completed : .failed
+            cachedChapterIndexes.insert(chapter)
+            contentRevision &+= 1
+
+            if settings.readingMode == .paged {
+                currentPage = ReaderChapterRefreshPosition.pageIndex(for: anchor, in: ranges)
+                pendingAnchor = nil
+                refreshCurrentPage()
+                prefetchNeighbors()
+                saveProgress(immediate: false)
+            } else {
+                pendingAnchor = anchor
+            }
+            showToast("已刷新")
+        } catch is CancellationError {
+            chapterStates[chapter] = previousState
+        } catch {
+            chapterStates[chapter] = previousState
+            let failure = makeChapterFailure(error)
+            chapterFailures[chapter] = failure
+            if chapter == currentChapter {
+                chapterErrorText = failure.message
+                presentChapterFailure(chapter: chapter, characterOffset: anchor)
+            }
+        }
     }
 
     /// 站点验证完成后，从失败章节原处重试，不把用户丢回当前已缓存的上一章。

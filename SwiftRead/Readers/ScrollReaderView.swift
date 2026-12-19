@@ -26,7 +26,7 @@ struct ScrollReaderView: View {
                                                             bottom: max(60, CGFloat(vm.settings.bottomMargin) + 40),
                                                             right: CGFloat(vm.settings.rightMargin)),
                                    initialCharacterOffset: initialOffset,
-                                   version: "\(vm.currentChapter)-\(vm.settings.layoutSignature)-\(vm.theme.id)-\(vm.purificationVersion)",
+                                   version: "\(vm.currentChapter)-\(vm.settings.layoutSignature)-\(vm.theme.id)-\(vm.purificationVersion)-r\(vm.contentRevision)",
                                    selectionEnabled: vm.settings.textSelectionEnabled,
                                    dictionaryEnabled: vm.settings.dictionaryEnabled,
                                    onTap: toggleChrome,
@@ -39,7 +39,7 @@ struct ScrollReaderView: View {
                                    onScroll: { ratio in
                                        vm.updateScrollProgress(chapter: vm.currentChapter, ratio: ratio)
                                    })
-                    .id("\(vm.currentChapter)-\(vm.settings.layoutSignature)-\(vm.purificationVersion)")
+                    .id("\(vm.currentChapter)-\(vm.settings.layoutSignature)-\(vm.purificationVersion)-r\(vm.contentRevision)")
             } else {
                 placeholder
             }
@@ -69,7 +69,7 @@ struct ScrollReaderView: View {
     }
 
     private var loadKey: String {
-        "\(vm.currentChapter)-\(vm.settings.layoutSignature)-\(vm.theme.id)-\(vm.purificationVersion)-\(retryToken)"
+        "\(vm.currentChapter)-\(vm.settings.layoutSignature)-\(vm.theme.id)-\(vm.purificationVersion)-r\(vm.contentRevision)-\(retryToken)"
     }
 
     private func load() async {

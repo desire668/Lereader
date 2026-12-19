@@ -142,6 +142,11 @@ final class TXTDocument: BookDocument {
         return content
     }
 
+    func refreshContent(of chapterIndex: Int, includeChapterTitle: Bool) async throws -> ChapterContent {
+        ChapterContentCacheRefresh.invalidate(chapterIndex: chapterIndex, in: &contentCache)
+        return try await content(of: chapterIndex, includeChapterTitle: includeChapterTitle)
+    }
+
     func search(query: String, progress: @escaping (Double) -> Void) async -> [SearchResult] {
         let trimmed = query.trimmed
         guard trimmed.count >= 1 else { return [] }

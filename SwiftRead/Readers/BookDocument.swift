@@ -14,6 +14,9 @@ protocol BookDocument: AnyObject {
     var catalogTitles: [String] { get }
 
     func content(of chapterIndex: Int, includeChapterTitle: Bool) async throws -> ChapterContent
+    /// 强制重新读取指定章节正文。
+    /// 远程书绕过正文缓存重新请求书源；本地书丢弃本章解析缓存后重新读取原文件。
+    func refreshContent(of chapterIndex: Int, includeChapterTitle: Bool) async throws -> ChapterContent
     func search(query: String, progress: @escaping (Double) -> Void) async -> [SearchResult]
     /// 目录锚点（EPUB）跳转位置。
     func location(forHref href: String) -> (chapterIndex: Int, characterOffset: Int)?
@@ -41,6 +44,9 @@ protocol BookDocument: AnyObject {
 }
 
 extension BookDocument {
+    func refreshContent(of chapterIndex: Int, includeChapterTitle: Bool) async throws -> ChapterContent {
+        try await content(of: chapterIndex, includeChapterTitle: includeChapterTitle)
+    }
     var summary: String? { nil }
     var catalogTitles: [String] { chapters.map(\.title) }
     func location(forHref href: String) -> (chapterIndex: Int, characterOffset: Int)? { nil }

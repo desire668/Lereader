@@ -101,21 +101,48 @@ final class RemoteBookDocument: BookDocument {
         return content
     }
 
+    /// 强制刷新当前章：绕过内存、磁盘与净化缓存重新请求书源，
+    /// 仍走原有正文解析、净化、质量闸门和章节标题处理。
+    func refreshContent(of chapterIndex: Int, includeChapterTitle: Bool) async throws -> ChapterContent {
+        guard remoteChapters.indices.contains(chapterIndex) else {
+            throw RemoteReadError.chapterMissing
+        }
+        let text = try await loadPurifiedText(of: chapterIndex, forceRefresh: true)
+        return RemoteChapterMapper.content(chapterIndex: chapterIndex,
+                                           title: remoteChapters[chapterIndex].name,
+                                           text: text,
+                                           includeChapterTitle: includeChapterTitle)
+    }
+
     /// 章节的净化后纯文本（缓存键 = 章节索引，与标题开关无关）。
     ///
     /// 净化规则数增加时这是最大的重复开销来源：之前键是「章节 × 标题开关」，
     /// 同一章在用户切换标题显示后会整个重新净化一遍。现在净化结果只存一份。
     func purifiedText(of chapterIndex: Int) async throws -> String {
-        if let cached = purifiedTextCache[chapterIndex] { return cached }
+        try await loadPurifiedText(of: chapterIndex, forceRefresh: false)
+    }
 
+    private func loadPurifiedText(of chapterIndex: Int, forceRefresh: Bool) async throws -> String {
+        if !forceRefresh, let cached = purifiedTextCache[chapterIndex] { return cached }
         let remote = remoteChapters[chapterIndex]
-        var rawText = try await cache.text(for: remote, link: link)
+        var rawText: String
+        if forceRefresh {
+            rawText = try await cache.refreshText(for: remote, link: link)
+        } else {
+            rawText = try await cache.text(for: remote, link: link)
+        }
         var candidate = try await purifiedCandidate(rawText, remote: remote)
 
         // 旧缓存可能把接口错误提示保存成 17 字短正文，质量闸门会拦住它。
         // 首次命中这类缓存时删掉并重新请求一次；新结果仍不合格才展示真实失败，
         // 不能继续把错误文案固化成缓存。
         if candidate.quality.verdict == .fail && candidate.quality.characters < 200 {
+            if forceRefresh {
+                purifiedTextCache[chapterIndex] = nil
+                await cache.invalidateText(for: remote, link: link)
+                throw RemoteReadError.lowQuality(score: candidate.quality.score,
+                                                 characters: candidate.quality.characters)
+            }
             await cache.invalidateText(for: remote, link: link)
             rawText = try await cache.text(for: remote, link: link)
             candidate = try await purifiedCandidate(rawText, remote: remote)

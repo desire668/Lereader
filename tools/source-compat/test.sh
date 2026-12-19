@@ -10,6 +10,7 @@ trap 'rm -rf "$WORK"' EXIT
 cp "$ROOT/SwiftRead/Models/BookSource.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Models/TapZoneSettings.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Models/Chapter.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Readers/ReaderChapterRefresh.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Models/RemoteBookLink.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Utilities/AppPaths.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/Remote/RemoteChapterCache.swift" "$WORK/"

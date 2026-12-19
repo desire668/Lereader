@@ -534,7 +534,6 @@ struct ReaderContainerView: View {
                 vm.addBookmark()
             }
             Menu {
-                Button { showSearch = true } label: { Label("全文搜索", systemImage: "magnifyingglass") }
                 Button { showAnnotations = true } label: { Label("书签与笔记", systemImage: "text.book.closed") }
                 Button { showStatistics = true } label: { Label("阅读统计", systemImage: "chart.bar") }
                 // 只有远程书籍有「来源」可换，本地 TXT / EPUB 不显示这一项。
@@ -545,6 +544,12 @@ struct ReaderContainerView: View {
                     } label: {
                         Label("换源", systemImage: "arrow.triangle.2.circlepath")
                     }
+                    Button {
+                        Task { await vm.refreshCurrentChapter() }
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(vm.isRefreshingCurrentChapter || vm.isLoading || vm.document == nil)
                     if let source = currentSource {
                         Button {
                             browserPresentation = ReaderBrowserPresentation(
@@ -555,6 +560,13 @@ struct ReaderContainerView: View {
                             Label("打开源网址", systemImage: "globe")
                         }
                     }
+                } else {
+                    Button {
+                        Task { await vm.refreshCurrentChapter() }
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(vm.isRefreshingCurrentChapter || vm.isLoading || vm.document == nil)
                 }
                 Divider()
                 Toggle(isOn: Binding(get: { vm.purificationEnabled },
@@ -714,7 +726,20 @@ struct ReaderContainerView: View {
     private var toastOverlay: some View {
         VStack {
             Spacer()
-            if let toast = vm.toast {
+            if vm.isRefreshingCurrentChapter {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.white)
+                    Text("正在刷新正文")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(.black.opacity(0.72), in: Capsule())
+                .padding(.bottom, 120)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if let toast = vm.toast {
                 Text(toast)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white)
@@ -726,6 +751,7 @@ struct ReaderContainerView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: vm.toast)
+        .animation(.easeInOut(duration: 0.2), value: vm.isRefreshingCurrentChapter)
         .allowsHitTesting(false)
     }
 
