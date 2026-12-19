@@ -81,14 +81,15 @@ struct LibraryView: View {
                 ReaderLauncher(book: book)
                     .environmentObject(themeManager)
                     .environmentObject(appSettings)
+                    .onDisappear {
+                        for visibleBook in visibleBooks where visibleBook.isRemote {
+                            chapterInfoStore.reload(for: visibleBook)
+                        }
+                    }
             }
             .sheet(item: $detailRoute) { route in
                 BookDetailSheet(bookID: route.bookID)
                     .id(route.id)
-                    .environmentObject(appSettings)
-            }
-            .sheet(item: $refreshCatalogBook) { book in
-                RemoteCatalogRefreshView(book: book)
                     .environmentObject(appSettings)
             }
             // 标题不写死：这个弹窗同时承载「导入结果」与「目录刷新结果」，
@@ -394,7 +395,7 @@ struct LibraryView: View {
         })
         // 刷新完成后让书架的章节信息（章数 / 最新章节）跟着更新。
         for book in books where book.isRemote {
-            chapterInfoStore.load(for: book)
+            chapterInfoStore.reload(for: book)
         }
 
         vm.alertTitle = "更新提示"

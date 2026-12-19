@@ -1325,6 +1325,93 @@ struct UnitTests {
               priorityToc?.chapters.first?.url ?? "",
               "https://www.alicesw5.homes/read/1")
 
+        let mobileDetailHTML = #"""
+        <html><body>
+          <main>
+            <a id="details-menu"
+               href="//m.qidian.com/book/1049003034/catalog/"
+               title="分卷目录">
+              <div class="title">目录</div>
+            </a>
+            <div class="detail__chapters">
+              <a class="detail__chapters-item" href="/chapter/1049003034/1/aaa/">第1章 初见</a>
+              <a class="detail__chapters-item" href="/chapter/1049003034/2/bbb/">第2章 夜行</a>
+              <a class="detail__chapters-item" href="/chapter/1049003034/3/ccc/">第3章 归途</a>
+            </div>
+          </main>
+        </body></html>
+        """#
+        let mobileDetailBase = URL(string: "https://m.qidian.com/book/1049003034/")!
+        let mobileCatalogEntry = LegadoSemanticFallback.catalogEntry(
+            in: HTMLDocument.parse(mobileDetailHTML),
+            base: mobileDetailBase)
+        let mobileCatalogEntryValue = mobileCatalogEntry?.absoluteString ?? "nil"
+        check("M19 移动详情识别完整目录入口",
+              mobileCatalogEntryValue,
+              "https://m.qidian.com/book/1049003034/catalog/")
+
+        let mobileCatalogHTML = #"""
+        <html><body>
+          <main class="catalog">
+            <div class="chapterItemWrapperExpand_1x6xn_1281">
+              <a class="chapterItem_1x6xn_579" href="/chapter/1049003034/1/aaa/">第1章 初见</a>
+              <a class="chapterItem_1x6xn_579" href="/chapter/1049003034/2/bbb/">第2章 夜行</a>
+              <a class="chapterItem_1x6xn_579" href="/chapter/1049003034/3/ccc/">第3章 归途</a>
+              <a class="chapterItem_1x6xn_579" href="/chapter/1049003034/3/ccc/">第3章 归途</a>
+            </div>
+          </main>
+        </body></html>
+        """#
+        let qidianBook = RemoteBook(
+            sourceID: tocSource.id, name: "有仙则名", author: "作者",
+            kind: "", intro: "", coverURL: "",
+            bookURL: mobileDetailBase.absoluteString, lastChapter: "")
+        let mobileToc = try? await BookSourceService.shared.chapters(
+            inHTML: mobileCatalogHTML,
+            source: tocSource,
+            book: qidianBook,
+            base: mobileCatalogEntry!)
+        check("M19 新目录页提取完整章节", "\(mobileToc?.chapters.count ?? -1)", "3")
+        check("M19 最新章首尾重复只保留一次",
+              mobileToc?.chapters.map(\.name).joined(separator: ",") ?? "",
+              "第1章 初见,第2章 夜行,第3章 归途")
+        check("M19 完整目录保留哈希类名下的章节地址",
+              mobileToc?.chapters.last?.url ?? "",
+              "https://m.qidian.com/chapter/1049003034/3/ccc/")
+
+        let ordinaryDetail = HTMLDocument.parse("""
+        <main>
+          <a href="/book/1049003034/">书籍详情</a>
+          <a href="/chapter/1049003034/1/aaa/">第1章 初见</a>
+        </main>
+        """)
+        let ordinaryCatalogEntry = LegadoSemanticFallback.catalogEntry(
+            in: ordinaryDetail,
+            base: mobileDetailBase)
+        let ordinaryCatalogEntryValue = ordinaryCatalogEntry?.absoluteString ?? "nil"
+        check("M19 普通书籍与章节链接不误判目录入口",
+              ordinaryCatalogEntryValue,
+              "nil")
+
+        let headerCatalog = HTMLDocument.parse("""
+        <header><a href="/book/1049003034/catalog/">目录</a></header>
+        """)
+        let headerCatalogEntry = LegadoSemanticFallback.catalogEntry(
+            in: headerCatalog,
+            base: mobileDetailBase)
+        let headerCatalogEntryValue = headerCatalogEntry?.absoluteString ?? "nil"
+        check("M19 导航区目录链接不误判完整目录入口",
+              headerCatalogEntryValue,
+              "nil")
+        let currentCatalogPage = URL(string: "https://m.qidian.com/book/1049003034/catalog/")!
+        let currentCatalogEntry = LegadoSemanticFallback.catalogEntry(
+            in: HTMLDocument.parse(#"<main><a href="/book/1049003034/catalog/">目录</a></main>"#),
+            base: currentCatalogPage)
+        let currentCatalogEntryValue = currentCatalogEntry?.absoluteString ?? "nil"
+        check("M19 指向当前页的目录链接不重复抓取",
+              currentCatalogEntryValue,
+              "nil")
+
         let jsonPipelineRaw = try! JSONSerialization.data(withJSONObject: [
             "ruleToc": [
                 "chapterList": #"""

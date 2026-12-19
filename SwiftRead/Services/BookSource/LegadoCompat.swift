@@ -978,6 +978,19 @@ enum LegadoSemanticFallback {
     private static let chapterPathHints = [
         "/read/", "/chapter/", "/chapters/", "/content/", "/epub/"
     ]
+    private static let catalogPathHints: Set<String> = [
+        "catalog", "catalogue", "toc", "chapterlist", "chapter-list",
+        "chapter_list", "chapters", "all-chapters", "contents"
+    ]
+    private static let catalogLabelHints: Set<String> = [
+        "目录", "章节目录", "完整目录", "全部目录", "查看目录", "查看全部目录",
+        "查看完整目录", "分卷目录", "目录列表", "全部章节", "查看全部章节",
+        "catalog", "catalogue", "toc", "contents", "tableofcontents", "chapters"
+    ]
+    private static let catalogAttributeHints = [
+        "catalog", "catalogue", "toc", "mulu", "chapterlist",
+        "chapter-list", "allchapters", "all-chapters", "fullcatalog", "contents"
+    ]
 
     static func books(in document: HTMLDocument,
                       base: URL,
@@ -1151,6 +1164,73 @@ enum LegadoSemanticFallback {
         let hasRepeatedStructure = candidates.count >= 2
         guard hasRepeatedStructure || candidates.contains(where: \.strong) else { return [] }
         return candidates.map(\.chapter)
+    }
+
+    /// 从详情页里找出独立的完整目录入口。
+    ///
+    /// 移动站点常在详情页只展示最新几章，并把完整目录放在「目录 / 分卷目录」链接后。
+    /// 这里只识别有明确目录语义的链接，普通章节、书籍详情和导航区链接都不参与。
+    static func catalogEntry(in document: HTMLDocument, base: URL) -> URL? {
+        struct Candidate {
+            let url: URL
+            let score: Int
+        }
+
+        var best: Candidate?
+        for anchor in document.root.descendants() where anchor.tag == "a" {
+            guard !isInsideChrome(anchor),
+                  let url = resolvedURL(anchor.attribute("href"), base: base),
+                  !isUtilityURL(url),
+                  canonicalURLKey(url) != canonicalURLKey(base) else { continue }
+
+            let path = url.path.lowercased()
+            guard !path.contains("/chapter/"),
+                  !path.contains("/read/"),
+                  !path.contains("/content/") else { continue }
+
+            var score = catalogLabelScore(collapsed(anchor.jsoupText))
+            let segments = path.split(separator: "/").map(String.init)
+            if let last = segments.last, catalogPathHints.contains(last) {
+                score += 5
+            }
+            if let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
+                for item in queryItems {
+                    let key = item.name.lowercased()
+                    if catalogPathHints.contains(key)
+                        || key == "chapterlist"
+                        || key == "chapter_list" {
+                        score += 4
+                        break
+                    }
+                }
+            }
+            let identity = [
+                anchor.attribute("id"),
+                anchor.attribute("title"),
+                anchor.attribute("aria-label"),
+                anchor.attribute("class")
+            ].compactMap { $0?.lowercased() }.joined(separator: " ")
+            if catalogAttributeHints.contains(where: identity.contains) {
+                score += 3
+            }
+            guard score > 0 else { continue }
+            if score > (best?.score ?? 0) {
+                best = Candidate(url: url, score: score)
+            }
+        }
+        return best?.url
+    }
+
+    private static func catalogLabelScore(_ raw: String) -> Int {
+        let value = collapsed(raw)
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "›»>…"))
+        guard !value.isEmpty, value.count <= 20 else { return 0 }
+        if catalogLabelHints.contains(value) { return 5 }
+        if value.hasSuffix("目录") && value.count <= 12 { return 4 }
+        if value.contains("全部章节") && value.count <= 12 { return 4 }
+        return 0
     }
 
     // MARK: - 卡片字段

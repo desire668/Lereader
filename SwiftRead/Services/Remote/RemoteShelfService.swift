@@ -132,6 +132,11 @@ enum RemoteShelfService {
             shelf.remoteLinkData = link.encoded()
             changed = true
         }
+        if let detail, !detail.chapters.isEmpty {
+            RemoteCatalogStore.recordIfAbsent(chapters: detail.chapters,
+                                              link: link,
+                                              bookID: shelf.id)
+        }
         guard changed else { return shelf }
         do {
             try context.save()

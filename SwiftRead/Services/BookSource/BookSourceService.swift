@@ -737,13 +737,68 @@ final class BookSourceService {
         // 因此先按页序解析、抓完所有页后统一 reverse 一次。
         let descendingTOC = tocListRule.hasPrefix("-")
 
-        var parsed = try await parseChapters(document: tocDocument,
-                                             json: tocJSON,
-                                             base: tocBase,
-                                             source: source,
-                                             book: book,
-                                             applyOrder: !descendingTOC,
-                                             responseText: tocText ?? detailText)
+        var parsed = try await parseChaptersUsingRules(document: tocDocument,
+                                                       json: tocJSON,
+                                                       base: tocBase,
+                                                       source: source,
+                                                       book: book,
+                                                       applyOrder: !descendingTOC,
+                                                       responseText: tocText ?? detailText)
+        if parsed.chapters.isEmpty {
+            let fallback = semanticFallbackChapters(document: tocDocument,
+                                                    base: tocBase,
+                                                    source: source,
+                                                    book: book,
+                                                    applyOrder: !descendingTOC)
+            if !fallback.isEmpty {
+                parsed = (fallback, nil)
+            }
+            // 配置规则没有命中，而页面又给出了独立的「目录 / 分卷目录」入口时，
+            // 继续抓一次完整目录页。移动端详情页常只展示最新三章，不能把它当整本目录。
+            if let entry = LegadoSemanticFallback.catalogEntry(in: tocDocument, base: tocBase),
+               let entrySpec = tocSpec(from: entry.absoluteString, source: source, base: tocBase) {
+                do {
+                    let catalogContext = LegadoRuleContext(
+                        source: source,
+                        baseURL: URL(string: entrySpec.url),
+                        book: ["name": book.name, "author": book.author,
+                               "bookUrl": book.bookURL, "origin": book.bookURL]
+                    )
+                    let catalogResponse = try await fetchPage(
+                        spec: entrySpec,
+                        source: source,
+                        referer: tocBase.absoluteString,
+                        timeout: BookSourceRuntime.shared.catalogTimeout,
+                        context: catalogContext)
+                    let catalogDocument = HTMLDocument.parse(catalogResponse.text)
+                    let catalogBase = catalogResponse.finalURL
+                    let catalogJSON = Self.jsonValue(from: catalogResponse.text)
+                    let catalogParsed = try await parseChapters(
+                        document: catalogDocument,
+                        json: catalogJSON,
+                        base: catalogBase,
+                        source: source,
+                        book: book,
+                        applyOrder: !descendingTOC,
+                        responseText: catalogResponse.text)
+                    if catalogParsed.chapters.count > parsed.chapters.count {
+                        tocDocument = catalogDocument
+                        tocBase = catalogBase
+                        tocJSON = catalogJSON
+                        tocText = catalogResponse.text
+                        parsed = catalogParsed
+                        tocIssue = nil
+                    } else if parsed.chapters.isEmpty, let issue = catalogParsed.issue {
+                        tocIssue = issue
+                    }
+                } catch {
+                    if parsed.chapters.isEmpty {
+                        tocIssue = .requestFailed
+                        tocFailure = error
+                    }
+                }
+            }
+        }
         var chapters = parsed.chapters
         if chapters.isEmpty, let issue = parsed.issue {
             tocIssue = issue
@@ -1294,10 +1349,26 @@ final class BookSourceService {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !listRule.isEmpty else { return configured }
 
-        let fallback = LegadoSemanticFallback.chapters(in: document, book: book, base: base)
+        let fallback = semanticFallbackChapters(document: document,
+                                                base: base,
+                                                source: source,
+                                                book: book,
+                                                applyOrder: applyOrder)
         guard !fallback.isEmpty else { return configured }
+        return (fallback, nil)
+    }
+
+    private func semanticFallbackChapters(document: HTMLDocument,
+                                          base: URL,
+                                          source: BookSource,
+                                          book: RemoteBook,
+                                          applyOrder: Bool) -> [RemoteChapter] {
+        let listRule = source.ruleDictionary("ruleToc")["chapterList"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !listRule.isEmpty else { return [] }
+        let fallback = LegadoSemanticFallback.chapters(in: document, book: book, base: base)
         let reversed = listRule.hasPrefix("-") && applyOrder
-        return (reversed ? Array(fallback.reversed()) : fallback, nil)
+        return reversed ? Array(fallback.reversed()) : fallback
     }
 
     private func parseChaptersUsingRules(document: HTMLDocument,

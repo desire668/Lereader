@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 书架列表视图单元格：左侧封面，右侧书名、作者、当前章节、最后一章与真实阅读进度。
+/// 书架列表视图单元格：左侧封面，右侧书名、作者、当前章节、最新章节与真实阅读进度。
 struct BookListRow: View {
     let book: Book
     let chapterInfo: LibraryChapterInfoStore.Info?
@@ -46,14 +46,10 @@ struct BookListRow: View {
 
     private var lastChapterText: String {
         if let title = chapterInfo?.lastTitle, !title.isEmpty {
-            return "最后一章：\(title)"
+            return "最新章节：\(title)"
         }
-        // 远程书籍不在书架里拉目录，用上次阅读时记录的章数，避免「暂无目录」的误导。
-        if book.isRemote, book.remoteChapterCount > 0 {
-            return "共 \(book.remoteChapterCount) 章"
-        }
-        if isLoadingChapters { return "最后一章：正在获取目录…" }
-        return chapterLoadFailed ? "最后一章：暂无目录" : "最后一章：等待加载"
+        if isLoadingChapters { return "最新章节：正在获取目录…" }
+        return chapterLoadFailed ? "最新章节：暂无目录" : "最新章节：等待加载"
     }
 
     /// 书名遵循阅读设置中的标题字体配置；缺失字体时由 FontProvider 回退系统字体。

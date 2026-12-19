@@ -17,6 +17,13 @@ final class LibraryChapterInfoStore: ObservableObject {
     func isLoading(_ id: UUID) -> Bool { loading.contains(id) }
     func hasFailed(_ id: UUID) -> Bool { failed.contains(id) }
 
+    /// 目录刷新或阅读返回后重新读取一次；远程书只读本地快照，不触发联网。
+    func reload(for book: Book) {
+        infos.removeValue(forKey: book.id)
+        failed.remove(book.id)
+        load(for: book)
+    }
+
     /// 只在首次出现时解析一次；失败也会记录，避免滚动时反复尝试。
     func load(for book: Book) {
         let id = book.id
@@ -24,10 +31,22 @@ final class LibraryChapterInfoStore: ObservableObject {
         loading.insert(id)
         Task { @MainActor in
             defer { loading.remove(id) }
-            // 远程书籍的目录要联网（可能有上万章），书架滚动时绝不触发；
-            // 章数用上次打开阅读器时记录的 remoteChapterCount。
+            // 远程书籍不在这里联网拉目录；优先复用上次打开阅读器 / 详情页时
+            // 保存的本地目录快照，这样书架也能显示章节标题。
             if book.isRemote {
-                failed.insert(id)
+                guard let link = book.remoteLink else { return }
+                let snapshot = await Task.detached(priority: .utility) {
+                    RemoteCatalogStore.load(bookID: id)
+                }.value
+                guard let snapshot,
+                      snapshot.matches(link: link),
+                      !snapshot.entries.isEmpty else {
+                    failed.insert(id)
+                    return
+                }
+                let titles = snapshot.entries.map(\.name)
+                let lastTitle = titles.last(where: { !$0.isEmpty })
+                infos[id] = Info(titles: titles, lastTitle: lastTitle)
                 return
             }
             // TXT 只读已落盘的索引，不在书架列表里触发大文件重新解析。
