@@ -409,7 +409,7 @@ enum LegadoExplore {
 
     /// 阅读 3.0 的 Gson 默认会宽松解析单引号、未加引号的键和尾逗号。
     /// 静态 exploreUrl 不走 JS，这里做等价的语法归一化，避免把合法分类误判为 0 个。
-    private static func normalizeLenientJSON(_ input: String) -> String? {
+    static func normalizeLenientJSON(_ input: String) -> String? {
         let chars = Array(input)
         var output = ""
         var quote: Character?
@@ -523,7 +523,7 @@ enum LegadoExplore {
     }
 
     private static func isIdentifierPart(_ char: Character) -> Bool {
-        isIdentifierStart(char) || char.isNumber
+        isIdentifierStart(char) || char.isNumber || char == "-"
     }
 }
 

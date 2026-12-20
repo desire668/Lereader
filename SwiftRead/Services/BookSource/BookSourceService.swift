@@ -3479,10 +3479,18 @@ final class BookSourceService {
     }
 
     func parseHeaders(_ raw: String) -> [String: String] {
-        guard let data = raw.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [:] }
+        var object: [String: Any]?
+        if let data = trimmed.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            object = parsed
+        } else if let normalized = LegadoExplore.normalizeLenientJSON(trimmed),
+                  let data = normalized.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            object = parsed
         }
+        guard let object else { return [:] }
         return object.reduce(into: [:]) { $0["\($1.key)"] = "\($1.value)" }
     }
 }

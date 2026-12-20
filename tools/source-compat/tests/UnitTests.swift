@@ -6730,6 +6730,48 @@ struct UnitTests {
         check("普通头完全不变", normalHeaders["User-Agent"] ?? "", "Mozilla/5.0")
         check("普通源不新增访客头", "\(normalHeaders.keys.contains("X-Moge-Visitor"))", "false")
 
+        // 22b-2. 单引号 / 未加引号键 / 尾逗号 header（JS 对象字面量写法）
+        let singleQuotedHeader = """
+        {
+        'User-Agent': 'okhttp/4.9.2',
+        'client-device': 'fixture-device',
+        client-version: '2.3.0',
+        'client-name': "fixture.client",
+        'Authorization': 'fixture-token',
+        }
+        """
+        let parsedSingleQuoted = BookSourceService.shared.parseHeaders(singleQuotedHeader)
+        check("单引号 header 完整解析",
+              "\(parsedSingleQuoted.count)",
+              "5")
+        check("单引号 header 保留 User-Agent",
+              parsedSingleQuoted["User-Agent"] ?? "",
+              "okhttp/4.9.2")
+        check("单引号 header 保留 Authorization",
+              parsedSingleQuoted["Authorization"] ?? "",
+              "fixture-token")
+        check("未加引号键 header 保留 client-version",
+              parsedSingleQuoted["client-version"] ?? "",
+              "2.3.0")
+        check("双引号值 header 保留 client-name",
+              parsedSingleQuoted["client-name"] ?? "",
+              "fixture.client")
+        let singleQuotedSource = BookSource(id: UUID(), name: "宽松头测试源", group: "",
+                                            sourceURL: "https://headers.example",
+                                            type: 0, enabled: true, enabledExplore: true,
+                                            exploreURL: "", searchURL: "",
+                                            header: singleQuotedHeader,
+                                            comment: "", weight: 0, lastUpdateTime: 0,
+                                            importedAt: Date(), collectionName: nil,
+                                            rawJSON: Data("{}".utf8))
+        let resolvedSingleQuoted = BookSourceService.shared.resolvedHeaders(for: singleQuotedSource)
+        check("单引号 header 进入实际请求头",
+              resolvedSingleQuoted["Authorization"] ?? "",
+              "fixture-token")
+        check("单引号 header 不丢设备标识",
+              resolvedSingleQuoted["client-device"] ?? "",
+              "fixture-device")
+
         // 22c. 非正文提示识别（结构化字段优先）
         func expectError(_ name: String, _ text: String, _ json: Any?, _ expect: String) {
             do {
