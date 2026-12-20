@@ -24,7 +24,7 @@ xcuserdata/
 # 构建产物
 Payload/
 *.zip
-artifacts/compat-ci/
+artifacts/source-fixture/
 
 # 本地工具与工作区数据
 .workbuddy/
