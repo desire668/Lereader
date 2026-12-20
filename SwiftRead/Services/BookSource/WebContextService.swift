@@ -19,6 +19,9 @@ struct WebContextRunContext {
     var maxRounds: Int = WebReplayPlanner.maxRounds
     /// 地址边界（书源是外部输入，不能无条件信任）。
     var securityPolicy: WebContextSecurityPolicy = .standard
+    var stage: BookSourceBusinessStage = .other
+    var taskID: UUID?
+    var requestContextKey: String = ""
 
     init(pageURL: String,
          referer: String? = nil,
@@ -30,7 +33,10 @@ struct WebContextRunContext {
          scriptTimeout: TimeInterval = 20,
          totalTimeout: TimeInterval = 45,
          maxRounds: Int = WebReplayPlanner.maxRounds,
-         securityPolicy: WebContextSecurityPolicy = .standard) {
+         securityPolicy: WebContextSecurityPolicy = .standard,
+         stage: BookSourceBusinessStage = .other,
+         taskID: UUID? = nil,
+         requestContextKey: String = "") {
         self.pageURL = pageURL
         self.referer = referer
         self.source = source
@@ -42,6 +48,9 @@ struct WebContextRunContext {
         self.totalTimeout = totalTimeout
         self.maxRounds = maxRounds
         self.securityPolicy = securityPolicy
+        self.stage = stage
+        self.taskID = taskID
+        self.requestContextKey = requestContextKey
     }
 }
 
@@ -148,10 +157,76 @@ final class WebContextService {
         }
 
         #if canImport(WebKit)
-        return try await runOnSession(code: trimmed, page: page, context: context)
+        let started = Date()
+        do {
+            let output = try await runOnSession(code: trimmed, page: page, context: context)
+            recordRuntimeState(context: context, page: page,
+                               output: output, error: nil, started: started)
+            return output
+        } catch {
+            recordRuntimeState(context: context, page: page,
+                               output: nil, error: error, started: started)
+            throw error
+        }
         #else
         throw WebContextError.unavailable
         #endif
+    }
+
+    private func recordRuntimeState(context: WebContextRunContext,
+                                    page: URL,
+                                    output: WebContextOutput?,
+                                    error: Error?,
+                                    started: Date) {
+        guard let source = context.source else { return }
+        let declaration = BookSourceDeclaration(source)
+        let now = Date()
+        let stage = context.stage == .other ? .webContext : context.stage
+        let requestContextKey = context.requestContextKey.isEmpty
+            ? "web:\(page.absoluteString)"
+            : context.requestContextKey
+        let scope = RuntimeInferenceScope(
+            sourceID: declaration.sourceID,
+            declarationRevision: declaration.revision.value,
+            stage: stage,
+            requestURL: page.absoluteString,
+            requestContextKey: requestContextKey,
+            taskID: context.taskID ?? UUID())
+        let invalidation = RuntimeInferenceInvalidation.standard(
+            validUntil: now.addingTimeInterval(InferenceStore.shared.defaultLifetime))
+        let duration = max(0, Int(now.timeIntervalSince(started) * 1000))
+        var state: [String: String] = [
+            "status": error == nil ? "succeeded" : "failed",
+            "pageURL": page.absoluteString,
+            "durationMs": "\(duration)",
+            "cookieScope": declaration.cookieScope
+        ]
+        if let output {
+            state["rounds"] = "\(output.rounds)"
+            state["requestCount"] = "\(output.requestCount)"
+        }
+        let records = [
+            BookSourceResponseInferenceAnalyzer.record(
+                scope: scope,
+                kind: .webContextState,
+                value: .object(state),
+                confidence: error == nil ? 1 : 0.5,
+                producedAt: now,
+                dataSource: .webContext,
+                invalidation: invalidation),
+            BookSourceResponseInferenceAnalyzer.record(
+                scope: scope,
+                kind: .pageContext,
+                value: .object([
+                    "pageURL": page.absoluteString,
+                    "referer": context.referer ?? ""
+                ]),
+                confidence: 1,
+                producedAt: now,
+                dataSource: .webContext,
+                invalidation: invalidation)
+        ]
+        InferenceStore.shared.record(records)
     }
 
     /// 把规则结果当作地址使用（`searchUrl` / `tocUrl` 的 `@webjs` 形态）。

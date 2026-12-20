@@ -61,7 +61,15 @@ struct ComicContentService {
         let comicKey = ComicSourceKind.stableComicKey(bookURL: book.bookURL)
         let chapterKey = ComicSourceKind.stableChapterKey(chapter)
 
-        let rule = source.ruleDictionary("ruleContent")
+        let taskID = UUID()
+        let requestContextKey = "comic-chapter:\(chapterKey)"
+        let rule = service.resolvedRuleConfiguration(
+            family: "ruleContent",
+            source: source,
+            stage: .comicContent,
+            taskID: taskID,
+            requestURL: chapter.url.isEmpty ? book.bookURL : chapter.url,
+            requestContextKey: requestContextKey)
         let contentRule = (rule["content"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !contentRule.isEmpty else {
             return ComicContentResult(error: .emptyImageList)
@@ -73,7 +81,9 @@ struct ComicContentService {
             return await webContextContent(rule: webRule,
                                            chapter: chapter,
                                            book: book,
-                                           source: source)
+                                           source: source,
+                                           taskID: taskID,
+                                           requestContextKey: requestContextKey)
         }
 
         // 章节地址可能是 POST 模板（`地址,{method,body,headers}`），
@@ -84,7 +94,10 @@ struct ComicContentService {
         }
 
         let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
-        guard let first = await fetch(spec: spec, source: source, referer: referer, book: book, chapter: chapter) else {
+        guard let first = await fetch(spec: spec, source: source, referer: referer,
+                                      book: book, chapter: chapter,
+                                      taskID: taskID,
+                                      requestContextKey: requestContextKey) else {
             return ComicContentResult(error: .requestFailed("章节页请求失败"))
         }
 
@@ -115,12 +128,20 @@ struct ComicContentService {
                                              base: URL(string: first.finalURL) ?? URL(fileURLWithPath: "/"),
                                              source: source,
                                              limit: Self.maxContentPages)
+            service.recordDynamicPaginationQueue(queue,
+                                                 source: source,
+                                                 stage: .comicContent,
+                                                 taskID: taskID,
+                                                 requestURL: spec.url,
+                                                 requestContextKey: requestContextKey)
             while pages < Self.maxContentPages, !queue.isEmpty {
                 if Task.isCancelled { break }
                 let next = queue.removeFirst()
                 guard visited.insert(next.url).inserted else { continue }
                 guard var page = await fetch(spec: next, source: source, referer: spec.url,
-                                             book: book, chapter: chapter) else { continue }
+                                             book: book, chapter: chapter,
+                                             taskID: taskID,
+                                             requestContextKey: requestContextKey) else { continue }
                 pages += 1
                 page.context.page = pages + 1
                 let pageText = BookSourceService.applyReplaceRegex(evaluate(contentRule, page: page),
@@ -140,6 +161,12 @@ struct ComicContentService {
                                                               base: URL(string: page.finalURL) ?? URL(fileURLWithPath: "/"),
                                                               source: source,
                                                               limit: Self.maxContentPages - pages))
+                service.recordDynamicPaginationQueue(queue,
+                                                     source: source,
+                                                     stage: .comicContent,
+                                                     taskID: taskID,
+                                                     requestURL: page.finalURL,
+                                                     requestContextKey: requestContextKey)
             }
         }
 
@@ -214,7 +241,9 @@ struct ComicContentService {
     private func webContextContent(rule: WebContextRule,
                                    chapter: RemoteChapter,
                                    book: RemoteBook,
-                                   source: BookSource) async -> ComicContentResult {
+                                   source: BookSource,
+                                   taskID: UUID? = nil,
+                                   requestContextKey: String = "") async -> ComicContentResult {
         // 章节地址可能是 POST 模板（`地址,{method,body}`）：先按书源规则展开成真实地址，
         // 再交给网页上下文；展开失败时退回书籍页 / 书源首页。
         let chapterURL: String
@@ -242,7 +271,10 @@ struct ComicContentService {
             chapter: ["title": chapter.name, "url": chapter.url],
             pageTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout),
             scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
-            totalTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout) + 20)
+            totalTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout) + 20,
+            stage: .comicContent,
+            taskID: taskID,
+            requestContextKey: requestContextKey)
 
         let output: String
         do {
@@ -271,14 +303,28 @@ struct ComicContentService {
                        source: BookSource,
                        referer: String?,
                        book: RemoteBook,
-                       chapter: RemoteChapter) async -> Page? {
+                       chapter: RemoteChapter,
+                       taskID: UUID? = nil,
+                       requestContextKey: String = "") async -> Page? {
+        let requestContext = LegadoRuleContext(
+            source: source,
+            baseURL: URL(string: spec.url),
+            book: ["name": book.name,
+                   "author": book.author,
+                   "bookUrl": book.bookURL,
+                   "origin": book.bookURL],
+            chapter: ["title": chapter.name, "url": chapter.url],
+            stage: .comicContent,
+            taskID: taskID,
+            requestContextKey: requestContextKey)
         let response: BookSourceResponse
         do {
             response = try await service.fetchRawPage(
                 spec: spec,
                 source: source,
                 referer: referer,
-                timeout: BookSourceRuntime.shared.contentTimeout
+                timeout: BookSourceRuntime.shared.contentTimeout,
+                context: requestContext
             )
         } catch BookSourceNetworkError.emptyResponse {
             // 章节页取不到时，JS 规则仍可能只靠独立接口拿图（图片接口与章节页分离的站点）。
@@ -291,13 +337,8 @@ struct ComicContentService {
             return nil
         }
         let document = HTMLDocument.parse(response.text)
-        let context = LegadoRuleContext(source: source,
-                                        baseURL: response.finalURL,
-                                        book: ["name": book.name,
-                                               "author": book.author,
-                                               "bookUrl": book.bookURL,
-                                               "origin": book.bookURL],
-                                        chapter: ["title": chapter.name, "url": chapter.url])
+        var context = requestContext
+        context.baseURL = response.finalURL
         return Page(text: response.text,
                     document: document,
                     context: context,

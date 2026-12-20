@@ -10,6 +10,9 @@ struct LegadoRuleContext {
     /// 当前章节（正文规则里可用 chapter.title / chapter.url）
     var chapter: [String: String] = [:]
     var page: Int = 1
+    var stage: BookSourceBusinessStage = .other
+    var taskID: UUID? = nil
+    var requestContextKey: String = ""
 
     /// 当前书籍变量作用域；搜索/发现等无书籍上下文时为空，继续使用书源级变量。
     var bookScopeKey: String? {

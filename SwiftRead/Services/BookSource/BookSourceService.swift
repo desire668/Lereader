@@ -298,17 +298,6 @@ final class BookSourceService {
             return cached.items
         }
 
-        // 阅读 3.0 的 ExploreRule 继承自 SearchRule：ruleExplore 没写的字段回退到 ruleSearch。
-        // 大量「只有搜索规则」的书源靠这条才能在发现页出书。
-        var ruleExplore = source.ruleDictionary("ruleSearch")
-        for (key, value) in source.ruleDictionary("ruleExplore") where !value.isEmpty {
-            ruleExplore[key] = value
-        }
-        let bookListRule = ruleExplore["bookList"] ?? ""
-        guard !bookListRule.isEmpty else {
-            throw BookSourceServiceError.noExploreRule
-        }
-
         let categoryURL = category.url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !categoryURL.isEmpty else {
             throw BookSourceServiceError.ruleFailed("分类地址为空")
@@ -316,12 +305,40 @@ final class BookSourceService {
         guard let spec = prepareRequest(categoryURL, source: source, page: page) else {
             throw BookSourceServiceError.ruleFailed("分类地址为空")
         }
+        let taskID = UUID()
+        let requestContextKey = "explore:\(category.name):\(page)"
+
+        // 阅读 3.0 的 ExploreRule 继承自 SearchRule：ruleExplore 没写的字段回退到 ruleSearch。
+        // 继承只发生在原始声明层；运行时自动回退必须与当前发现阶段一致。
+        var ruleExplore = resolvedRuleConfiguration(
+            family: "ruleSearch",
+            source: source,
+            stage: .explore,
+            taskID: taskID,
+            requestURL: spec.url,
+            requestContextKey: requestContextKey)
+        for (key, value) in resolvedRuleConfiguration(
+            family: "ruleExplore",
+            source: source,
+            stage: .explore,
+            taskID: taskID,
+            requestURL: spec.url,
+            requestContextKey: requestContextKey) where !value.isEmpty {
+            ruleExplore[key] = value
+        }
+        let bookListRule = ruleExplore["bookList"] ?? ""
+        guard !bookListRule.isEmpty else {
+            throw BookSourceServiceError.noExploreRule
+        }
         let started = Date()
         let response: BookSourceResponse
         do {
             let context = LegadoRuleContext(source: source,
                                             baseURL: URL(string: spec.url),
-                                            page: page)
+                                            page: page,
+                                            stage: .explore,
+                                            taskID: taskID,
+                                            requestContextKey: requestContextKey)
             response = try await fetchPage(spec: spec,
                                            source: source,
                                            referer: source.sourceURL,
@@ -427,7 +444,8 @@ final class BookSourceService {
                                            variables: ["key": keyword, "page": "\(page)"],
                                            pageTimeout: TimeInterval(BookSourceRuntime.shared.searchTimeout),
                                            scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
-                                           totalTimeout: TimeInterval(BookSourceRuntime.shared.searchTimeout) + 20)
+                                           totalTimeout: TimeInterval(BookSourceRuntime.shared.searchTimeout) + 20,
+                                           stage: .search)
         let resolved: String
         do {
             resolved = try await WebContextService.shared.resolveURL(rule: webRule, context: context)
@@ -477,10 +495,24 @@ final class BookSourceService {
                                source: BookSource,
                                page: Int) async throws -> [RemoteBook] {
         let spec = try await searchRequestAsync(keyword: keyword, source: source, page: page)
+        let taskID = UUID()
+        let requestContextKey = "search:\(page)"
 
         // 搜索规则可能整段写在 ruleSearch 里，也可能只写了分类规则；缺字段时回退到 ruleExplore。
-        var ruleSearch = source.ruleDictionary("ruleSearch")
-        for (key, value) in source.ruleDictionary("ruleExplore")
+        var ruleSearch = resolvedRuleConfiguration(
+            family: "ruleSearch",
+            source: source,
+            stage: .search,
+            taskID: taskID,
+            requestURL: spec.url,
+            requestContextKey: requestContextKey)
+        for (key, value) in resolvedRuleConfiguration(
+            family: "ruleExplore",
+            source: source,
+            stage: .search,
+            taskID: taskID,
+            requestURL: spec.url,
+            requestContextKey: requestContextKey)
         where (ruleSearch[key] ?? "").isEmpty && !value.isEmpty {
             ruleSearch[key] = value
         }
@@ -491,7 +523,10 @@ final class BookSourceService {
         let context = LegadoRuleContext(source: source,
                                         baseURL: URL(string: spec.url),
                                         variables: ["key": keyword, "page": "\(page)"],
-                                        page: page)
+                                        page: page,
+                                        stage: .search,
+                                        taskID: taskID,
+                                        requestContextKey: requestContextKey)
         let response = try await fetchPage(spec: spec,
                                            source: source,
                                            referer: source.sourceURL,
@@ -527,6 +562,17 @@ final class BookSourceService {
                                                                 base: book.requestSpec) else {
             throw BookSourceServiceError.ruleFailed("书籍地址为空")
         }
+        let detailTaskID = UUID()
+        let detailRequestContextKey = "book:\(book.bookURL):detail"
+        let tocTaskID = UUID()
+        let tocRequestContextKey = "book:\(book.bookURL):toc"
+        let info = resolvedRuleConfiguration(
+            family: "ruleBookInfo",
+            source: source,
+            stage: .bookInfo,
+            taskID: detailTaskID,
+            requestURL: spec.url,
+            requestContextKey: detailRequestContextKey)
         let contentKind = BookContentKindDetector.detectCached(source).kind
         let detailFeature: BookSourceFeature = contentKind == .comic ? .comicDetail : .bookInfo
         let tocFeature: BookSourceFeature = contentKind == .comic ? .comicToc : .toc
@@ -535,7 +581,10 @@ final class BookSourceService {
             source: source,
             baseURL: URL(string: spec.url),
             book: ["name": book.name, "author": book.author,
-                   "bookUrl": book.bookURL, "origin": book.bookURL]
+                   "bookUrl": book.bookURL, "origin": book.bookURL],
+            stage: .bookInfo,
+            taskID: detailTaskID,
+            requestContextKey: detailRequestContextKey
         )
         let response: BookSourceResponse
         do {
@@ -557,8 +606,10 @@ final class BookSourceService {
         let detailBase = resolutionBase(for: response, source: source)
         let context = LegadoRuleContext(source: source, baseURL: detailBase,
                                         book: ["name": book.name, "author": book.author,
-                                               "bookUrl": book.bookURL, "origin": book.bookURL])
-        let info = source.ruleDictionary("ruleBookInfo")
+                                               "bookUrl": book.bookURL, "origin": book.bookURL],
+                                        stage: .bookInfo,
+                                        taskID: detailTaskID,
+                                        requestContextKey: detailRequestContextKey)
         let detailRuleCount = ["name", "author", "kind", "intro", "coverUrl", "lastChapter"]
             .filter { !(info[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .count
@@ -708,7 +759,10 @@ final class BookSourceService {
                             source: source,
                             baseURL: URL(string: tocSpec.url),
                             book: ["name": book.name, "author": book.author,
-                                   "bookUrl": book.bookURL, "origin": book.bookURL]
+                                   "bookUrl": book.bookURL, "origin": book.bookURL],
+                            stage: .toc,
+                            taskID: tocTaskID,
+                            requestContextKey: tocRequestContextKey
                         )
                         let tocResponse = try await fetchPage(spec: tocSpec,
                                                               source: source,
@@ -731,7 +785,13 @@ final class BookSourceService {
             }
         }
 
-        let tocRule = source.ruleDictionary("ruleToc")
+        let tocRule = resolvedRuleConfiguration(
+            family: "ruleToc",
+            source: source,
+            stage: .toc,
+            taskID: tocTaskID,
+            requestURL: tocBase.absoluteString,
+            requestContextKey: tocRequestContextKey)
         let tocListRule = (tocRule["chapterList"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         // `-` 前缀表示倒序目录。多页时必须「整本」倒序：逐页倒序再拼接会乱序，
         // 因此先按页序解析、抓完所有页后统一 reverse 一次。
@@ -743,13 +803,15 @@ final class BookSourceService {
                                                        source: source,
                                                        book: book,
                                                        applyOrder: !descendingTOC,
-                                                       responseText: tocText ?? detailText)
+                                                       responseText: tocText ?? detailText,
+                                                       configuredRule: tocRule)
         if parsed.chapters.isEmpty {
             let fallback = semanticFallbackChapters(document: tocDocument,
                                                     base: tocBase,
                                                     source: source,
                                                     book: book,
-                                                    applyOrder: !descendingTOC)
+                                                    applyOrder: !descendingTOC,
+                                                    rule: tocRule)
             if !fallback.isEmpty {
                 parsed = (fallback, nil)
             }
@@ -762,7 +824,10 @@ final class BookSourceService {
                         source: source,
                         baseURL: URL(string: entrySpec.url),
                         book: ["name": book.name, "author": book.author,
-                               "bookUrl": book.bookURL, "origin": book.bookURL]
+                               "bookUrl": book.bookURL, "origin": book.bookURL],
+                        stage: .toc,
+                        taskID: tocTaskID,
+                        requestContextKey: tocRequestContextKey
                     )
                     let catalogResponse = try await fetchPage(
                         spec: entrySpec,
@@ -780,7 +845,8 @@ final class BookSourceService {
                         source: source,
                         book: book,
                         applyOrder: !descendingTOC,
-                        responseText: catalogResponse.text)
+                        responseText: catalogResponse.text,
+                        tocRule: tocRule)
                     if catalogParsed.chapters.count > parsed.chapters.count {
                         tocDocument = catalogDocument
                         tocBase = catalogBase
@@ -817,7 +883,8 @@ final class BookSourceService {
                                                         source: source,
                                                         book: book,
                                                         applyOrder: !descendingTOC,
-                                                        responseText: tocText)
+                                                        responseText: tocText,
+                                                        taskID: tocTaskID)
             chapters = outcome.chapters
             pagination = outcome.report
         }
@@ -901,7 +968,8 @@ final class BookSourceService {
                                               chapter: context.chapter,
                                               pageTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout),
                                               scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
-                                              totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20)
+                                              totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20,
+                                              stage: .bookInfo)
         guard let output = try? await WebContextService.shared.execute(rule: webRule, context: runContext) else {
             return (fallback, false)
         }
@@ -1191,7 +1259,8 @@ final class BookSourceService {
                                               chapter: context.chapter,
                                               pageTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout),
                                               scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
-                                              totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20)
+                                              totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20,
+                                              stage: .toc)
         return (try? await WebContextService.shared.resolveURL(rule: webRule, context: runContext)) ?? ""
     }
 
@@ -1333,7 +1402,9 @@ final class BookSourceService {
                                source: BookSource,
                                book: RemoteBook,
                                applyOrder: Bool = true,
-                               responseText: String? = nil) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
+                               responseText: String? = nil,
+                               tocRule: [String: String]? = nil) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
+        let resolvedRule = tocRule ?? source.ruleDictionary("ruleToc")
         let configured = try await parseChaptersUsingRules(
             document: document,
             json: json,
@@ -1341,11 +1412,12 @@ final class BookSourceService {
             source: source,
             book: book,
             applyOrder: applyOrder,
-            responseText: responseText
+            responseText: responseText,
+            configuredRule: resolvedRule
         )
         guard configured.chapters.isEmpty else { return configured }
 
-        let listRule = source.ruleDictionary("ruleToc")["chapterList"]?
+        let listRule = resolvedRule["chapterList"]?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !listRule.isEmpty else { return configured }
 
@@ -1353,7 +1425,8 @@ final class BookSourceService {
                                                 base: base,
                                                 source: source,
                                                 book: book,
-                                                applyOrder: applyOrder)
+                                                applyOrder: applyOrder,
+                                                rule: resolvedRule)
         guard !fallback.isEmpty else { return configured }
         return (fallback, nil)
     }
@@ -1362,8 +1435,9 @@ final class BookSourceService {
                                           base: URL,
                                           source: BookSource,
                                           book: RemoteBook,
-                                          applyOrder: Bool) -> [RemoteChapter] {
-        let listRule = source.ruleDictionary("ruleToc")["chapterList"]?
+                                          applyOrder: Bool,
+                                          rule: [String: String]? = nil) -> [RemoteChapter] {
+        let listRule = (rule ?? source.ruleDictionary("ruleToc"))["chapterList"]?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !listRule.isEmpty else { return [] }
         let fallback = LegadoSemanticFallback.chapters(in: document, book: book, base: base)
@@ -1377,8 +1451,9 @@ final class BookSourceService {
                                          source: BookSource,
                                          book: RemoteBook,
                                          applyOrder: Bool = true,
-                                         responseText: String? = nil) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
-        let rule = source.ruleDictionary("ruleToc")
+                                         responseText: String? = nil,
+                                         configuredRule: [String: String]? = nil) async throws -> (chapters: [RemoteChapter], issue: TocIssue?) {
+        let rule = configuredRule ?? source.ruleDictionary("ruleToc")
         var listRule = (rule["chapterList"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !listRule.isEmpty else { return ([], .noRule) }
         // 阅读 3.0 约定：章节目录规则前加 `-` 表示倒序（从最新章到最旧章）。
@@ -1462,7 +1537,8 @@ final class BookSourceService {
                        "bookUrl": book.bookURL, "origin": book.bookURL],
                 pageTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout),
                 scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
-                totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20)
+                totalTimeout: TimeInterval(BookSourceRuntime.shared.catalogTimeout) + 20,
+                stage: .toc)
             guard let output = try? await WebContextService.shared.execute(rule: webRule, context: runContext) else {
                 return ([], .parseFailed)
             }
@@ -1728,7 +1804,8 @@ final class BookSourceService {
                                  responseText: String? = nil,
                                  pageLimit: Int = TocPaginationLimits.maxPages,
                                  pageRetries: Int = TocPaginationLimits.pageRetries,
-                                 fetch: TocPageFetcher? = nil)
+                                 fetch: TocPageFetcher? = nil,
+                                 taskID: UUID? = nil)
         async -> (chapters: [RemoteChapter], report: TocPaginationReport) {
         var merger = TocMerger(seed: seed)
         var report = TocPaginationReport()
@@ -1739,8 +1816,23 @@ final class BookSourceService {
         }
 
         let scopeBook = ["name": book.name, "bookUrl": book.bookURL]
+        let paginationTaskID = taskID ?? UUID()
+        let requestContextKey = "toc:\(book.bookURL)"
+        let configuredRule = resolvedRuleConfiguration(
+            family: "ruleToc",
+            source: source,
+            stage: .toc,
+            taskID: paginationTaskID,
+            requestURL: base.absoluteString,
+            requestContextKey: requestContextKey)
         func makeContext(baseURL: URL, page: Int) -> LegadoRuleContext {
-            LegadoRuleContext(source: source, baseURL: baseURL, book: scopeBook, page: page)
+            LegadoRuleContext(source: source,
+                              baseURL: baseURL,
+                              book: scopeBook,
+                              page: page,
+                              stage: .toc,
+                              taskID: paginationTaskID,
+                              requestContextKey: requestContextKey)
         }
 
         // 首页已是第 1 页：第一批「下一页」按第 2 页求值，`{{page}}` 类模板才有意义。
@@ -1752,13 +1844,21 @@ final class BookSourceService {
                                     source: source,
                                     limit: pageLimit,
                                     responseText: responseText)
+        recordDynamicPaginationQueue(queue,
+                                     source: source,
+                                     stage: .toc,
+                                     taskID: paginationTaskID,
+                                     requestURL: base.absoluteString,
+                                     requestContextKey: requestContextKey)
         var visited: Set<String> = [TocMerger.normalizedURL(base.absoluteString)]
         var pageNumber = 1
         var emptyStreak = 0
         let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
         let loadPage: TocPageFetcher = fetch ?? { spec, referer in
             try await self.fetchTocPage(spec, referer: referer, source: source,
-                                        book: book, page: pageNumber)
+                                        book: book, page: pageNumber,
+                                        taskID: paginationTaskID,
+                                        requestContextKey: requestContextKey)
         }
 
         while !queue.isEmpty {
@@ -1823,7 +1923,8 @@ final class BookSourceService {
                                                      source: source,
                                                      book: book,
                                                      applyOrder: applyOrder,
-                                                     responseText: page.text)
+                                                     responseText: page.text,
+                                                     tocRule: configuredRule)
                 let added = merger.append(parsed.chapters)
                 emptyStreak = added == 0 ? emptyStreak + 1 : 0
                 if emptyStreak >= TocPaginationLimits.emptyPageTolerance {
@@ -1843,6 +1944,12 @@ final class BookSourceService {
                                                          // 而不是把「还有更多」误报成「已取全」。
                                                          limit: max(pageLimit, 1),
                                                          responseText: page.text))
+                recordDynamicPaginationQueue(queue,
+                                             source: source,
+                                             stage: .toc,
+                                             taskID: paginationTaskID,
+                                             requestURL: page.finalURL.absoluteString,
+                                             requestContextKey: requestContextKey)
             } catch let error where Self.isCancellationError(error) {
                 report.stop = .cancelled
                 break
@@ -1888,12 +1995,17 @@ final class BookSourceService {
                               referer: String?,
                               source: BookSource,
                               book: RemoteBook,
-                              page: Int) async throws -> TocFetchedPage {
+                              page: Int,
+                              taskID: UUID? = nil,
+                              requestContextKey: String = "") async throws -> TocFetchedPage {
         let context = LegadoRuleContext(source: source,
                                         baseURL: URL(string: spec.url),
                                         book: ["name": book.name, "author": book.author,
                                                "bookUrl": book.bookURL, "origin": book.bookURL],
-                                        page: page)
+                                        page: page,
+                                        stage: .toc,
+                                        taskID: taskID,
+                                        requestContextKey: requestContextKey)
         let response = try await fetchPage(spec: spec,
                                            source: source,
                                            referer: referer,
@@ -1979,8 +2091,16 @@ final class BookSourceService {
     private func performContent(for chapter: RemoteChapter,
                                 book: RemoteBook,
                                 source: BookSource) async throws -> RemoteChapterContent {
-        let rule = source.ruleDictionary("ruleContent")
-        let contentRule = rule["content"] ?? ""
+        let taskID = UUID()
+        let requestContextKey = "chapter:\(chapter.id)"
+        var rule = resolvedRuleConfiguration(
+            family: "ruleContent",
+            source: source,
+            stage: .content,
+            taskID: taskID,
+            requestURL: chapter.url.isEmpty ? book.bookURL : chapter.url,
+            requestContextKey: requestContextKey)
+        var contentRule = rule["content"] ?? ""
         guard !contentRule.isEmpty else { throw BookSourceServiceError.noContentRule }
 
         // `@webjs:` 规则必须先在章节页的网页上下文里跑脚本（取阅读凭证 + 请求正文），
@@ -1991,20 +2111,33 @@ final class BookSourceService {
                                           chapter: chapter,
                                           book: book,
                                           source: source,
-                                          rule: rule)
+                                          rule: rule,
+                                          taskID: taskID,
+                                          requestContextKey: requestContextKey)
         }
 
         guard !chapter.url.isEmpty,
               let spec = prepareRequest(chapter.url, source: source, base: chapter.requestSpec) else {
             throw BookSourceServiceError.ruleFailed("章节地址为空")
         }
+        rule = resolvedRuleConfiguration(
+            family: "ruleContent",
+            source: source,
+            stage: .content,
+            taskID: taskID,
+            requestURL: spec.url,
+            requestContextKey: requestContextKey)
+        contentRule = rule["content"] ?? ""
 
         let contentContext = LegadoRuleContext(
             source: source,
             baseURL: URL(string: spec.url),
             book: ["name": book.name, "author": book.author,
                    "bookUrl": book.bookURL, "origin": book.bookURL],
-            chapter: ["title": chapter.name, "url": chapter.url]
+            chapter: ["title": chapter.name, "url": chapter.url],
+            stage: .content,
+            taskID: taskID,
+            requestContextKey: requestContextKey
         )
         let response = try await fetchPage(spec: spec,
                                            source: source,
@@ -2015,7 +2148,10 @@ final class BookSourceService {
         var context = LegadoRuleContext(source: source, baseURL: response.finalURL,
                                         book: ["name": book.name, "author": book.author,
                                                "bookUrl": book.bookURL, "origin": book.bookURL],
-                                        chapter: ["title": chapter.name, "url": chapter.url])
+                                        chapter: ["title": chapter.name, "url": chapter.url],
+                                        stage: .content,
+                                        taskID: taskID,
+                                        requestContextKey: requestContextKey)
 
         // 正文响应也可能是 JSON（松鹤阅读的章节接口），模板 `{{$.data...}}` 需要对象根。
         let contentJSON = Self.jsonValue(from: response.text)
@@ -2037,6 +2173,12 @@ final class BookSourceService {
             nextRuleContext.page = 2
             var queue = pageRequests(rule: nextRule, document: document, context: nextRuleContext,
                                      base: baseURL, source: source, limit: 8)
+            recordDynamicPaginationQueue(queue,
+                                         source: source,
+                                         stage: .content,
+                                         taskID: taskID,
+                                         requestURL: spec.url,
+                                         requestContextKey: requestContextKey)
             var visited = Set([spec.url])
             var pages = 0
             while !queue.isEmpty && pages < 8 {
@@ -2050,7 +2192,10 @@ final class BookSourceService {
                     book: ["name": book.name, "author": book.author,
                            "bookUrl": book.bookURL, "origin": book.bookURL],
                     chapter: ["title": chapter.name, "url": chapter.url],
-                    page: pages + 1
+                    page: pages + 1,
+                    stage: .content,
+                    taskID: taskID,
+                    requestContextKey: requestContextKey
                 )
                 let nextResponse: BookSourceResponse
                 do {
@@ -2081,6 +2226,12 @@ final class BookSourceService {
                                                       base: baseURL,
                                                       source: source,
                                                       limit: 8 - pages))
+                recordDynamicPaginationQueue(queue,
+                                             source: source,
+                                             stage: .content,
+                                             taskID: taskID,
+                                             requestURL: baseURL.absoluteString,
+                                             requestContextKey: requestContextKey)
             }
         }
 
@@ -2113,7 +2264,9 @@ final class BookSourceService {
                               chapter: RemoteChapter,
                               book: RemoteBook,
                               source: BookSource,
-                              rule: [String: String]) async throws -> RemoteChapterContent {
+                              rule: [String: String],
+                              taskID: UUID? = nil,
+                              requestContextKey: String = "") async throws -> RemoteChapterContent {
         guard !chapter.url.isEmpty else { throw BookSourceServiceError.ruleFailed("章节地址为空") }
         // 章节地址可能是 POST 模板：先按书源规则展开成真实地址（不联网），
         // 再交给统一页面选择：章节页 → 详情页 → 书源首页。
@@ -2134,7 +2287,10 @@ final class BookSourceService {
             chapter: ["title": chapter.name, "url": chapter.url],
             pageTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout),
             scriptTimeout: TimeInterval(BookSourceRuntime.shared.jsTimeout),
-            totalTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout) + 20)
+            totalTimeout: TimeInterval(BookSourceRuntime.shared.contentTimeout) + 20,
+            stage: .content,
+            taskID: taskID,
+            requestContextKey: requestContextKey)
 
         let output: String
         do {
@@ -2646,6 +2802,110 @@ final class BookSourceService {
 
     // MARK: - 通用：网络
 
+    func resolvedRuleConfiguration(family: String,
+                                   source: BookSource,
+                                   stage: BookSourceBusinessStage,
+                                   taskID: UUID?,
+                                   requestURL: String,
+                                   requestContextKey: String) -> [String: String] {
+        let request = ExecutionContextResolver.makeRequest(
+            url: requestURL,
+            contextKey: requestContextKey,
+            taskID: taskID)
+        let context = ExecutionContextResolver.resolve(source: source,
+                                                       stage: stage,
+                                                       request: request)
+        return RuleConfigurationResolver.resolve(family: family, in: context).resolved
+    }
+
+    private func makeExecutionContext(for spec: LegadoRequestSpec,
+                                      source: BookSource,
+                                      referer: String?,
+                                      ruleContext: LegadoRuleContext?) -> BookSourceExecutionContext {
+        let taskID = ruleContext?.taskID ?? UUID()
+        let contextKey: String
+        if let supplied = ruleContext?.requestContextKey, !supplied.isEmpty {
+            contextKey = supplied
+        } else if let chapterURL = ruleContext?.chapter["url"], !chapterURL.isEmpty {
+            contextKey = "chapter:\(chapterURL)"
+        } else if let bookURL = ruleContext?.book["bookUrl"], !bookURL.isEmpty {
+            contextKey = "book:\(bookURL)"
+        } else {
+            contextKey = "request"
+        }
+        let request = ExecutionContextResolver.makeRequest(
+            url: spec.url,
+            method: spec.method,
+            body: spec.body ?? "",
+            contextKey: contextKey,
+            taskID: taskID)
+        var parameters = ruleContext?.variables ?? [:]
+        parameters["page"] = "\(ruleContext?.page ?? 1)"
+        if let bookURL = ruleContext?.book["bookUrl"], !bookURL.isEmpty {
+            parameters["bookUrl"] = bookURL
+        }
+        if let chapterURL = ruleContext?.chapter["url"], !chapterURL.isEmpty {
+            parameters["chapterUrl"] = chapterURL
+        }
+        let pageContext = BookSourcePageContextSnapshot(
+            pageURL: spec.url,
+            referer: referer,
+            finalURL: nil,
+            sourceScope: source.cookieScope,
+            webContextSessionKey: nil)
+        return ExecutionContextResolver.resolve(
+            source: source,
+            stage: ruleContext?.stage ?? .other,
+            request: request,
+            pageContext: pageContext,
+            parameters: parameters)
+    }
+
+    @discardableResult
+    private func recordResponseInference(_ response: BookSourceResponse,
+                                         spec: LegadoRequestSpec,
+                                         source: BookSource,
+                                         executionContext: BookSourceExecutionContext)
+    -> BookSourceResponse {
+        let input = BookSourceResponseInferenceInput(
+            data: response.data,
+            text: response.text,
+            headers: response.headers,
+            finalURL: response.finalURL.absoluteString,
+            requestMethod: spec.method,
+            requestedCharset: spec.charset ?? source.string("charset"),
+            cookieScope: source.cookieScope)
+        let records = BookSourceResponseInferenceAnalyzer.inspect(
+            scope: executionContext.inferenceScope,
+            input: input,
+            producedAt: Date(),
+            lifetime: InferenceStore.shared.defaultLifetime)
+        InferenceStore.shared.record(records)
+        return response
+    }
+
+    func recordDynamicPaginationQueue(_ queue: [LegadoRequestSpec],
+                                      source: BookSource,
+                                      stage: BookSourceBusinessStage,
+                                      taskID: UUID?,
+                                      requestURL: String,
+                                      requestContextKey: String) {
+        guard !queue.isEmpty else { return }
+        let declaration = BookSourceDeclaration(source)
+        let scope = RuntimeInferenceScope(
+            sourceID: declaration.sourceID,
+            declarationRevision: declaration.revision.value,
+            stage: stage,
+            requestURL: requestURL,
+            requestContextKey: requestContextKey,
+            taskID: taskID)
+        let record = BookSourceResponseInferenceAnalyzer.dynamicPaginationRecord(
+            scope: scope,
+            urls: queue.map(\.url),
+            lifetime: InferenceStore.shared.defaultLifetime)
+        InferenceStore.shared.record(record)
+    }
+
     /// 统一执行一份完整请求描述：动态 header + 规则 header 合并、编码、重试、bodyJs。
     private func fetchPage(spec: LegadoRequestSpec,
                            source: BookSource,
@@ -2655,6 +2915,10 @@ final class BookSourceService {
         let baseHeaders = resolvedHeaders(for: source)
         let headers = BookSourceNetwork.mergeHeaders(base: baseHeaders,
                                                      override: spec.headers)
+        let executionContext = makeExecutionContext(for: spec,
+                                                    source: source,
+                                                    referer: referer,
+                                                    ruleContext: context)
         let canRender = spec.method.uppercased() == "GET"
             && spec.body == nil
             && (spec.type?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -2666,8 +2930,12 @@ final class BookSourceService {
                                                            referer: referer,
                                                            headers: headers,
                                                            timeout: timeout)
-                return applyBodyJs(spec.bodyJs, to: rendered,
-                                   source: source, context: context)
+                let response = applyBodyJs(spec.bodyJs, to: rendered,
+                                           source: source, context: context)
+                return recordResponseInference(response,
+                                               spec: spec,
+                                               source: source,
+                                               executionContext: executionContext)
             } catch {
                 if let webError = error as? WebContextError,
                    case .verificationRequired = webError {
@@ -2708,8 +2976,12 @@ final class BookSourceService {
                                                                referer: referer,
                                                                headers: headers,
                                                                timeout: timeout)
-                    return applyBodyJs(spec.bodyJs, to: rendered,
-                                       source: source, context: context)
+                    let renderedResponse = applyBodyJs(spec.bodyJs, to: rendered,
+                                                       source: source, context: context)
+                    return recordResponseInference(renderedResponse,
+                                                   spec: spec,
+                                                   source: source,
+                                                   executionContext: executionContext)
                 } catch {
                     throw challengeFailure(spec: spec,
                                            source: source,
@@ -2717,7 +2989,12 @@ final class BookSourceService {
                                            headers: headers)
                 }
             }
-            return applyBodyJs(spec.bodyJs, to: response, source: source, context: context)
+            let processed = applyBodyJs(spec.bodyJs, to: response,
+                                        source: source, context: context)
+            return recordResponseInference(processed,
+                                           spec: spec,
+                                           source: source,
+                                           executionContext: executionContext)
         } catch let error as BookSourceNetworkError {
             if canRender, error.httpFailure?.category == .challenge {
                 do {
@@ -2726,8 +3003,12 @@ final class BookSourceService {
                                                                referer: referer,
                                                                headers: headers,
                                                                timeout: timeout)
-                    return applyBodyJs(spec.bodyJs, to: rendered,
-                                       source: source, context: context)
+                    let renderedResponse = applyBodyJs(spec.bodyJs, to: rendered,
+                                                       source: source, context: context)
+                    return recordResponseInference(renderedResponse,
+                                                   spec: spec,
+                                                   source: source,
+                                                   executionContext: executionContext)
                 } catch {
                     throw error
                 }

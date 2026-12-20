@@ -10,6 +10,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 cp "$ROOT/SwiftRead/Models/BookSource.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{BookSourceDeclaration,RuntimeInference,ExecutionContext}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Models/BookContentKind.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Models/TapZoneSettings.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Models/Chapter.swift" "$WORK/"

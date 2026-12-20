@@ -29,7 +29,11 @@ PORT="$(cat "$PORT_FILE")"
 
 cp "$ROOT/SwiftRead/Services/ReaderPerformanceSettings.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/ReaderPerformanceStore.swift" "$WORK/"
-cp "$ROOT/SwiftRead/Services/BookSource/"{BookSourceRuntime,WebCookieJar,BookSourceNetworkSupport,BookSourceNetwork}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Models/BookSource.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Models/BookContentKind.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/RuntimeInference.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/HTMLEntity.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{BookContentKindDetector,XPathEngine,HTMLEngine,WebContextSecurityPolicy,SourceBrowserSupport,BookSourceRuntime,WebCookieJar,BookSourceNetworkSupport,BookSourceNetwork}.swift "$WORK/"
 cp "$ROOT/tools/source-compat/NetworkTestHarness.swift" "$WORK/"
 
 swiftc -Onone -disable-sandbox -o "$WORK/network-tests" "$WORK"/*.swift

@@ -834,37 +834,12 @@ final class BookSourceNetwork {
 
     /// 从 `Content-Type: ...; charset=gbk` 中取字符集。
     static func charsetFromContentType(_ contentType: String?) -> String? {
-        guard let contentType else { return nil }
-        for part in contentType.components(separatedBy: ";").dropFirst() {
-            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.lowercased().hasPrefix("charset=") else { continue }
-            let value = String(trimmed.dropFirst("charset=".count))
-                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'"))
-            if !value.isEmpty { return value }
-        }
-        return nil
+        BookSourceResponseInferenceAnalyzer.charsetFromContentType(contentType)
     }
 
     /// 从 HTML `<meta charset>` / `http-equiv` / XML 声明中识别编码。
     static func sniffHTMLCharset(_ data: Data) -> String? {
-        let prefix = String(decoding: data.prefix(16_384), as: UTF8.self)
-        let patterns = [
-            #"<meta\b[^>]*?charset\s*=\s*["']?\s*([A-Za-z0-9._-]+)"#,
-            #"<\?xml\b[^>]*?encoding\s*=\s*["']([A-Za-z0-9._-]+)["']"#
-        ]
-        let range = NSRange(location: 0, length: (prefix as NSString).length)
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-                  let match = regex.firstMatch(in: prefix, options: [], range: range),
-                  match.numberOfRanges > 1,
-                  let valueRange = Range(match.range(at: 1), in: prefix) else {
-                continue
-            }
-            let name = String(prefix[valueRange])
-                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'"))
-            if !name.isEmpty { return name }
-        }
-        return nil
+        BookSourceResponseInferenceAnalyzer.sniffHTMLCharset(data)
     }
 
     /// 解析 RFC 2397 `data:` URL（明文、percent-encoded、base64）。

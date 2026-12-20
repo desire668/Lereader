@@ -112,20 +112,7 @@ struct TocMerger {
     /// 用字符串处理而不是 `URLComponents`：书源地址里常见未编码的中文与 `&amp;`，
     /// 重建 components 会把它们改写成别的形态，反而破坏请求。
     static func normalizedURL(_ raw: String) -> String {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return "" }
-        // 空 fragment（`...#`）不参与身份。
-        while text.hasSuffix("#") { text.removeLast() }
-
-        guard var components = URLComponents(string: text) else { return text }
-        if let scheme = components.scheme { components.scheme = scheme.lowercased() }
-        if let host = components.host { components.host = host.lowercased() }
-        // 默认端口去掉：`https://a.com:443/x` 与 `https://a.com/x` 是同一页。
-        if (components.scheme == "https" && components.port == 443)
-            || (components.scheme == "http" && components.port == 80) {
-            components.port = nil
-        }
-        return components.string ?? text
+        BookSourceResponseInferenceAnalyzer.normalizedURL(raw)
     }
 }
 
