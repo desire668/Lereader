@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "description": "Known compatibility failures. New failures always fail the gate; remove entries only when the corresponding test is fixed.",
+  "failures": [],
+  "data_guards": {
+    "tools/source-compat/fixtures/source-1174.json": "f0ce183f33f20c465c92efb9a705e9cf170194b0e767861a427933046d48e0cd",
+    "tools/source-compat/fixtures/source-8357.json": "67c316677aa0fa386988f029affe5cce5ff907797d78d5ea445ba1c639223852",
+    "tools/source-compat/fixtures/source-regression-suite.json": "d13af512d698227c025496d97f5eaafa987d10e1156433d5e777a280ef0265ce",
+    "tools/source-compat/fixtures/json-novel-samples.json": "5c013bf4b8e9e1f6f7f40f58066cefc3bc1687db05f03c767595f07718bdc549"
+  }
+}
