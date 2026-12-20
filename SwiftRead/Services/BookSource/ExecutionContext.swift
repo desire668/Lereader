@@ -40,9 +40,11 @@ struct BookSourceExecutionContext: Equatable, Sendable {
     let id: UUID
     let declaration: BookSourceDeclaration
     let stage: BookSourceBusinessStage
+    let scopeKind: RuntimeInferenceScopeKind
     let request: BookSourceRequestDescriptor
     let pageContext: BookSourcePageContextSnapshot?
     let parameters: [String: String]
+    let paginationContextKey: String
     let inferences: [RuntimeInferenceRecord]
     let createdAt: Date
 
@@ -53,13 +55,20 @@ struct BookSourceExecutionContext: Equatable, Sendable {
          pageContext: BookSourcePageContextSnapshot?,
          parameters: [String: String],
          inferences: [RuntimeInferenceRecord],
-         createdAt: Date) {
+         createdAt: Date,
+         scopeKind: RuntimeInferenceScopeKind? = nil,
+         paginationContextKey: String = "") {
         self.id = id
         self.declaration = declaration
         self.stage = stage
+        self.scopeKind = scopeKind ?? RuntimeInferenceScope.inferredScopeKind(
+            stage: stage,
+            requestURL: request.url,
+            requestContextKey: request.contextKey)
         self.request = request
         self.pageContext = pageContext
         self.parameters = parameters
+        self.paginationContextKey = paginationContextKey
         self.inferences = inferences
         self.createdAt = createdAt
     }
@@ -72,7 +81,10 @@ struct BookSourceExecutionContext: Equatable, Sendable {
                               stage: stage,
                               requestURL: request.url,
                               requestContextKey: request.contextKey,
-                              taskID: request.taskID)
+                              taskID: request.taskID,
+                              scopeKind: scopeKind,
+                              paginationContextKey: paginationContextKey,
+                              webContextSessionKey: normalizedSessionKey)
     }
 
     func latestInference(_ kind: RuntimeInferenceKind,
@@ -101,7 +113,18 @@ struct BookSourceExecutionContext: Equatable, Sendable {
                                    pageContext: pageContext,
                                    parameters: parameters,
                                    inferences: inferences ?? self.inferences,
-                                   createdAt: createdAt)
+                                   createdAt: createdAt,
+                                   scopeKind: scopeKind,
+                                   paginationContextKey: paginationContextKey)
+    }
+
+    private var normalizedSessionKey: String? {
+        guard let key = pageContext?.webContextSessionKey?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else {
+            return nil
+        }
+        return key
     }
 }
 
@@ -123,17 +146,29 @@ enum ExecutionContextResolver {
                         request: BookSourceRequestDescriptor,
                         pageContext: BookSourcePageContextSnapshot? = nil,
                         parameters: [String: String] = [:],
+                        scopeKind: RuntimeInferenceScopeKind? = nil,
+                        paginationContextKey: String = "",
                         store: InferenceStore = .shared,
                         at date: Date = Date()) -> BookSourceExecutionContext {
         let declaration = BookSourceDeclaration(source)
         store.invalidate(sourceID: declaration.sourceID,
                          keepingRevision: declaration.revision.value)
+        let resolvedScopeKind = scopeKind ?? RuntimeInferenceScope.inferredScopeKind(
+            stage: stage,
+            requestURL: request.url,
+            requestContextKey: request.contextKey)
+        let sessionKey = pageContext?.webContextSessionKey?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let scope = RuntimeInferenceScope(sourceID: declaration.sourceID,
                                           declarationRevision: declaration.revision.value,
                                           stage: stage,
                                           requestURL: request.url,
                                           requestContextKey: request.contextKey,
-                                          taskID: request.taskID)
+                                          taskID: request.taskID,
+                                          scopeKind: resolvedScopeKind,
+                                          paginationContextKey: paginationContextKey,
+                                          webContextSessionKey: sessionKey?.isEmpty == false
+                                            ? sessionKey : nil)
         let inferences = store.records(for: scope, at: date)
         return BookSourceExecutionContext(declaration: declaration,
                                           stage: stage,
@@ -141,7 +176,9 @@ enum ExecutionContextResolver {
                                           pageContext: pageContext,
                                           parameters: parameters,
                                           inferences: inferences,
-                                          createdAt: date)
+                                          createdAt: date,
+                                          scopeKind: resolvedScopeKind,
+                                          paginationContextKey: paginationContextKey)
     }
 }
 
@@ -168,7 +205,8 @@ struct BookSourceRuleResolution: Equatable, Sendable {
 /// 显式用户覆盖 → 原始声明 → 同阶段且已验证的自动回退 → 通用默认值。
 /// 自动回退只能补声明中的空字段，永不会覆盖已有规则，也不会跨业务阶段生效。
 enum RuleConfigurationResolver {
-    static let minimumFallbackConfidence = 0.6
+    static let minimumFallbackConfidence =
+        RuntimeInferencePolicy.minimumBehaviorChangeConfidence
 
     static func resolve(family: String,
                         in context: BookSourceExecutionContext,
@@ -188,32 +226,95 @@ enum RuleConfigurationResolver {
         }
 
         var applied: [String] = []
-        if supportsInferenceFallback(family: family, stage: context.stage) {
-            let fallbacks = context.inferences
-                .filter {
-                    $0.kind == .ruleFallback
-                        && $0.isValid(at: date)
-                        && isApplicable($0, to: context)
-                        && $0.confidence >= minimumFallbackConfidence
-                }
-                .sorted { $0.producedAt > $1.producedAt }
-
-            for inference in fallbacks {
-                guard let payload = inference.value.objectValue,
-                      payload["family"] == family,
-                      let field = payload["field"]?
-                        .trimmingCharacters(in: .whitespacesAndNewlines),
-                      !field.isEmpty,
-                      let rule = payload["rule"],
-                      !rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      (resolved[field] ?? "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    continue
-                }
-                resolved[field] = rule
-                sources[field] = .validatedInference
-                applied.append(field)
+        let fallbackEnabled = supportsInferenceFallback(family: family, stage: context.stage)
+        let fallbacks = context.inferences
+            .filter { $0.kind == .ruleFallback }
+            .sorted { $0.producedAt > $1.producedAt }
+        for inference in fallbacks {
+            guard inference.isValid(at: date) else {
+                audit(inference,
+                      in: context,
+                      adoption: .rejectedExpired,
+                      target: family,
+                      failureReason: "inference-expired",
+                      at: date)
+                continue
             }
+            guard isApplicable(inference, to: context) else {
+                audit(inference,
+                      in: context,
+                      adoption: .rejectedOutOfScope,
+                      target: family,
+                      failureReason: "scope-mismatch",
+                      at: date)
+                continue
+            }
+            guard fallbackEnabled else {
+                audit(inference,
+                      in: context,
+                      adoption: .rejectedOutOfScope,
+                      target: family,
+                      failureReason: "stage-or-family-mismatch",
+                      at: date)
+                continue
+            }
+            guard inference.confidence >= minimumFallbackConfidence else {
+                audit(inference,
+                      in: context,
+                      adoption: .rejectedLowConfidence,
+                      target: family,
+                      failureReason: "confidence-below-threshold",
+                      at: date)
+                continue
+            }
+            guard let payload = inference.value.objectValue,
+                  payload["family"] == family,
+                  let field = payload["field"]?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !field.isEmpty,
+                  let rule = payload["rule"],
+                  !rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                audit(inference,
+                      in: context,
+                      adoption: .rejectedInvalidPayload,
+                      target: family,
+                      failureReason: "invalid-rule-fallback-payload",
+                      at: date)
+                continue
+            }
+            let target = "\(family).\(field)"
+            let current = (resolved[field] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !current.isEmpty {
+                let adoption: RuntimeInferenceAdoption
+                let failureReason: String
+                switch sources[field] {
+                case .explicitUser:
+                    adoption = .overriddenByUser
+                    failureReason = "user-override-present"
+                case .validatedInference:
+                    adoption = .superseded
+                    failureReason = "higher-priority-inference-applied"
+                case .declaration, .defaultValue, .none:
+                    adoption = .overriddenByDeclaration
+                    failureReason = "declared-rule-present"
+                }
+                audit(inference,
+                      in: context,
+                      adoption: adoption,
+                      target: target,
+                      failureReason: failureReason,
+                      at: date)
+                continue
+            }
+            resolved[field] = rule
+            sources[field] = .validatedInference
+            applied.append(field)
+            audit(inference,
+                  in: context,
+                  adoption: .adopted,
+                  target: target,
+                  at: date)
         }
 
         for (key, value) in defaults
@@ -252,5 +353,29 @@ enum RuleConfigurationResolver {
         case .webContext, .other:
             return false
         }
+    }
+
+    private static func audit(_ inference: RuntimeInferenceRecord,
+                              in context: BookSourceExecutionContext,
+                              adoption: RuntimeInferenceAdoption,
+                              target: String?,
+                              failureReason: String? = nil,
+                              at timestamp: Date? = nil) {
+        let fellBack = adoption != .adopted
+        RuntimeInferenceAuditLog.shared.append(
+            sourceID: context.declaration.sourceID,
+            sourceName: context.declaration.name,
+            stage: context.stage,
+            scopeKind: inference.scope.scopeKind,
+            kind: inference.kind,
+            dataSource: inference.dataSource,
+            confidence: inference.confidence,
+            evidence: inference.evidence,
+            adoption: adoption,
+            fellBack: fellBack,
+            target: target,
+            failureReason: failureReason,
+            requestURL: inference.scope.requestURL,
+            timestamp: timestamp ?? context.createdAt)
     }
 }

@@ -1,0 +1,524 @@
+{
+  "category": "runtime-inference",
+  "cases": [
+    {
+      "id": "inference.json.top-array",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["Runtime Inference Engine", "JSONSerialization"],
+      "capabilities": ["JSON 结构识别", "顶层数组", "响应 MIME", "字符集"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "json/top-array.json",
+      "expected": {
+        "finalURL": "https://fixture.example/api/books",
+        "headers": {"Content-Type": "application/json; charset=utf-8"},
+        "preferredContentKind": "json",
+        "recordChecks": [
+          {"kind": "responseMIME", "field": "text", "expected": "application/json"},
+          {"kind": "responseMIME", "field": "confidence", "expected": "1.00"},
+          {"kind": "responseMIME", "field": "dataSource", "expected": "responseHeader"},
+          {"kind": "responseContentKind", "field": "text", "expected": "json"},
+          {"kind": "responseContentKind", "field": "confidence", "expected": "0.98"},
+          {"kind": "responseCharset", "field": "text", "expected": "utf-8"},
+          {"kind": "responseCharset", "field": "confidence", "expected": "0.96"},
+          {"kind": "jsonStructure", "field": "object.root", "key": "root", "expected": "array"},
+          {"kind": "jsonStructure", "field": "object.maxDepth", "key": "maxDepth", "expected": "3"},
+          {"kind": "jsonStructure", "field": "object.itemCount", "key": "itemCount", "expected": "2"},
+          {"kind": "jsonStructure", "field": "object.objectCount", "key": "objectCount", "expected": "2"},
+          {"kind": "jsonStructure", "field": "evidence", "contains": "json-parse-success", "expected": "true"}
+        ]
+      }
+    },
+    {
+      "id": "inference.low-confidence.markup",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["Runtime Inference Engine", "Confidence Policy"],
+      "capabilities": ["字符串特征低置信度", "MIME 继承置信度", "低置信度不改变解析行为"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "html/markup-guess.html",
+      "expected": {
+        "finalURL": "https://fixture.example/markup-guess",
+        "headers": {},
+        "preferredContentKind": "",
+        "recordChecks": [
+          {"kind": "responseContentKind", "field": "text", "expected": "html"},
+          {"kind": "responseContentKind", "field": "confidence", "expected": "0.55"},
+          {"kind": "responseContentKind", "field": "dataSource", "expected": "stringHeuristic"},
+          {"kind": "responseMIME", "field": "text", "expected": "text/html"},
+          {"kind": "responseMIME", "field": "confidence", "expected": "0.55"},
+          {"kind": "responseMIME", "field": "dataSource", "expected": "responseBody"},
+          {"kind": "responseCharset", "field": "text", "expected": "utf-8"},
+          {"kind": "responseCharset", "field": "confidence", "expected": "0.72"}
+        ]
+      }
+    },
+    {
+      "id": "inference.json.nested",
+      "group": "Runtime Inference Tests",
+      "stage": "bookInfo",
+      "technologies": ["Runtime Inference Engine", "JSONSerialization"],
+      "capabilities": ["嵌套 JSON", "深度识别", "对象与数组计数"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "json/nested.json",
+      "expected": {
+        "finalURL": "https://fixture.example/api/book/91",
+        "headers": {"Content-Type": "application/json; charset=utf-8"},
+        "recordChecks": [
+          {"kind": "responseContentKind", "field": "text", "expected": "json"},
+          {"kind": "jsonStructure", "field": "object.root", "key": "root", "expected": "object"},
+          {"kind": "jsonStructure", "field": "object.maxDepth", "key": "maxDepth", "expected": "5"},
+          {"kind": "jsonStructure", "field": "object.objectCount", "key": "objectCount", "expected": "4"},
+          {"kind": "jsonStructure", "field": "object.arrayCount", "key": "arrayCount", "expected": "1"},
+          {"kind": "jsonStructure", "field": "object.fieldCount", "key": "fieldCount", "expected": "1"}
+        ]
+      }
+    },
+    {
+      "id": "inference.html.dom",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["Runtime Inference Engine", "HTMLDocument"],
+      "capabilities": ["HTML DOM 识别", "结构统计", "无响应头 MIME 推断"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "html/search-basic.html",
+      "expected": {
+        "finalURL": "https://fixture.example/search?q=fixture",
+        "headers": {},
+        "recordChecks": [
+          {"kind": "responseMIME", "field": "text", "expected": "text/html"},
+          {"kind": "responseMIME", "field": "confidence", "expected": "0.82"},
+          {"kind": "responseMIME", "field": "dataSource", "expected": "responseBody"},
+          {"kind": "responseContentKind", "field": "text", "expected": "html"},
+          {"kind": "responseContentKind", "field": "confidence", "expected": "0.97"},
+          {"kind": "responseCharset", "field": "text", "expected": "utf-8"},
+          {"kind": "responseCharset", "field": "confidence", "expected": "0.72"},
+          {"kind": "htmlStructure", "field": "object.paragraphs", "key": "paragraphs", "expected": "2"},
+          {"kind": "htmlStructure", "field": "object.links", "key": "links", "expected": "4"},
+          {"kind": "htmlStructure", "field": "object.images", "key": "images", "expected": "2"},
+          {"kind": "pageContextRequirement", "field": "object.required", "key": "required", "expected": "false"}
+        ]
+      }
+    },
+    {
+      "id": "inference.html.embedded-json",
+      "group": "Runtime Inference Tests",
+      "stage": "bookInfo",
+      "technologies": ["Runtime Inference Engine", "HTMLDocument", "JSONSerialization"],
+      "capabilities": ["HTML 内嵌 JSON", "脚本类型识别", "内嵌结构特征"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "html/embedded-json.html",
+      "expected": {
+        "finalURL": "https://fixture.example/book/embedded",
+        "headers": {"Content-Type": "text/html; charset=utf-8"},
+        "recordChecks": [
+          {"kind": "responseContentKind", "field": "text", "expected": "html"},
+          {"kind": "jsonStructure", "field": "dataSource", "expected": "embeddedJSON"},
+          {"kind": "jsonStructure", "field": "object.root", "key": "root", "expected": "object"},
+          {"kind": "jsonStructure", "field": "object.maxDepth", "key": "maxDepth", "expected": "5"},
+          {"kind": "jsonStructure", "field": "object.objectCount", "key": "objectCount", "expected": "4"},
+          {"kind": "jsonStructure", "field": "evidence", "contains": "embedded-json", "expected": "true"}
+        ]
+      }
+    },
+    {
+      "id": "inference.mime.body-conflict",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["Runtime Inference Engine", "HTMLDocument"],
+      "capabilities": ["错误 MIME", "响应内容优先于错误声明", "冲突证据"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "html/search-basic.html",
+      "expected": {
+        "finalURL": "https://fixture.example/mislabeled-search",
+        "headers": {"Content-Type": "application/json"},
+        "recordChecks": [
+          {"kind": "responseMIME", "field": "text", "expected": "application/json"},
+          {"kind": "responseContentKind", "field": "text", "expected": "html"},
+          {"kind": "responseContentKind", "field": "confidence", "expected": "0.97"},
+          {"kind": "responseContentKind", "field": "evidence", "contains": "mime-body-conflict:application/json->text/html", "expected": "true"}
+        ]
+      }
+    },
+    {
+      "id": "inference.charset.gbk-heuristic",
+      "group": "Runtime Inference Tests",
+      "stage": "content",
+      "technologies": ["Runtime Inference Engine", "GB18030"],
+      "capabilities": ["编码异常", "低置信度编码推断", "回退证据"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "encoding/gbk-base64.txt",
+      "expected": {
+        "base64": true,
+        "decodedEncoding": "gb18030",
+        "finalURL": "https://fixture.example/chapter/gbk",
+        "headers": {},
+        "recordChecks": [
+          {"kind": "responseContentKind", "field": "text", "expected": "html"},
+          {"kind": "responseMIME", "field": "text", "expected": "text/html"},
+          {"kind": "responseCharset", "field": "text", "expected": "gb18030"},
+          {"kind": "responseCharset", "field": "confidence", "expected": "0.35"},
+          {"kind": "responseCharset", "field": "dataSource", "expected": "stringHeuristic"},
+          {"kind": "responseCharset", "field": "evidence", "contains": "gb18030-decode-success", "expected": "true"}
+        ]
+      }
+    },
+    {
+      "id": "inference.xml.structure",
+      "group": "Runtime Inference Tests",
+      "stage": "toc",
+      "technologies": ["Runtime Inference Engine", "XMLParser"],
+      "capabilities": ["XML 识别", "根部节点", "元素层级统计"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "xml/feed.xml",
+      "expected": {
+        "finalURL": "https://fixture.example/feed.xml",
+        "headers": {"Content-Type": "application/xml; charset=utf-8"},
+        "recordChecks": [
+          {"kind": "responseContentKind", "field": "text", "expected": "xml"},
+          {"kind": "responseContentKind", "field": "confidence", "expected": "0.96"},
+          {"kind": "xmlStructure", "field": "object.root", "key": "root", "expected": "feed"},
+          {"kind": "xmlStructure", "field": "object.elementCount", "key": "elementCount", "expected": "5"},
+          {"kind": "xmlStructure", "field": "object.maxDepth", "key": "maxDepth", "expected": "3"}
+        ]
+      }
+    },
+    {
+      "id": "inference.toc.links-and-pagination",
+      "group": "Runtime Inference Tests",
+      "stage": "toc",
+      "technologies": ["Runtime Inference Engine", "HTMLDocument", "URL Resolution"],
+      "capabilities": ["动态章节链接", "分页地址", "相对 URL 归一化"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "html/toc-page1.html",
+      "expected": {
+        "finalURL": "https://fixture.example/book/1001",
+        "headers": {"Content-Type": "text/html; charset=utf-8"},
+        "recordChecks": [
+          {"kind": "dynamicChapterLinks", "field": "list", "expected": "https://fixture.example/read/3001|https://fixture.example/read/3002|https://fixture.example/read/3003"},
+          {"kind": "dynamicChapterLinks", "field": "confidence", "expected": "0.92"},
+          {"kind": "inferredPaginationURLs", "field": "list", "expected": "https://fixture.example/book/1001?page=2"},
+          {"kind": "inferredPaginationURLs", "field": "confidence", "expected": "0.93"}
+        ]
+      }
+    },
+    {
+      "id": "inference.content.structure-and-pagination",
+      "group": "Runtime Inference Tests",
+      "stage": "content",
+      "technologies": ["Runtime Inference Engine", "HTMLDocument"],
+      "capabilities": ["正文数据结构", "段落与图片统计", "分页正文地址"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "html/paginated-content.html",
+      "expected": {
+        "finalURL": "https://fixture.example/chapter/3001?page=1",
+        "headers": {"Content-Type": "text/html; charset=utf-8"},
+        "recordChecks": [
+          {"kind": "inferredPaginationURLs", "field": "list", "expected": "https://fixture.example/chapter/3001?page=2"},
+          {"kind": "contentStructure", "field": "object.kind", "key": "kind", "expected": "html"},
+          {"kind": "contentStructure", "field": "object.paragraphCount", "key": "paragraphCount", "expected": "1"},
+          {"kind": "contentStructure", "field": "object.imageCount", "key": "imageCount", "expected": "0"},
+          {"kind": "contentStructure", "field": "confidence", "expected": "0.90"},
+          {"kind": "pageContextRequirement", "field": "object.required", "key": "required", "expected": "false"}
+        ]
+      }
+    },
+    {
+      "id": "inference.page-context.dynamic",
+      "group": "Runtime Inference Tests",
+      "stage": "content",
+      "technologies": ["Runtime Inference Engine", "HTMLDocument"],
+      "capabilities": ["页面上下文需求识别", "动态网络调用特征", "静态空壳识别"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-response",
+      "input": "webcontext/dynamic-render.html",
+      "expected": {
+        "finalURL": "https://fixture.example/chapter/dynamic",
+        "headers": {"Content-Type": "text/html; charset=utf-8"},
+        "recordChecks": [
+          {"kind": "pageContextRequirement", "field": "object.required", "key": "required", "expected": "true"},
+          {"kind": "pageContextRequirement", "field": "confidence", "expected": "0.92"},
+          {"kind": "pageContextRequirement", "field": "evidence", "contains": "runtime-network-call", "expected": "true"}
+        ]
+      }
+    },
+    {
+      "id": "inference.resolution.priority-and-audit",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["Rule Configuration Resolver", "Runtime Inference Audit Log"],
+      "capabilities": ["用户优先", "声明优先", "低置信度回退", "过期失效", "跨阶段隔离", "审计原因"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-resolution",
+      "input": "inference/source.json",
+      "expected": {
+        "stage": "search",
+        "family": "ruleSearch",
+        "url": "https://fixture.example/inference/search?q=1",
+        "contextKey": "search:priority",
+        "paginationContextKey": "search:priority:p1",
+        "webContextSessionKey": "web-session-1",
+        "userOverrides": {"name": "class.explicit-name"},
+        "defaults": {"defaultOnly": "class.default"},
+        "fallbacks": [
+          {"family": "ruleSearch", "field": "author", "rule": "class.inferred-author", "confidence": 0.95},
+          {"family": "ruleSearch", "field": "author", "rule": "class.older-author", "confidence": 0.9},
+          {"family": "ruleSearch", "field": "bookList", "rule": "class.inferred-list", "confidence": 0.99},
+          {"family": "ruleSearch", "field": "name", "rule": "class.inferred-name", "confidence": 0.99},
+          {"family": "ruleSearch", "field": "cover", "rule": "class.low-cover", "confidence": 0.79},
+          {"family": "ruleToc", "field": "tocOnly", "rule": "class.cross-stage", "confidence": 1.0, "scopeStage": "toc", "scopeKind": "toc"},
+          {"family": "ruleSearch", "field": "expiring", "rule": "class.expired", "confidence": 0.9, "expired": true},
+          {"family": "ruleSearch", "field": "broken", "confidence": 0.95}
+        ],
+        "expectedResolved": {
+          "bookList": "class.declared-list",
+          "name": "class.explicit-name",
+          "author": "class.inferred-author",
+          "cover": "",
+          "tocOnly": "",
+          "expiring": "",
+          "broken": "",
+          "defaultOnly": "class.default"
+        },
+        "expectedSources": {
+          "bookList": "declaration",
+          "name": "explicitUser",
+          "author": "validatedInference",
+          "defaultOnly": "defaultValue"
+        },
+        "expectedApplied": ["author"],
+        "expectedAudit": [
+          "true|",
+          "false|higher-priority-inference-applied",
+          "false|declared-rule-present",
+          "false|user-override-present",
+          "false|confidence-below-threshold",
+          "false|scope-mismatch",
+          "false|inference-expired",
+          "false|invalid-rule-fallback-payload"
+        ],
+        "forbiddenAuditText": ["class.inferred-author", "class.explicit-name", "web-session-1"]
+      }
+    },
+    {
+      "id": "inference.audit.redaction",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["Runtime Inference Engine", "Runtime Inference Audit Log"],
+      "capabilities": ["审计字段", "URL 查询参数脱敏", "不记录请求凭据"],
+      "sourceCategory": "人工构造脱敏样本",
+      "privacy": "仅含人工假秘密用于断言日志脱敏，不含真实凭据",
+      "probe": "inference-audit",
+      "input": "json/top-array.json",
+      "expected": {
+        "checks": {
+          "hasEntries": "true",
+          "sourceMatches": "true",
+          "maskedURL": "true",
+          "observedOnly": "true",
+          "secretLeaked": "false",
+          "metadataComplete": "true",
+          "coreKindsPresent": "true"
+        }
+      }
+    },
+    {
+      "id": "inference.invalidation.ttl",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["InferenceStore"],
+      "capabilities": ["TTL 失效", "过期清理"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-invalidation",
+      "input": "inference/source.json",
+      "expected": {
+        "scenario": "ttl",
+        "checks": {
+          "before": "active",
+          "removed": "1",
+          "after": "expired",
+          "remaining": "0"
+        }
+      }
+    },
+    {
+      "id": "inference.invalidation.response-type-change",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["InferenceStore"],
+      "capabilities": ["响应类型变化", "派生结构失效", "同作用域自动回退失效"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-invalidation",
+      "input": "inference/source.json",
+      "expected": {
+        "scenario": "response-type-change",
+        "checks": {
+          "contentKind": "html",
+          "dependents": "removed",
+          "fallback": "removed",
+          "otherScope": "present"
+        }
+      }
+    },
+    {
+      "id": "inference.invalidation.reimport",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["BookSourceDeclaration", "ExecutionContextResolver"],
+      "capabilities": ["书源重新导入", "声明修订号变化", "旧推断隔离", "原始 JSON 保持一致"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-invalidation",
+      "input": "inference/source.json",
+      "expected": {
+        "scenario": "reimport",
+        "checks": {
+          "revision": "changed",
+          "rawJSON": "unchanged",
+          "inferences": "0"
+        }
+      }
+    },
+    {
+      "id": "inference.invalidation.url-scope",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["InferenceStore", "RuntimeInferenceScope"],
+      "capabilities": ["URL 作用域隔离", "不同 URL 不共享推断"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-invalidation",
+      "input": "inference/source.json",
+      "expected": {
+        "scenario": "url-scope",
+        "checks": {
+          "original": "present",
+          "changedURL": "missing"
+        }
+      }
+    },
+    {
+      "id": "inference.invalidation.reimport-store",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["BookSourceStore", "InferenceStore"],
+      "capabilities": ["覆盖导入显式失效", "同字节重新导入", "原 ID 保持"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-invalidation",
+      "input": "inference/source.json",
+      "expected": {
+        "scenario": "reimport-store",
+        "checks": {
+          "replaced": "1",
+          "idPreserved": "true",
+          "rawJSON": "unchanged",
+          "revision": "same",
+          "revisionAfterReload": "same",
+          "inference": "removed"
+        }
+      }
+    },
+    {
+      "id": "inference.invalidation.pagination-scope",
+      "group": "Runtime Inference Tests",
+      "stage": "content",
+      "technologies": ["InferenceStore", "RuntimeInferenceScope"],
+      "capabilities": ["章节分页作用域", "分页上下文隔离"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-invalidation",
+      "input": "inference/source.json",
+      "expected": {
+        "scenario": "pagination-scope",
+        "checks": {
+          "original": "present",
+          "changedPagination": "missing"
+        }
+      }
+    },
+    {
+      "id": "inference.invalidation.web-session",
+      "group": "Runtime Inference Tests",
+      "stage": "content",
+      "technologies": ["InferenceStore", "RuntimeInferenceScope"],
+      "capabilities": ["WebContext 会话失效", "跨书源状态隔离"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-invalidation",
+      "input": "inference/source.json",
+      "expected": {
+        "scenario": "web-session",
+        "checks": {
+          "rebuiltSource": "removed",
+          "unrelatedSource": "present"
+        }
+      }
+    },
+    {
+      "id": "inference.codable.legacy-compatibility",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["Codable", "RuntimeInferenceScope", "RuntimeInferenceRecord"],
+      "capabilities": ["旧版推断数据解码", "缺省字段推导", "新旧编码往返"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-invalidation",
+      "input": "inference/source.json",
+      "expected": {
+        "scenario": "legacy-codable",
+        "checks": {
+          "scopeKind": "search",
+          "pagination": "empty",
+          "webSession": "nil",
+          "evidence": "0",
+          "normalizedURL": "https://legacy.example/api?q=1",
+          "roundTrip": "ok"
+        }
+      }
+    },
+    {
+      "id": "inference.concurrent-isolation",
+      "group": "Runtime Inference Tests",
+      "stage": "search",
+      "technologies": ["Runtime Inference Engine", "InferenceStore", "Swift Concurrency"],
+      "capabilities": ["多书源并发隔离", "JSON 与 HTML 响应隔离", "章节分页隔离"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "inference-concurrency",
+      "input": "json/nested.json",
+      "resources": {"html": "html/search-basic.html"},
+      "expected": {
+        "checks": {
+          "sourceContent": "isolated",
+          "sourceStructure": "isolated",
+          "chapterPagination": "isolated"
+        }
+      }
+    }
+  ]
+}

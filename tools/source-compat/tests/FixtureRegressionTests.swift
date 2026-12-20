@@ -35,7 +35,8 @@ private final class FixtureReport {
         "Request Compatibility Tests",
         "WebContext Tests",
         "End-to-End Offline Tests",
-        "Regression Tests"
+        "Regression Tests",
+        "Runtime Inference Tests"
     ]
     private var samples: [String: (group: String, stage: String, failed: Bool)] = [:]
     private var groupAssertionCounts: [String: Int] = [:]
@@ -221,6 +222,754 @@ private func resolvedRules(source: BookSource,
                                                    request: request,
                                                    store: store)
     return RuleConfigurationResolver.resolve(family: family, in: context).resolved
+}
+
+private func businessStage(_ raw: String?) -> BookSourceBusinessStage {
+    guard let raw, let stage = BookSourceBusinessStage(rawValue: raw) else {
+        return .other
+    }
+    return stage
+}
+
+private func inferenceScopeKind(_ raw: String?) -> RuntimeInferenceScopeKind? {
+    guard let raw else { return nil }
+    return RuntimeInferenceScopeKind(rawValue: raw)
+}
+
+private func stringHeaders(_ value: Any?) -> [String: String] {
+    guard let dictionary = value as? [String: Any] else { return [:] }
+    return dictionary.reduce(into: [:]) { result, entry in
+        if let text = entry.value as? String {
+            result[entry.key] = text
+        }
+    }
+}
+
+private func decodeGB18030(_ data: Data) -> String? {
+    let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+        CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+    return String(data: data, encoding: encoding)
+}
+
+private func inferenceCheckValue(_ check: [String: String],
+                                 records: [RuntimeInferenceRecord]) -> String {
+    guard let rawKind = check["kind"],
+          let kind = RuntimeInferenceKind(rawValue: rawKind),
+          let record = records.last(where: { $0.kind == kind }),
+          let field = check["field"] else {
+        return "missing"
+    }
+    switch field {
+    case "text":
+        return record.value.textValue ?? "missing"
+    case "list":
+        return record.value.listValue?.joined(separator: "|") ?? "missing"
+    case "confidence":
+        return String(format: "%.2f", record.confidence)
+    case "dataSource":
+        return record.dataSource.rawValue
+    case "evidence":
+        return record.evidence.contains(check["contains"] ?? "") ? "true" : "false"
+    default:
+        if field.hasPrefix("object.") {
+            let key = check["key"] ?? String(field.dropFirst("object.".count))
+            return record.value.objectValue?[key] ?? "missing"
+        }
+        return "unsupported-field:\(field)"
+    }
+}
+
+private func compareResultChecks(report: FixtureReport,
+                                 fixtureCase: FixtureCase,
+                                 actual: [String: String],
+                                 expectedValue: Any?) {
+    let expected = expectedValue as? [String: String] ?? [:]
+    for key in expected.keys.sorted() {
+        report.check(sampleID: fixtureCase.id,
+                     group: fixtureCase.group,
+                     stage: fixtureCase.stage,
+                     assertion: key,
+                     actual: actual[key] ?? "missing",
+                     expected: expected[key] ?? "missing")
+    }
+}
+
+private func runInferenceResponse(fixtureCase: FixtureCase,
+                                  root: URL,
+                                  report: FixtureReport) throws {
+    let expected = fixtureCase.expected
+    let encoded = try loadString(fixtureCase.input, root: root)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    let data: Data
+    if expected["base64"] as? Bool == true {
+        guard let decoded = Data(base64Encoded: encoded,
+                                 options: [.ignoreUnknownCharacters]) else {
+            throw NSError(domain: "M22Fixtures", code: 10,
+                          userInfo: [NSLocalizedDescriptionKey: "Base64 解码失败"])
+        }
+        data = decoded
+    } else {
+        data = try loadData(fixtureCase.input, root: root)
+    }
+    let text: String
+    if let encoding = expected["decodedEncoding"] as? String,
+       encoding.lowercased().contains("gb") {
+        text = decodeGB18030(data) ?? String(decoding: data, as: UTF8.self)
+    } else {
+        text = String(data: data, encoding: .utf8)
+            ?? String(decoding: data, as: UTF8.self)
+    }
+    let finalURL = expected["finalURL"] as? String ?? "https://fixture.example/"
+    let stage = businessStage(expected["stage"] as? String ?? fixtureCase.stage)
+    let scope = RuntimeInferenceScope(
+        sourceID: UUID(uuidString: "00000000-0000-0000-0000-000000000022")!,
+        declarationRevision: "fixture-declaration",
+        stage: stage,
+        requestURL: finalURL,
+        requestContextKey: "fixture:\(fixtureCase.id)",
+        taskID: UUID(uuidString: "00000000-0000-0000-0000-000000000023")!,
+        scopeKind: inferenceScopeKind(expected["scopeKind"] as? String))
+    let batch = RuntimeInferenceEngine.inspectResponse(
+        scope: scope,
+        input: BookSourceResponseInferenceInput(
+            data: data,
+            text: text,
+            headers: stringHeaders(expected["headers"]),
+            finalURL: finalURL,
+            requestMethod: expected["method"] as? String ?? "GET",
+            requestedCharset: expected["requestedCharset"] as? String,
+            cookieScope: expected["cookieScope"] as? String),
+        producedAt: Date(timeIntervalSince1970: 1_720_000_000),
+        lifetime: 60)
+    let checks = (expected["recordChecks"] as? [[String: Any]])?.map { raw -> [String: String] in
+        raw.reduce(into: [:]) { result, entry in
+            if let value = entry.value as? String {
+                result[entry.key] = value
+            }
+        }
+    } ?? []
+    for check in checks {
+        let actual = inferenceCheckValue(check, records: batch.records)
+        report.check(sampleID: fixtureCase.id,
+                     group: fixtureCase.group,
+                     stage: fixtureCase.stage,
+                     assertion: "\(check["kind"] ?? "unknown").\(check["field"] ?? "unknown")",
+                     actual: actual,
+                     expected: check["expected"] ?? "missing")
+    }
+    if let expectedFailureCount = expected["failureCount"] as? NSNumber {
+        report.check(sampleID: fixtureCase.id,
+                     group: fixtureCase.group,
+                     stage: fixtureCase.stage,
+                     assertion: "failureCount",
+                     actual: "\(batch.failures.count)",
+                     expected: "\(expectedFailureCount.intValue)")
+    }
+    if let expectedPreferredKind = expected["preferredContentKind"] as? String {
+        report.check(
+            sampleID: fixtureCase.id,
+            group: fixtureCase.group,
+            stage: fixtureCase.stage,
+            assertion: "preferredContentKind",
+            actual: RuntimeInferenceEngine.preferredContentKind(in: batch.records) ?? "",
+            expected: expectedPreferredKind)
+    }
+}
+
+private func runInferenceResolution(fixtureCase: FixtureCase,
+                                    root: URL,
+                                    report: FixtureReport) throws {
+    let expected = fixtureCase.expected
+    let source = try sourceFromFixture(fixtureCase.input, root: root)
+    let declaration = BookSourceDeclaration(source)
+    let stage = businessStage(expected["stage"] as? String ?? fixtureCase.stage)
+    let family = expected["family"] as? String ?? "ruleSearch"
+    let url = expected["url"] as? String ?? source.sourceURL
+    let contextKey = expected["contextKey"] as? String ?? "fixture:resolution"
+    let paginationKey = expected["paginationContextKey"] as? String ?? ""
+    let webSessionKey = expected["webContextSessionKey"] as? String
+    let now = Date(timeIntervalSince1970: 1_720_000_000)
+    let taskID = UUID(uuidString: "00000000-0000-0000-0000-000000000024")!
+    let request = ExecutionContextResolver.makeRequest(
+        url: url,
+        contextKey: contextKey,
+        taskID: taskID)
+    let pageContext = BookSourcePageContextSnapshot(
+        pageURL: url,
+        referer: nil,
+        finalURL: nil,
+        sourceScope: source.cookieScope,
+        webContextSessionKey: webSessionKey)
+    let baseContext = BookSourceExecutionContext(
+        declaration: declaration,
+        stage: stage,
+        request: request,
+        pageContext: pageContext,
+        parameters: [:],
+        inferences: [],
+        createdAt: now,
+        paginationContextKey: paginationKey)
+    let currentScope = baseContext.inferenceScope
+
+    var records: [RuntimeInferenceRecord] = []
+    for (index, raw) in (expected["fallbacks"] as? [[String: Any]] ?? []).enumerated() {
+        let targetStage = businessStage(raw["scopeStage"] as? String ?? stage.rawValue)
+        let targetScope = RuntimeInferenceScope(
+            sourceID: declaration.sourceID,
+            declarationRevision: raw["scopeRevision"] as? String ?? declaration.revision.value,
+            stage: targetStage,
+            requestURL: raw["requestURL"] as? String ?? currentScope.requestURL,
+            requestContextKey: raw["contextKey"] as? String ?? currentScope.requestContextKey,
+            taskID: taskID,
+            scopeKind: inferenceScopeKind(raw["scopeKind"] as? String),
+            paginationContextKey: raw["paginationContextKey"] as? String
+                ?? currentScope.paginationContextKey,
+            webContextSessionKey: raw["webContextSessionKey"] as? String
+                ?? currentScope.webContextSessionKey)
+        let fallbackFamily = raw["family"] as? String ?? family
+        let field = raw["field"] as? String ?? ""
+        var payload = ["family": fallbackFamily, "field": field]
+        if let rule = raw["rule"] as? String, !rule.isEmpty {
+            payload["rule"] = rule
+        }
+        let confidence = (raw["confidence"] as? NSNumber)?.doubleValue ?? 0
+        let expires = (raw["expired"] as? Bool) == true ? -1 : 60
+        records.append(RuntimeInferenceRecord(
+            scope: targetScope,
+            kind: .ruleFallback,
+            value: .object(payload),
+            confidence: confidence,
+            producedAt: now.addingTimeInterval(-Double(index)),
+            dataSource: .ruleFallback,
+            invalidation: .standard(validUntil: now.addingTimeInterval(Double(expires))),
+            evidence: ["fixture-rule-fallback"]))
+    }
+    let context = BookSourceExecutionContext(
+        declaration: declaration,
+        stage: stage,
+        request: request,
+        pageContext: pageContext,
+        parameters: [:],
+        inferences: records,
+        createdAt: now,
+        paginationContextKey: paginationKey)
+    RuntimeInferenceAuditLog.shared.removeAll()
+    let userOverrides = expected["userOverrides"] as? [String: String] ?? [:]
+    let defaults = expected["defaults"] as? [String: String] ?? [:]
+    let resolution = RuleConfigurationResolver.resolve(
+        family: family,
+        in: context,
+        userOverrides: userOverrides,
+        defaults: defaults,
+        at: now)
+
+    for (field, value) in (expected["expectedResolved"] as? [String: String] ?? [:]).sorted(by: {
+        $0.key < $1.key
+    }) {
+        report.check(sampleID: fixtureCase.id,
+                     group: fixtureCase.group,
+                     stage: fixtureCase.stage,
+                     assertion: "resolved.\(field)",
+                     actual: resolution.resolved[field] ?? "",
+                     expected: value)
+    }
+    for (field, value) in (expected["expectedSources"] as? [String: String] ?? [:]).sorted(by: {
+        $0.key < $1.key
+    }) {
+        report.check(sampleID: fixtureCase.id,
+                     group: fixtureCase.group,
+                     stage: fixtureCase.stage,
+                     assertion: "source.\(field)",
+                     actual: resolution.valueSources[field]?.rawValue ?? "missing",
+                     expected: value)
+    }
+    let expectedApplied = expected["expectedApplied"] as? [String] ?? []
+    compareStrings(report: report,
+                   fixtureCase: fixtureCase,
+                   assertion: "appliedFallbackFields",
+                   actual: resolution.appliedFallbackFields,
+                   expected: expectedApplied)
+
+    let entries = RuntimeInferenceAuditLog.shared.entries(sourceID: declaration.sourceID)
+    let expectedAudit = expected["expectedAudit"] as? [String] ?? []
+    report.check(sampleID: fixtureCase.id,
+                 group: fixtureCase.group,
+                 stage: fixtureCase.stage,
+                 assertion: "audit.count",
+                 actual: "\(entries.count)",
+                 expected: "\(expectedAudit.count)")
+    for index in 0..<min(entries.count, expectedAudit.count) {
+        let entry = entries[index]
+        let actual = "\(entry.adopted)|\(entry.failureReason ?? "")"
+        report.check(sampleID: fixtureCase.id,
+                     group: fixtureCase.group,
+                     stage: fixtureCase.stage,
+                     assertion: "audit[\(index)]",
+                     actual: actual,
+                     expected: expectedAudit[index])
+    }
+    let encodedText = String(data: (try? JSONEncoder().encode(entries)) ?? Data(),
+                             encoding: .utf8) ?? ""
+    for forbidden in expected["forbiddenAuditText"] as? [String] ?? [] {
+        report.check(sampleID: fixtureCase.id,
+                     group: fixtureCase.group,
+                     stage: fixtureCase.stage,
+                     assertion: "audit.forbidden.\(forbidden)",
+                     actual: encodedText.contains(forbidden) ? "present" : "absent",
+                     expected: "absent")
+    }
+}
+
+private func runInferenceAudit(fixtureCase: FixtureCase,
+                               root: URL,
+                               report: FixtureReport) throws {
+    let sourceID = UUID(uuidString: "00000000-0000-0000-0000-000000000025")!
+    let secretURL = "https://fixture.example/api?token=top-secret&page=2"
+    let scope = RuntimeInferenceScope(
+        sourceID: sourceID,
+        declarationRevision: "audit-declaration",
+        stage: .search,
+        requestURL: secretURL,
+        requestContextKey: "audit",
+        taskID: UUID(uuidString: "00000000-0000-0000-0000-000000000026")!)
+    let data = try loadData(fixtureCase.input, root: root)
+    RuntimeInferenceAuditLog.shared.removeAll()
+    _ = RuntimeInferenceEngine.inspectResponse(
+        scope: scope,
+        input: BookSourceResponseInferenceInput(
+            data: data,
+            text: String(decoding: data, as: UTF8.self),
+            headers: [
+                "Content-Type": "application/json; charset=utf-8",
+                "Authorization": "Bearer bearer-secret",
+                "Cookie": "SESSION=cookie-secret"
+            ],
+            finalURL: secretURL,
+            requestMethod: "GET",
+            requestedCharset: nil,
+            cookieScope: "https://fixture.example/inference"),
+        producedAt: Date(timeIntervalSince1970: 1_720_000_000),
+        lifetime: 60)
+    let entries = RuntimeInferenceAuditLog.shared.entries(sourceID: sourceID)
+    let encoded = String(data: (try? JSONEncoder().encode(entries)) ?? Data(),
+                         encoding: .utf8) ?? ""
+    let sensitive = ["top-secret", "bearer-secret", "cookie-secret"]
+    let kinds = Set(entries.map(\.kind))
+    let metadataComplete = !entries.isEmpty && entries.allSatisfy {
+        $0.stage == .search
+            && $0.scopeKind == .search
+            && (0...1).contains($0.confidence)
+            && !$0.evidence.isEmpty
+    }
+    let actual = [
+        "hasEntries": entries.isEmpty ? "false" : "true",
+        "sourceMatches": entries.allSatisfy { $0.sourceID == sourceID } ? "true" : "false",
+        "maskedURL": entries.allSatisfy {
+            $0.requestURL.contains("token=***") && !$0.requestURL.contains("top-secret")
+        } ? "true" : "false",
+        "observedOnly": entries.allSatisfy { !$0.adopted } ? "true" : "false",
+        "secretLeaked": sensitive.contains(where: { encoded.contains($0) }) ? "true" : "false",
+        "metadataComplete": metadataComplete ? "true" : "false",
+        "coreKindsPresent": kinds.contains(.responseMIME)
+            && kinds.contains(.responseContentKind) ? "true" : "false"
+    ]
+    compareResultChecks(report: report,
+                        fixtureCase: fixtureCase,
+                        actual: actual,
+                        expectedValue: fixtureCase.expected["checks"])
+}
+
+private func makeInferenceScope(source: BookSource,
+                                stage: BookSourceBusinessStage,
+                                url: String,
+                                contextKey: String,
+                                taskID: UUID,
+                                paginationContextKey: String = "",
+                                webContextSessionKey: String? = nil,
+                                scopeKind: RuntimeInferenceScopeKind? = nil) -> RuntimeInferenceScope {
+    RuntimeInferenceScope(
+        sourceID: source.id,
+        declarationRevision: BookSourceDeclaration(source).revision.value,
+        stage: stage,
+        requestURL: url,
+        requestContextKey: contextKey,
+        taskID: taskID,
+        scopeKind: scopeKind,
+        paginationContextKey: paginationContextKey,
+        webContextSessionKey: webContextSessionKey)
+}
+
+@MainActor
+private func runInferenceInvalidation(fixtureCase: FixtureCase,
+                                      root: URL,
+                                      report: FixtureReport) async throws {
+    let scenario = fixtureCase.expected["scenario"] as? String ?? ""
+    let now = Date(timeIntervalSince1970: 1_720_000_000)
+    let taskID = UUID(uuidString: "00000000-0000-0000-0000-000000000027")!
+    let source = try sourceFromFixture(fixtureCase.input, root: root)
+    var actual: [String: String] = [:]
+
+    switch scenario {
+    case "ttl":
+        let store = InferenceStore(defaultLifetime: 60, maxEntries: 128)
+        let scope = makeInferenceScope(source: source, stage: .search,
+                                       url: "https://fixture.example/ttl",
+                                       contextKey: "ttl", taskID: taskID)
+        store.record(RuntimeInferenceRecord(
+            scope: scope,
+            kind: .responseMIME,
+            value: .text("application/json"),
+            confidence: 1,
+            producedAt: now,
+            dataSource: .responseHeader,
+            invalidation: .standard(validUntil: now.addingTimeInterval(10))))
+        actual["before"] = store.latest(kind: .responseMIME, for: scope,
+                                        at: now.addingTimeInterval(9)) == nil
+            ? "expired" : "active"
+        actual["removed"] = "\(store.removeExpired(at: now.addingTimeInterval(10)))"
+        actual["after"] = store.latest(kind: .responseMIME, for: scope,
+                                       at: now.addingTimeInterval(10)) == nil
+            ? "expired" : "active"
+        actual["remaining"] = "\(store.recordCount)"
+
+    case "response-type-change":
+        let store = InferenceStore(defaultLifetime: 60, maxEntries: 128)
+        let scope = makeInferenceScope(source: source, stage: .search,
+                                       url: "https://fixture.example/change",
+                                       contextKey: "change", taskID: taskID)
+        let otherScope = makeInferenceScope(source: source, stage: .search,
+                                            url: "https://fixture.example/change",
+                                            contextKey: "other", taskID: taskID)
+        let invalidation = RuntimeInferenceInvalidation.standard(
+            validUntil: now.addingTimeInterval(60))
+        store.record(RuntimeInferenceRecord(
+            scope: scope, kind: .responseContentKind, value: .text("json"),
+            confidence: 0.98, producedAt: now, dataSource: .responseBody,
+            invalidation: invalidation, evidence: ["json"]))
+        store.record(RuntimeInferenceRecord(
+            scope: scope, kind: .jsonStructure, value: .object(["root": "object"]),
+            confidence: 0.98, producedAt: now, dataSource: .responseBody,
+            invalidation: invalidation))
+        store.record(RuntimeInferenceRecord(
+            scope: scope, kind: .ruleFallback,
+            value: .object(["family": "ruleSearch", "field": "name", "rule": "class.old"]),
+            confidence: 0.95, producedAt: now, dataSource: .ruleFallback,
+            invalidation: invalidation))
+        store.record(RuntimeInferenceRecord(
+            scope: otherScope, kind: .jsonStructure, value: .object(["root": "object"]),
+            confidence: 0.98, producedAt: now, dataSource: .responseBody,
+            invalidation: invalidation))
+        store.record(RuntimeInferenceRecord(
+            scope: scope, kind: .responseContentKind, value: .text("html"),
+            confidence: 0.97, producedAt: now.addingTimeInterval(1),
+            dataSource: .documentStructure, invalidation: invalidation))
+        let records = store.records(for: scope, at: now.addingTimeInterval(1))
+        actual["contentKind"] = store.latest(kind: .responseContentKind,
+                                             for: scope, at: now.addingTimeInterval(1))?
+            .value.textValue ?? "missing"
+        actual["dependents"] = records.contains { $0.kind == .jsonStructure }
+            ? "present" : "removed"
+        actual["fallback"] = records.contains { $0.kind == .ruleFallback }
+            ? "present" : "removed"
+        actual["otherScope"] = store.latest(kind: .jsonStructure,
+                                            for: otherScope, at: now.addingTimeInterval(1)) == nil
+            ? "missing" : "present"
+
+    case "reimport":
+        let store = InferenceStore(defaultLifetime: 600, maxEntries: 128)
+        let originalDeclaration = BookSourceDeclaration(source)
+        let url = "https://fixture.example/reimport"
+        let oldScope = makeInferenceScope(source: source, stage: .search,
+                                          url: url, contextKey: "reimport", taskID: taskID)
+        store.record(RuntimeInferenceRecord(
+            scope: oldScope, kind: .ruleFallback,
+            value: .object(["family": "ruleSearch", "field": "name", "rule": "class.old"]),
+            confidence: 0.95, producedAt: now, dataSource: .ruleFallback,
+            invalidation: .standard(validUntil: now.addingTimeInterval(600))))
+        var reimported = source
+        reimported.importedAt = source.importedAt.addingTimeInterval(1)
+        let reimportedDeclaration = BookSourceDeclaration(reimported)
+        let context = ExecutionContextResolver.resolve(
+            source: reimported,
+            stage: .search,
+            request: ExecutionContextResolver.makeRequest(
+                url: url, contextKey: "reimport", taskID: taskID),
+            store: store,
+            at: now.addingTimeInterval(1))
+        actual["revision"] = reimportedDeclaration.revision.value == originalDeclaration.revision.value
+            ? "same" : "changed"
+        actual["rawJSON"] = reimported.rawJSON == source.rawJSON ? "unchanged" : "changed"
+        actual["inferences"] = "\(context.inferences.count)"
+
+    case "reimport-store":
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("m22-inference-\(UUID().uuidString)",
+                                    isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sourceStore = BookSourceStore(directory: directory)
+        _ = sourceStore.apply(candidates: [source], policy: .overwrite)
+        guard let stored = sourceStore.sources.first else {
+            actual["error"] = "stored-source-missing"
+            break
+        }
+        let url = "https://fixture.example/reimport-store"
+        let scope = makeInferenceScope(
+            source: stored, stage: .search, url: url,
+            contextKey: "reimport-store", taskID: taskID)
+        InferenceStore.shared.record(RuntimeInferenceRecord(
+            scope: scope, kind: .responseMIME, value: .text("application/json"),
+            confidence: 1, producedAt: now, dataSource: .responseHeader,
+            invalidation: .standard(validUntil: now.addingTimeInterval(600))))
+        defer { InferenceStore.shared.invalidate(sourceID: stored.id) }
+        var incoming = source
+        incoming.id = UUID()
+        let outcome = sourceStore.apply(candidates: [incoming], policy: .overwrite)
+        sourceStore.flush()
+        guard let current = sourceStore.sources.first else {
+            actual["error"] = "reimported-source-missing"
+            break
+        }
+        let reloadedStore = BookSourceStore(directory: directory)
+        actual["replaced"] = "\(outcome.replaced)"
+        actual["idPreserved"] = current.id == stored.id ? "true" : "false"
+        actual["rawJSON"] = current.rawJSON == stored.rawJSON ? "unchanged" : "changed"
+        actual["revision"] = BookSourceDeclaration(current).revision.value
+            == BookSourceDeclaration(stored).revision.value ? "same" : "changed"
+        actual["revisionAfterReload"] = reloadedStore.sources.first.map {
+            BookSourceDeclaration($0).revision.value
+                == BookSourceDeclaration(current).revision.value
+        } == true ? "same" : "changed"
+        actual["inference"] = InferenceStore.shared.latest(
+            kind: .responseMIME, for: scope, at: now) == nil ? "removed" : "present"
+
+    case "url-scope":
+        let store = InferenceStore(defaultLifetime: 600, maxEntries: 128)
+        let original = makeInferenceScope(
+            source: source, stage: .search,
+            url: "https://fixture.example/books?page=1",
+            contextKey: "url", taskID: taskID)
+        let changed = makeInferenceScope(
+            source: source, stage: .search,
+            url: "https://fixture.example/books?page=2",
+            contextKey: "url", taskID: taskID)
+        store.record(RuntimeInferenceRecord(
+            scope: original, kind: .responseMIME, value: .text("application/json"),
+            confidence: 1, producedAt: now, dataSource: .responseHeader,
+            invalidation: .standard(validUntil: now.addingTimeInterval(600))))
+        actual["original"] = store.latest(kind: .responseMIME, for: original, at: now) == nil
+            ? "missing" : "present"
+        actual["changedURL"] = store.latest(kind: .responseMIME, for: changed, at: now) == nil
+            ? "missing" : "present"
+
+    case "pagination-scope":
+        let store = InferenceStore(defaultLifetime: 600, maxEntries: 128)
+        let original = makeInferenceScope(
+            source: source, stage: .content,
+            url: "https://fixture.example/chapter",
+            contextKey: "chapter:101", taskID: taskID,
+            paginationContextKey: "chapter:101:page:1",
+            scopeKind: .chapter)
+        let changed = makeInferenceScope(
+            source: source, stage: .content,
+            url: "https://fixture.example/chapter",
+            contextKey: "chapter:101", taskID: taskID,
+            paginationContextKey: "chapter:101:page:2",
+            scopeKind: .chapter)
+        store.record(BookSourceResponseInferenceAnalyzer.dynamicPaginationRecord(
+            scope: original,
+            urls: ["https://fixture.example/chapter?page=2"],
+            producedAt: now,
+            lifetime: 600))
+        actual["original"] = store.latest(kind: .dynamicPaginationURLs,
+                                          for: original, at: now) == nil
+            ? "missing" : "present"
+        actual["changedPagination"] = store.latest(kind: .dynamicPaginationURLs,
+                                                   for: changed, at: now) == nil
+            ? "missing" : "present"
+
+    case "web-session":
+        let store = InferenceStore(defaultLifetime: 600, maxEntries: 128)
+        let other = makeFixtureSource(baseURL: "https://other.example")
+        let currentScope = makeInferenceScope(
+            source: source, stage: .content,
+            url: "https://fixture.example/web",
+            contextKey: "web", taskID: taskID,
+            webContextSessionKey: source.cookieScope,
+            scopeKind: .request)
+        let otherScope = makeInferenceScope(
+            source: other, stage: .content,
+            url: "https://other.example/web",
+            contextKey: "web", taskID: taskID,
+            webContextSessionKey: other.cookieScope,
+            scopeKind: .request)
+        let invalidation = RuntimeInferenceInvalidation.standard(
+            validUntil: now.addingTimeInterval(600))
+        store.record(RuntimeInferenceRecord(
+            scope: currentScope, kind: .pageContextRequirement,
+            value: .object(["required": "true"]), confidence: 0.92,
+            producedAt: now, dataSource: .documentStructure,
+            invalidation: invalidation))
+        store.record(RuntimeInferenceRecord(
+            scope: otherScope, kind: .pageContextRequirement,
+            value: .object(["required": "true"]), confidence: 0.92,
+            producedAt: now, dataSource: .documentStructure,
+            invalidation: invalidation))
+        store.invalidateWebContextSession(sourceKey: source.cookieScope)
+        actual["rebuiltSource"] = store.latest(kind: .pageContextRequirement,
+                                               for: currentScope, at: now) == nil
+            ? "removed" : "present"
+        actual["unrelatedSource"] = store.latest(kind: .pageContextRequirement,
+                                                 for: otherScope, at: now) == nil
+            ? "missing" : "present"
+
+    case "legacy-codable":
+        let sourceID = UUID(uuidString: "00000000-0000-0000-0000-000000000028")!
+        let object: [String: Any] = [
+            "scope": [
+                "sourceID": sourceID.uuidString,
+                "declarationRevision": "decl-legacy",
+                "stage": "search",
+                "requestURL": "HTTPS://LEGACY.EXAMPLE:443/api?q=1#",
+                "requestContextKey": "legacy",
+                "taskID": NSNull()
+            ],
+            "kind": "responseMIME",
+            "value": ["textValue": "application/json"],
+            "confidence": 1,
+            "producedAt": 0,
+            "dataSource": "responseHeader",
+            "invalidation": [
+                "validUntil": 3600,
+                "conditions": ["timeToLive", "declarationRevisionChanged",
+                               "requestScopeChanged", "explicitInvalidation"]
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: object)
+        let record = try JSONDecoder().decode(RuntimeInferenceRecord.self, from: data)
+        let roundTripData = try JSONEncoder().encode(record)
+        let roundTrip = try JSONDecoder().decode(RuntimeInferenceRecord.self,
+                                                 from: roundTripData)
+        actual["scopeKind"] = record.scope.scopeKind.rawValue
+        actual["pagination"] = record.scope.paginationContextKey.isEmpty
+            ? "empty" : "present"
+        actual["webSession"] = record.scope.webContextSessionKey == nil
+            ? "nil" : "present"
+        actual["evidence"] = "\(record.evidence.count)"
+        actual["normalizedURL"] = record.scope.requestURL
+        actual["roundTrip"] = roundTrip == record ? "ok" : "mismatch"
+
+    default:
+        actual = ["scenario": "unsupported:\(scenario)"]
+    }
+    compareResultChecks(report: report,
+                        fixtureCase: fixtureCase,
+                        actual: actual,
+                        expectedValue: fixtureCase.expected["checks"])
+}
+
+private func runInferenceConcurrency(fixtureCase: FixtureCase,
+                                     root: URL,
+                                     report: FixtureReport) async throws {
+    let jsonData = try loadData(fixtureCase.input, root: root)
+    let htmlPath = fixtureCase.resources["html"] ?? "html/search-basic.html"
+    let htmlData = try loadData(htmlPath, root: root)
+    let jsonText = String(decoding: jsonData, as: UTF8.self)
+    let htmlText = String(decoding: htmlData, as: UTF8.self)
+    let sourceA = makeFixtureSource(baseURL: "https://concurrent-a.fixture.example")
+    let sourceB = makeFixtureSource(baseURL: "https://concurrent-b.fixture.example")
+    let sourceC = makeFixtureSource(baseURL: "https://concurrent-c.fixture.example")
+    let store = InferenceStore(defaultLifetime: 600, maxEntries: 4_096)
+    let now = Date(timeIntervalSince1970: 1_720_000_000)
+    let taskID = UUID(uuidString: "00000000-0000-0000-0000-000000000029")!
+    let requestURL = "https://shared.fixture.example/api"
+    let headers = ["Content-Type": "application/json; charset=utf-8"]
+
+    await withTaskGroup(of: Void.self) { group in
+        for index in 0..<40 {
+            group.addTask {
+                let producedAt = now.addingTimeInterval(Double(index) * 0.001)
+                let scopeA = makeInferenceScope(
+                    source: sourceA, stage: .search, url: requestURL,
+                    contextKey: "job:\(index)", taskID: taskID, scopeKind: .search)
+                let scopeB = makeInferenceScope(
+                    source: sourceB, stage: .search, url: requestURL,
+                    contextKey: "job:\(index)", taskID: taskID, scopeKind: .search)
+                let batchA = RuntimeInferenceEngine.inspectResponse(
+                    scope: scopeA,
+                    input: BookSourceResponseInferenceInput(
+                        data: jsonData, text: jsonText, headers: headers,
+                        finalURL: requestURL, requestMethod: "GET",
+                        requestedCharset: nil, cookieScope: sourceA.cookieScope),
+                    producedAt: producedAt, lifetime: 600)
+                let batchB = RuntimeInferenceEngine.inspectResponse(
+                    scope: scopeB,
+                    input: BookSourceResponseInferenceInput(
+                        data: htmlData, text: htmlText, headers: [:],
+                        finalURL: requestURL, requestMethod: "GET",
+                        requestedCharset: nil, cookieScope: sourceB.cookieScope),
+                    producedAt: producedAt, lifetime: 600)
+                store.record(batchA.records)
+                store.record(batchB.records)
+            }
+        }
+        await group.waitForAll()
+    }
+
+    var contentIsolated = true
+    var structureIsolated = true
+    for index in 0..<40 {
+        let scopeA = makeInferenceScope(
+            source: sourceA, stage: .search, url: requestURL,
+            contextKey: "job:\(index)", taskID: taskID, scopeKind: .search)
+        let scopeB = makeInferenceScope(
+            source: sourceB, stage: .search, url: requestURL,
+            contextKey: "job:\(index)", taskID: taskID, scopeKind: .search)
+        if store.latest(kind: .responseContentKind, for: scopeA, at: now)?
+            .value.textValue != "json"
+            || store.latest(kind: .responseContentKind, for: scopeB, at: now)?
+            .value.textValue != "html" {
+            contentIsolated = false
+        }
+        if store.latest(kind: .jsonStructure, for: scopeA, at: now)?
+            .value.objectValue?["root"] != "object"
+            || store.latest(kind: .htmlStructure, for: scopeB, at: now) == nil {
+            structureIsolated = false
+        }
+    }
+
+    let chapterScopeA = makeInferenceScope(
+        source: sourceC, stage: .content, url: "https://concurrent-c.fixture.example/chapter",
+        contextKey: "chapter", taskID: taskID,
+        paginationContextKey: "chapter:101:page:1", scopeKind: .chapter)
+    let chapterScopeB = makeInferenceScope(
+        source: sourceC, stage: .content, url: "https://concurrent-c.fixture.example/chapter",
+        contextKey: "chapter", taskID: taskID,
+        paginationContextKey: "chapter:102:page:1", scopeKind: .chapter)
+    store.record(BookSourceResponseInferenceAnalyzer.dynamicPaginationRecord(
+        scope: chapterScopeA,
+        urls: ["https://concurrent-c.fixture.example/chapter?chapter=101&page=2"],
+        producedAt: now, lifetime: 600))
+    store.record(BookSourceResponseInferenceAnalyzer.dynamicPaginationRecord(
+        scope: chapterScopeB,
+        urls: ["https://concurrent-c.fixture.example/chapter?chapter=102&page=2"],
+        producedAt: now, lifetime: 600))
+    let pagesA = store.latest(kind: .dynamicPaginationURLs,
+                              for: chapterScopeA, at: now)?.value.listValue ?? []
+    let pagesB = store.latest(kind: .dynamicPaginationURLs,
+                              for: chapterScopeB, at: now)?.value.listValue ?? []
+    let paginationIsolated = pagesA.count == 1
+        && pagesB.count == 1
+        && pagesA.allSatisfy { $0.contains("chapter=101") }
+        && pagesB.allSatisfy { $0.contains("chapter=102") }
+    compareResultChecks(
+        report: report,
+        fixtureCase: fixtureCase,
+        actual: [
+            "sourceContent": contentIsolated ? "isolated" : "mixed",
+            "sourceStructure": structureIsolated ? "isolated" : "mixed",
+            "chapterPagination": paginationIsolated ? "isolated" : "mixed"
+        ],
+        expectedValue: fixtureCase.expected["checks"])
 }
 
 private func compareStrings(report: FixtureReport,
@@ -1160,6 +1909,20 @@ private func runCase(_ fixtureCase: FixtureCase,
             try runE2EComic(fixtureCase: fixtureCase, root: root, report: report)
         case "toc-merge":
             try runTocMerge(fixtureCase: fixtureCase, root: root, report: report)
+        case "inference-response":
+            try runInferenceResponse(fixtureCase: fixtureCase, root: root, report: report)
+        case "inference-resolution":
+            try runInferenceResolution(fixtureCase: fixtureCase, root: root, report: report)
+        case "inference-audit":
+            try runInferenceAudit(fixtureCase: fixtureCase, root: root, report: report)
+        case "inference-invalidation":
+            try await runInferenceInvalidation(fixtureCase: fixtureCase,
+                                               root: root,
+                                               report: report)
+        case "inference-concurrency":
+            try await runInferenceConcurrency(fixtureCase: fixtureCase,
+                                              root: root,
+                                              report: report)
         default:
             report.fail(sampleID: fixtureCase.id,
                         group: fixtureCase.group,

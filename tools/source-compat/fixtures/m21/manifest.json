@@ -2,12 +2,13 @@
   "schemaVersion": 1,
   "suite": "M21-offline-fixtures",
   "description": "生产解析器离线兼容回归样本库",
-  "expectedCaseCount": 41,
+  "expectedCaseCount": 63,
   "caseCatalogs": [
     "cases/parser.json",
     "cases/requests.json",
     "cases/webcontext.json",
     "cases/e2e.json",
-    "cases/regression.json"
+    "cases/regression.json",
+    "cases/inference.json"
   ]
 }

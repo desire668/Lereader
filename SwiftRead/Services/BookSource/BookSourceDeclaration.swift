@@ -91,6 +91,7 @@ struct BookSourceDeclaration: Equatable, Sendable {
         fingerprint.combine(source.weight)
         fingerprint.combine(source.lastUpdateTime)
         fingerprint.combine(source.rawJSON)
+        fingerprint.combine(source.importedAt)
         return "decl-\(fingerprint.hex)"
     }
 }
@@ -121,6 +122,10 @@ struct BookSourceStableFingerprint {
 
     mutating func combine(_ flag: Bool) {
         combine(UInt64(flag ? 1 : 0))
+    }
+
+    mutating func combine(_ date: Date) {
+        combine(Int64(date.timeIntervalSince1970.rounded(.down)))
     }
 
     private mutating func combine(_ number: UInt64) {

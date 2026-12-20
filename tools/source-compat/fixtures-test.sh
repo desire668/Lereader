@@ -28,7 +28,7 @@ fi
 PORT="$(cat "$PORT_FILE")"
 
 cp "$ROOT/SwiftRead/Models/BookSource.swift" "$WORK/"
-cp "$ROOT/SwiftRead/Services/BookSource/"{BookSourceDeclaration,RuntimeInference,ExecutionContext}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{BookSourceDeclaration,RuntimeInference,RuntimeInferenceEngine,ExecutionContext}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Models/TapZoneSettings.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Models/Chapter.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Readers/ReaderChapterRefresh.swift" "$WORK/"

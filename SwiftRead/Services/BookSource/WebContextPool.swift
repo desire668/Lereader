@@ -48,6 +48,7 @@ final class WebContextPool {
             return existing
         }
         sessions.removeValue(forKey: key)
+        InferenceStore.shared.invalidateWebContextSession(sourceKey: key)
         // 先为即将创建的会话腾出空间，再插入。若现有会话都在忙，允许短暂超过上限，
         // 等租约结束后由 `evictIfNeeded` 回收，而不是淘汰刚创建且尚未加锁的新会话。
         evictIfNeeded(reservingNewSession: true)
@@ -58,6 +59,7 @@ final class WebContextPool {
             // 只有「同一个实例」才移除：期间可能已经被重建过。
             if current === created {
                 self.sessions.removeValue(forKey: key)
+                InferenceStore.shared.invalidateWebContextSession(sourceKey: key)
             }
         }
         sessions[key] = created
@@ -118,15 +120,17 @@ final class WebContextPool {
         guard let session = sessions.removeValue(forKey: key) else { return }
         session.onIdleRelease = nil
         session.tearDown()
+        InferenceStore.shared.invalidateWebContextSession(sourceKey: key)
     }
 
     /// 释放全部上下文（进后台 / 内存告警）。
     func releaseAll() {
-        let all = sessions.values
+        let all = sessions
         sessions.removeAll()
-        for session in all {
+        for (key, session) in all {
             session.onIdleRelease = nil
             session.tearDown()
+            InferenceStore.shared.invalidateWebContextSession(sourceKey: key)
         }
     }
 
@@ -142,6 +146,7 @@ final class WebContextPool {
             sessions.removeValue(forKey: key)
             session.onIdleRelease = nil
             session.tearDown()
+            InferenceStore.shared.invalidateWebContextSession(sourceKey: key)
         }
     }
 
@@ -161,6 +166,7 @@ final class WebContextPool {
             sessions.removeValue(forKey: candidate.key)
             candidate.value.onIdleRelease = nil
             candidate.value.tearDown()
+            InferenceStore.shared.invalidateWebContextSession(sourceKey: candidate.key)
         }
     }
 

@@ -1,0 +1,12 @@
+{
+  "bookSourceName": "运行时推断测试源",
+  "bookSourceUrl": "https://fixture.example/inference",
+  "bookSourceType": 0,
+  "ruleSearch": {
+    "bookList": "class.declared-list",
+    "name": "@text"
+  },
+  "ruleToc": {
+    "chapterList": "class.declared-toc"
+  }
+}

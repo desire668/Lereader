@@ -12,6 +12,8 @@ trap 'rm -rf "$WORK"' EXIT
 cp "$ROOT/SwiftRead/Models/BookSource.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Models/BookContentKind.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{BookSourceStore,BookSourceMaintenance,BookSourceVariableStore}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{RuntimeInference,RuntimeInferenceEngine,HTMLEngine}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/HTMLEntity.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/"{ReaderPerformanceSettings,ReaderPerformanceStore}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{BookContentKindDetector,BookSourceContentKindStore}.swift "$WORK/"
 
@@ -60,6 +62,8 @@ SWIFT
 
 swiftc -O -disable-sandbox -o "$WORK/verify" "$WORK/BookSource.swift" "$WORK/BookContentKind.swift" \
     "$WORK/BookSourceStore.swift" "$WORK/BookSourceMaintenance.swift" "$WORK/BookSourceVariableStore.swift" \
+    "$WORK/RuntimeInference.swift" "$WORK/RuntimeInferenceEngine.swift" \
+    "$WORK/HTMLEngine.swift" "$WORK/HTMLEntity.swift" \
     "$WORK/BookContentKindDetector.swift" "$WORK/BookSourceContentKindStore.swift" \
     "$WORK/ReaderPerformanceSettings.swift" "$WORK/ReaderPerformanceStore.swift" "$WORK/VerifyMain.swift"
 

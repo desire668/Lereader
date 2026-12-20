@@ -17,24 +17,44 @@ enum RuntimeInferenceKind: String, Codable, CaseIterable, Sendable {
     case responseContentKind
     case responseCharset
     case jsonStructure
+    case htmlStructure
+    case xmlStructure
     case normalizedURL
+    case dynamicChapterLinks
     case dynamicPaginationURLs
+    case inferredPaginationURLs
+    case contentStructure
     case requestMethod
     case pageContext
+    case pageContextRequirement
     case cookieState
     case webContextState
     case ruleFallback
+}
+
+enum RuntimeInferenceScopeKind: String, Codable, CaseIterable, Sendable {
+    case source
+    case search
+    case detail
+    case toc
+    case content
+    case request
+    case chapter
 }
 
 enum RuntimeInferenceDataSource: String, Codable, Sendable {
     case requestSpecification
     case responseHeader
     case responseBody
+    case documentStructure
+    case embeddedJSON
+    case contentStructure
     case networkObservation
     case paginationRule
     case webContext
     case cookieStore
     case ruleFallback
+    case stringHeuristic
 }
 
 /// 推断值保持强类型，避免把 MIME、URL、分页数组混进同一个字符串袋。
@@ -74,7 +94,11 @@ struct RuntimeInferenceValue: Codable, Equatable, Sendable {
 enum RuntimeInferenceInvalidationCondition: String, Codable, Sendable {
     case timeToLive
     case declarationRevisionChanged
+    case sourceReimported
     case requestScopeChanged
+    case responseTypeChanged
+    case paginationContextChanged
+    case webContextSessionChanged
     case explicitInvalidation
 }
 
@@ -86,7 +110,9 @@ struct RuntimeInferenceInvalidation: Codable, Equatable, Sendable {
         RuntimeInferenceInvalidation(
             validUntil: validUntil,
             conditions: [.timeToLive, .declarationRevisionChanged,
-                         .requestScopeChanged, .explicitInvalidation])
+                         .sourceReimported, .requestScopeChanged,
+                         .responseTypeChanged, .paginationContextChanged,
+                         .webContextSessionChanged, .explicitInvalidation])
     }
 
     func isExpired(at date: Date) -> Bool {
@@ -100,22 +126,101 @@ struct RuntimeInferenceScope: Codable, Equatable, Hashable, Sendable {
     let sourceID: UUID
     let declarationRevision: String
     let stage: BookSourceBusinessStage
+    let scopeKind: RuntimeInferenceScopeKind
     let requestURL: String
     let requestContextKey: String
     let taskID: UUID?
+    let paginationContextKey: String
+    let webContextSessionKey: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceID
+        case declarationRevision
+        case stage
+        case scopeKind
+        case requestURL
+        case requestContextKey
+        case taskID
+        case paginationContextKey
+        case webContextSessionKey
+    }
 
     init(sourceID: UUID,
          declarationRevision: String,
          stage: BookSourceBusinessStage,
          requestURL: String,
          requestContextKey: String,
-         taskID: UUID?) {
+         taskID: UUID?,
+         scopeKind: RuntimeInferenceScopeKind? = nil,
+         paginationContextKey: String = "",
+         webContextSessionKey: String? = nil) {
         self.sourceID = sourceID
         self.declarationRevision = declarationRevision
         self.stage = stage
         self.requestURL = BookSourceResponseInferenceAnalyzer.normalizedURL(requestURL)
         self.requestContextKey = requestContextKey
         self.taskID = taskID
+        self.scopeKind = scopeKind ?? Self.inferredScopeKind(
+            stage: stage,
+            requestURL: requestURL,
+            requestContextKey: requestContextKey)
+        self.paginationContextKey = paginationContextKey
+        self.webContextSessionKey = webContextSessionKey
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sourceID = try container.decode(UUID.self, forKey: .sourceID)
+        declarationRevision = try container.decode(String.self,
+                                                    forKey: .declarationRevision)
+        stage = try container.decode(BookSourceBusinessStage.self, forKey: .stage)
+        let encodedURL = try container.decode(String.self, forKey: .requestURL)
+        requestURL = BookSourceResponseInferenceAnalyzer.normalizedURL(encodedURL)
+        requestContextKey = try container.decode(String.self, forKey: .requestContextKey)
+        taskID = try container.decodeIfPresent(UUID.self, forKey: .taskID)
+        scopeKind = try container.decodeIfPresent(RuntimeInferenceScopeKind.self,
+                                                  forKey: .scopeKind)
+            ?? Self.inferredScopeKind(stage: stage,
+                                      requestURL: encodedURL,
+                                      requestContextKey: requestContextKey)
+        paginationContextKey = try container.decodeIfPresent(String.self,
+                                                             forKey: .paginationContextKey) ?? ""
+        webContextSessionKey = try container.decodeIfPresent(String.self,
+                                                             forKey: .webContextSessionKey)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(sourceID, forKey: .sourceID)
+        try container.encode(declarationRevision, forKey: .declarationRevision)
+        try container.encode(stage, forKey: .stage)
+        try container.encode(scopeKind, forKey: .scopeKind)
+        try container.encode(requestURL, forKey: .requestURL)
+        try container.encode(requestContextKey, forKey: .requestContextKey)
+        try container.encodeIfPresent(taskID, forKey: .taskID)
+        try container.encode(paginationContextKey, forKey: .paginationContextKey)
+        try container.encodeIfPresent(webContextSessionKey, forKey: .webContextSessionKey)
+    }
+
+    static func inferredScopeKind(stage: BookSourceBusinessStage,
+                                  requestURL: String,
+                                  requestContextKey: String) -> RuntimeInferenceScopeKind {
+        switch stage {
+        case .search:
+            return .search
+        case .bookInfo:
+            return .detail
+        case .toc:
+            return .toc
+        case .content, .comicContent:
+            return requestContextKey.lowercased().hasPrefix("chapter:") ? .chapter : .content
+        case .explore:
+            return .source
+        case .webContext, .other:
+            let hasURL = !requestURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasContext = !requestContextKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return !hasURL && !hasContext ? .source : .request
+        }
     }
 }
 
@@ -127,6 +232,18 @@ struct RuntimeInferenceRecord: Codable, Equatable, Sendable {
     let producedAt: Date
     let dataSource: RuntimeInferenceDataSource
     let invalidation: RuntimeInferenceInvalidation
+    let evidence: [String]
+
+    private enum CodingKeys: String, CodingKey {
+        case scope
+        case kind
+        case value
+        case confidence
+        case producedAt
+        case dataSource
+        case invalidation
+        case evidence
+    }
 
     init(scope: RuntimeInferenceScope,
          kind: RuntimeInferenceKind,
@@ -134,7 +251,8 @@ struct RuntimeInferenceRecord: Codable, Equatable, Sendable {
          confidence: Double,
          producedAt: Date,
          dataSource: RuntimeInferenceDataSource,
-         invalidation: RuntimeInferenceInvalidation) {
+         invalidation: RuntimeInferenceInvalidation,
+         evidence: [String] = []) {
         self.scope = scope
         self.kind = kind
         self.value = value
@@ -142,6 +260,32 @@ struct RuntimeInferenceRecord: Codable, Equatable, Sendable {
         self.producedAt = producedAt
         self.dataSource = dataSource
         self.invalidation = invalidation
+        self.evidence = evidence
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        scope = try container.decode(RuntimeInferenceScope.self, forKey: .scope)
+        kind = try container.decode(RuntimeInferenceKind.self, forKey: .kind)
+        value = try container.decode(RuntimeInferenceValue.self, forKey: .value)
+        confidence = min(1, max(0, try container.decode(Double.self, forKey: .confidence)))
+        producedAt = try container.decode(Date.self, forKey: .producedAt)
+        dataSource = try container.decode(RuntimeInferenceDataSource.self, forKey: .dataSource)
+        invalidation = try container.decode(RuntimeInferenceInvalidation.self,
+                                            forKey: .invalidation)
+        evidence = try container.decodeIfPresent([String].self, forKey: .evidence) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(scope, forKey: .scope)
+        try container.encode(kind, forKey: .kind)
+        try container.encode(value, forKey: .value)
+        try container.encode(confidence, forKey: .confidence)
+        try container.encode(producedAt, forKey: .producedAt)
+        try container.encode(dataSource, forKey: .dataSource)
+        try container.encode(invalidation, forKey: .invalidation)
+        try container.encode(evidence, forKey: .evidence)
     }
 
     func isValid(at date: Date) -> Bool {
@@ -168,7 +312,7 @@ final class InferenceStore: @unchecked Sendable {
 
     func record(_ record: RuntimeInferenceRecord) {
         lock.lock()
-        storage[key(for: record)] = record
+        storeLocked(record)
         evictIfNeededLocked()
         lock.unlock()
     }
@@ -177,7 +321,7 @@ final class InferenceStore: @unchecked Sendable {
         guard !records.isEmpty else { return }
         lock.lock()
         for record in records {
-            storage[key(for: record)] = record
+            storeLocked(record)
         }
         evictIfNeededLocked()
         lock.unlock()
@@ -221,6 +365,26 @@ final class InferenceStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    func invalidateWebContextSession(sourceKey: String) {
+        let normalized = sourceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return }
+        lock.lock()
+        let matchingScopes = Set(storage.values.compactMap { record -> RuntimeInferenceScope? in
+            if record.scope.webContextSessionKey == normalized {
+                return record.scope
+            }
+            guard record.kind == .webContextState,
+                  record.value.objectValue?["cookieScope"] == normalized else {
+                return nil
+            }
+            return record.scope
+        })
+        if !matchingScopes.isEmpty {
+            storage = storage.filter { !matchingScopes.contains($0.value.scope) }
+        }
+        lock.unlock()
+    }
+
     @discardableResult
     func removeExpired(at date: Date = Date()) -> Int {
         lock.lock()
@@ -248,15 +412,45 @@ final class InferenceStore: @unchecked Sendable {
             record.scope.sourceID.uuidString,
             record.scope.declarationRevision,
             record.scope.stage.rawValue,
+            record.scope.scopeKind.rawValue,
             record.scope.requestContextKey,
             record.scope.taskID?.uuidString ?? "-",
             record.scope.requestURL,
+            record.scope.paginationContextKey,
+            record.scope.webContextSessionKey ?? "-",
             record.kind.rawValue
         ]
         if record.kind == .ruleFallback {
             components.append(valueFingerprint(record.value))
         }
         return components.joined(separator: "\u{1F}")
+    }
+
+    private func storeLocked(_ record: RuntimeInferenceRecord) {
+        let recordKey = key(for: record)
+        if let previous = storage[recordKey],
+           previous.value != record.value,
+           record.kind == .responseContentKind || record.kind == .responseCharset {
+            invalidateDependentsLocked(for: record.scope)
+        }
+        storage[recordKey] = record
+    }
+
+    private func invalidateDependentsLocked(for scope: RuntimeInferenceScope) {
+        let dependentKinds: Set<RuntimeInferenceKind> = [
+            .jsonStructure,
+            .htmlStructure,
+            .xmlStructure,
+            .dynamicChapterLinks,
+            .dynamicPaginationURLs,
+            .inferredPaginationURLs,
+            .contentStructure,
+            .pageContextRequirement,
+            .ruleFallback
+        ]
+        storage = storage.filter {
+            $0.value.scope != scope || !dependentKinds.contains($0.value.kind)
+        }
     }
 
     private func valueFingerprint(_ value: RuntimeInferenceValue) -> String {
@@ -314,97 +508,11 @@ enum BookSourceResponseInferenceAnalyzer {
                         input: BookSourceResponseInferenceInput,
                         producedAt: Date = Date(),
                         lifetime: TimeInterval? = nil) -> [RuntimeInferenceRecord] {
-        let expiresAt = producedAt.addingTimeInterval(lifetime ?? InferenceStore.shared.defaultLifetime)
-        let invalidation = RuntimeInferenceInvalidation.standard(validUntil: expiresAt)
-        var records: [RuntimeInferenceRecord] = []
-
-        let headerMIME = mimeType(from: input.headers)
-        let contentKind = detectContentKind(data: input.data, text: input.text)
-        let inferredMIME = headerMIME
-            ?? mimeType(for: contentKind)
-        if let inferredMIME {
-            records.append(record(
-                scope: scope,
-                kind: .responseMIME,
-                value: .text(inferredMIME),
-                confidence: headerMIME == nil ? 0.82 : 1,
-                producedAt: producedAt,
-                dataSource: headerMIME == nil ? .responseBody : .responseHeader,
-                invalidation: invalidation))
-        }
-
-        records.append(record(
+        RuntimeInferenceEngine.inspectResponse(
             scope: scope,
-            kind: .responseContentKind,
-            value: .text(contentKind.rawValue),
-            confidence: contentKind == .empty ? 1 : 0.96,
+            input: input,
             producedAt: producedAt,
-            dataSource: .responseBody,
-            invalidation: invalidation))
-
-        if let charset = inferredCharset(
-            data: input.data,
-            explicit: input.requestedCharset,
-            headers: input.headers) {
-            records.append(record(
-                scope: scope,
-                kind: .responseCharset,
-                value: .text(charset.name),
-                confidence: charset.confidence,
-                producedAt: producedAt,
-                dataSource: charset.dataSource,
-                invalidation: invalidation))
-        }
-
-        if contentKind == .json,
-           let structure = jsonStructure(from: input.data) {
-            records.append(record(
-                scope: scope,
-                kind: .jsonStructure,
-                value: .object(structure),
-                confidence: 0.98,
-                producedAt: producedAt,
-                dataSource: .responseBody,
-                invalidation: invalidation))
-        }
-
-        let normalized = normalizedURL(input.finalURL)
-        if !normalized.isEmpty {
-            records.append(record(
-                scope: scope,
-                kind: .normalizedURL,
-                value: .text(normalized),
-                confidence: 1,
-                producedAt: producedAt,
-                dataSource: .networkObservation,
-                invalidation: invalidation))
-        }
-
-        let method = input.requestMethod.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if !method.isEmpty {
-            records.append(record(
-                scope: scope,
-                kind: .requestMethod,
-                value: .text(method),
-                confidence: 1,
-                producedAt: producedAt,
-                dataSource: .requestSpecification,
-                invalidation: invalidation))
-        }
-
-        if let scopeValue = input.cookieScope?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !scopeValue.isEmpty {
-            let host = URL(string: input.finalURL)?.host?.lowercased() ?? ""
-            records.append(record(
-                scope: scope,
-                kind: .cookieState,
-                value: .object(["scope": scopeValue, "host": host]),
-                confidence: 1,
-                producedAt: producedAt,
-                dataSource: .cookieStore,
-                invalidation: invalidation))
-        }
-        return records
+            lifetime: lifetime).records
     }
 
     static func dynamicPaginationRecord(scope: RuntimeInferenceScope,
@@ -419,7 +527,8 @@ enum BookSourceResponseInferenceAnalyzer {
             confidence: 0.9,
             producedAt: producedAt,
             dataSource: .paginationRule,
-            invalidation: .standard(validUntil: expiresAt))
+            invalidation: .standard(validUntil: expiresAt),
+            evidence: ["rule-provided-pagination-queue"])
     }
 
     static func record(scope: RuntimeInferenceScope,
@@ -428,7 +537,8 @@ enum BookSourceResponseInferenceAnalyzer {
                        confidence: Double,
                        producedAt: Date = Date(),
                        dataSource: RuntimeInferenceDataSource,
-                       invalidation: RuntimeInferenceInvalidation? = nil) -> RuntimeInferenceRecord {
+                       invalidation: RuntimeInferenceInvalidation? = nil,
+                       evidence: [String] = []) -> RuntimeInferenceRecord {
         let fallbackInvalidation = RuntimeInferenceInvalidation.standard(
             validUntil: producedAt.addingTimeInterval(InferenceStore.shared.defaultLifetime))
         return RuntimeInferenceRecord(scope: scope,
@@ -437,7 +547,8 @@ enum BookSourceResponseInferenceAnalyzer {
                                       confidence: confidence,
                                       producedAt: producedAt,
                                       dataSource: dataSource,
-                                      invalidation: invalidation ?? fallbackInvalidation)
+                                      invalidation: invalidation ?? fallbackInvalidation,
+                                      evidence: evidence)
     }
 
     static func normalizedURL(_ raw: String) -> String {
@@ -488,123 +599,4 @@ enum BookSourceResponseInferenceAnalyzer {
         return nil
     }
 
-    private enum ResponseContentKind: String {
-        case html, json, xml, text, binary, empty
-    }
-
-    private static func record(scope: RuntimeInferenceScope,
-                               kind: RuntimeInferenceKind,
-                               value: RuntimeInferenceValue,
-                               confidence: Double,
-                               producedAt: Date,
-                               dataSource: RuntimeInferenceDataSource,
-                               invalidation: RuntimeInferenceInvalidation) -> RuntimeInferenceRecord {
-        RuntimeInferenceRecord(scope: scope,
-                               kind: kind,
-                               value: value,
-                               confidence: confidence,
-                               producedAt: producedAt,
-                               dataSource: dataSource,
-                               invalidation: invalidation)
-    }
-
-    private static func detectContentKind(data: Data, text: String) -> ResponseContentKind {
-        if data.isEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .empty
-        }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("<?xml") { return .xml }
-        if lower.hasPrefix("{") || lower.hasPrefix("["),
-           let jsonData = trimmed.data(using: .utf8),
-           (try? JSONSerialization.jsonObject(with: jsonData,
-                                              options: [.fragmentsAllowed])) != nil {
-            return .json
-        }
-        if lower.hasPrefix("<!doctype html")
-            || lower.hasPrefix("<html")
-            || lower.contains("<head")
-            || lower.contains("<body")
-            || (lower.contains("<") && lower.contains(">") && lower.contains("</")) {
-            return .html
-        }
-        if looksBinary(data) { return .binary }
-        return .text
-    }
-
-    private static func looksBinary(_ data: Data) -> Bool {
-        guard !data.isEmpty else { return false }
-        let prefix = data.prefix(512)
-        if prefix.contains(0) { return true }
-        let controlCount = prefix.reduce(into: 0) { count, byte in
-            if byte < 0x09 || (byte > 0x0D && byte < 0x20) { count += 1 }
-        }
-        return controlCount > max(1, prefix.count / 10)
-    }
-
-    private static func mimeType(from headers: [String: String]) -> String? {
-        guard let contentType = headers.first(where: {
-            $0.key.lowercased() == "content-type"
-        })?.value else { return nil }
-        let mime = contentType.components(separatedBy: ";").first?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() ?? ""
-        return mime.isEmpty ? nil : mime
-    }
-
-    private static func mimeType(for kind: ResponseContentKind) -> String? {
-        switch kind {
-        case .html: return "text/html"
-        case .json: return "application/json"
-        case .xml: return "application/xml"
-        case .text: return "text/plain"
-        case .binary: return "application/octet-stream"
-        case .empty: return nil
-        }
-    }
-
-    private static func inferredCharset(data: Data,
-                                        explicit: String?,
-                                        headers: [String: String])
-    -> (name: String, confidence: Double, dataSource: RuntimeInferenceDataSource)? {
-        if let value = explicit?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
-            return (value, 1, .requestSpecification)
-        }
-        let contentType = headers.first(where: {
-            $0.key.lowercased() == "content-type"
-        })?.value
-        if let value = charsetFromContentType(contentType) {
-            return (value, 0.95, .responseHeader)
-        }
-        if let value = sniffHTMLCharset(data) {
-            return (value, 0.85, .responseBody)
-        }
-        guard !data.isEmpty else { return nil }
-        if String(data: data, encoding: .utf8) != nil {
-            return ("utf-8", 0.65, .responseBody)
-        }
-        return ("gb18030", 0.45, .responseBody)
-    }
-
-    private static func jsonStructure(from data: Data) -> [String: String]? {
-        guard let object = try? JSONSerialization.jsonObject(with: data,
-                                                             options: [.fragmentsAllowed]) else {
-            return nil
-        }
-        if let dictionary = object as? [String: Any] {
-            let keys = dictionary.keys.sorted()
-            return [
-                "root": "object",
-                "fieldCount": "\(keys.count)",
-                "fields": keys.prefix(8).joined(separator: ",")
-            ]
-        }
-        if let array = object as? [Any] {
-            return [
-                "root": "array",
-                "itemCount": "\(array.count)"
-            ]
-        }
-        return nil
-    }
 }
