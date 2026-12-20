@@ -948,9 +948,9 @@ struct BookSourceEditView: View {
                             Text("识别为")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
-                            Text(detectedRecord.detected.kind.title)
+                            Text(detectedRecord.resolved.kind.title)
                                 .font(.system(size: 12, weight: .medium))
-                            Text(detectedRecord.detected.evidence.title)
+                            Text(detectedRecord.resolved.evidence.title)
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }

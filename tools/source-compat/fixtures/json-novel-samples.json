@@ -1,0 +1,39 @@
+{
+  "list": {
+    "data": {
+      "books": [
+        {
+          "name": "云上书院",
+          "author": "沈青",
+          "url": "/book/88",
+          "intro": "山间书院中的求学故事。",
+          "lastChapter": "第12章 归途"
+        },
+        {
+          "name": "临江夜话",
+          "author": "周白",
+          "url": "/book/89",
+          "intro": "江畔小城的众生百态。",
+          "lastChapter": "第7章 渔火"
+        }
+      ]
+    }
+  },
+  "detail": {
+    "data": {
+      "id": 88,
+      "title": "云上书院",
+      "intro": "山间书院中的求学故事。",
+      "cover": "/cover/88.jpg",
+      "chapters": [
+        {"title": "第1章 入山", "url": "/read/88/1"},
+        {"title": "第2章 晨钟", "url": "/read/88/2"}
+      ]
+    }
+  },
+  "content": {
+    "data": {
+      "content": "清晨的钟声越过山脊。\n先生在廊下展开一卷旧书。"
+    }
+  }
+}

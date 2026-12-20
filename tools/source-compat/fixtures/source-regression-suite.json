@@ -1,0 +1,104 @@
+[
+  {
+    "bookSourceName": "错层小说",
+    "bookSourceUrl": "https://m.cuoceng.com/",
+    "bookSourceType": 0,
+    "bookSourceGroup": "常规",
+    "enabled": true,
+    "enabledExplore": true,
+    "searchUrl": "https://m.cuoceng.com/book/so/{{key}}.html",
+    "exploreUrl": "玄幻::/book/category/demo/{{page}}.html",
+    "ruleExplore": {
+      "bookList": ".bookbox",
+      "name": ".bookname a@text",
+      "author": ".author:contains(作者：)@text",
+      "bookUrl": ".bookname a@href",
+      "intro": ".update@text##简介：",
+      "lastChapter": ".cat a@text"
+    },
+    "ruleSearch": {
+      "bookList": ".bookbox",
+      "name": ".bookname a@text",
+      "author": ".author:contains(作者：)@text",
+      "bookUrl": ".bookname a@href",
+      "intro": ".update@text",
+      "lastChapter": ".cat a@text"
+    },
+    "ruleBookInfo": {
+      "name": ".booktitle@text",
+      "author": "[href*=\"/book/so/\"]@text",
+      "intro": ".bookintro@text",
+      "coverUrl": ".thumbnail@src",
+      "tocUrl": "text.查看全部章节@href"
+    },
+    "ruleToc": {
+      "chapterList": "#allchapter dd",
+      "chapterName": "a@text",
+      "chapterUrl": "a@href",
+      "nextTocUrl": "text.下一頁@href"
+    },
+    "ruleContent": {
+      "content": "#content@html",
+      "nextContentUrl": "#linkNext@href"
+    }
+  },
+  {
+    "bookSourceName": "JSON 接口小说",
+    "bookSourceUrl": "https://json-novel.example/",
+    "bookSourceType": 0,
+    "enabled": true,
+    "exploreUrl": "/api/list?page={{page}}",
+    "ruleExplore": {
+      "bookList": "$.data.books[*]",
+      "name": "$.name",
+      "author": "$.author",
+      "bookUrl": "$.url",
+      "intro": "$.intro",
+      "lastChapter": "$.lastChapter"
+    },
+    "ruleToc": {
+      "chapterList": "$.data.chapters[*]",
+      "chapterName": "$.title",
+      "chapterUrl": "$.url"
+    },
+    "ruleContent": {
+      "content": "$.data.content"
+    }
+  },
+  {
+    "bookSourceName": "规则识别漫画",
+    "bookSourceUrl": "https://comic-rules.example/",
+    "bookSourceType": 0,
+    "enabled": true,
+    "ruleSearch": {
+      "bookList": ".comic-card",
+      "name": "strong@text",
+      "coverUrl": "img@src"
+    },
+    "ruleContent": {
+      "content": "<js>var imgs = j.images; var out = []; for (var i = 0; i < imgs.length; i++) { out.push('<img src=\"' + imgs[i] + '\"/>'); } out.join('\\n')</js>"
+    }
+  },
+  {
+    "bookSourceName": "显式图片声明",
+    "bookSourceUrl": "https://declared-comic.example/",
+    "bookSourceType": 2,
+    "enabled": true,
+    "ruleContent": {
+      "content": "#content@text"
+    }
+  },
+  {
+    "bookSourceName": "缺失声明但规则明确",
+    "bookSourceUrl": "https://missing-declaration.example/",
+    "enabled": true,
+    "ruleContent": {
+      "content": "#content@text"
+    }
+  },
+  {
+    "bookSourceName": "缺失声明且无规则",
+    "bookSourceUrl": "https://empty-source.example/",
+    "enabled": true
+  }
+]

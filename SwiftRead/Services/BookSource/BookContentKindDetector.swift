@@ -1,4 +1,14 @@
+import CoreFoundation
 import Foundation
+
+/// 一次完整识别的三层结果：原始声明、规则推断、最终解析。
+///
+/// 缓存与持久化都以这份分层结果为准，避免把规则推断写回声明字段。
+struct BookSourceContentKindResolution: Equatable, Sendable {
+    let declaration: BookSourceContentDeclaration
+    let inference: BookSourceRuntimeInference
+    let result: BookContentKindResult
+}
 
 /// 书源类型识别器：静态分析规则结构，判定该用小说还是漫画链路。
 ///
@@ -24,30 +34,35 @@ enum BookContentKindDetector {
     /// 用 `NSLock` 保护：这些属性不是 @MainActor 隔离的（书源仓库、后台补全
     /// 都可能调用），必须保证线程安全。
     private static let cacheLock = NSLock()
-    private nonisolated(unsafe) static var cache: [String: (fingerprint: Int, result: BookContentKindResult)] = [:]
+    private nonisolated(unsafe) static var cache: [String: (fingerprint: Int, resolution: BookSourceContentKindResolution)] = [:]
 
     /// 带缓存的识别：规则没变就复用上次结果。
     ///
     /// 所有非 @MainActor 的调用点（`supportsDiscovery`、`canSearch*`）
     /// 都应该走这里，避免在渲染路径上重复识别。
     static func detectCached(_ source: BookSource) -> BookContentKindResult {
+        inspectCached(source).result
+    }
+
+    /// 带缓存的三层识别结果。
+    static func inspectCached(_ source: BookSource) -> BookSourceContentKindResolution {
         let key = source.sourceURL.lowercased()
         let fingerprint = Self.fingerprint(source)
 
         cacheLock.lock()
         if let hit = cache[key], hit.fingerprint == fingerprint {
             cacheLock.unlock()
-            return hit.result
+            return hit.resolution
         }
         cacheLock.unlock()
 
         // 识别本身不持锁：它可能耗时，持锁会把并发调用串行化。
-        let result = detect(source)
+        let resolution = inspect(source)
 
         cacheLock.lock()
-        cache[key] = (fingerprint, result)
+        cache[key] = (fingerprint, resolution)
         cacheLock.unlock()
-        return result
+        return resolution
     }
 
     /// 清空缓存（书源被删除或整体替换时调用）。
@@ -96,33 +111,55 @@ enum BookContentKindDetector {
     /// （规则简单、只有 `bookList` + `content@text`）都会被判成 unknown，
     /// 整个搜索与发现链路会一起失效 —— 这本身就是另一种误判。
     static func detect(_ source: BookSource) -> BookContentKindResult {
-        // 声明为图片源：阅读 3.0 的语义就是「正文是图片」，直接采信。
-        if source.type == 2 {
-            return BookContentKindResult(kind: .comic,
-                                         evidence: .declaredImage,
-                                         signals: ["bookSourceType=2"])
+        inspect(source).result
+    }
+
+    /// 分层读取声明与规则推断，再由统一解析器合成最终类型。
+    static func inspect(_ source: BookSource) -> BookSourceContentKindResolution {
+        let declaration = declaration(for: source)
+        let inference = inferRuntime(source)
+        let result = BookContentKindResolver.resolve(declaration: declaration,
+                                                     inference: inference)
+        return BookSourceContentKindResolution(declaration: declaration,
+                                               inference: inference,
+                                               result: result)
+    }
+
+    /// 从原始 JSON 判断 `bookSourceType` 是否真实存在。
+    ///
+    /// `BookSource.type` 为了兼容旧调用点会在字段缺失时填 0，因此不能反过来
+    /// 把 0 当成显式声明。原始 JSON 完整保留，缺失字段必须还原为 `.unspecified`。
+    static func declaration(for source: BookSource) -> BookSourceContentDeclaration {
+        let object = source.jsonObject
+        if let raw = object["bookSourceType"], !(raw is NSNull) {
+            let declaredType: Int
+            if let number = raw as? NSNumber,
+               CFGetTypeID(number) != CFBooleanGetTypeID() {
+                declaredType = number.intValue
+            } else if let text = raw as? String,
+                      let value = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                declaredType = value
+            } else {
+                return .unspecified
+            }
+            // `BookSource.type` 是公开的当前配置字段，允许用户编辑流程显式修改。
+            // rawJSON 仍保持原样；只有类型字段与原始值不一致时才采用当前配置。
+            return BookSourceContentDeclaration(rawType:
+                source.type == declaredType ? declaredType : source.type)
         }
-        // 音频 / 视频等：当前没有对应阅读链路，不猜成小说也不猜成漫画。
+        // 兼容旧数据或测试中直接构造的 BookSource：非 0 的展平字段仍视为显式声明。
         if source.type != 0 {
-            return BookContentKindResult(kind: .unknown,
-                                         evidence: .declaredAudio,
-                                         signals: ["bookSourceType=\(source.type)"])
+            return BookSourceContentDeclaration(rawType: source.type)
         }
-        // type == 0：文本声明 + 规则特征校正。
-        return detectByRules(source, declaredNovel: true)
+        return .unspecified
     }
 
     // MARK: - 规则特征分析
 
     /// 从规则结构里提取特征并打分。
     ///
-    /// 打分是「加权投票」而不是阈值判断：
-    /// 强特征（正文规则明确产出图片数组）权重高，弱特征（卡片选择器）权重低。
-    ///
-    /// - `declaredNovel == true`（`type == 0`）：需要**强**漫画证据才改判漫画；
-    /// - `declaredNovel == false`（没有类型声明）：两边分数对比较量。
-    static func detectByRules(_ source: BookSource,
-                              declaredNovel: Bool = true) -> BookContentKindResult {
+    /// 这里只产出「运行时规则推断层」，不读取也不修改书源声明。
+    static func inferRuntime(_ source: BookSource) -> BookSourceRuntimeInference {
         var comicScore = 0.0
         var novelScore = 0.0
         var comicSignals: [String] = []
@@ -209,37 +246,33 @@ enum BookContentKindDetector {
             comic(0.5, "详情地址形如漫画作品页")
         }
 
-        // ---- 汇总 ----
-
-        // 有类型声明（type == 0）：只有强漫画证据才改判。
-        // 阈值 3.0 对应「正文选择器指向图片容器」或「正文生成 img 标签」这一级，
-        // 弱信号（卡片选择器 / 只有封面）累加也到不了，不会被误推翻。
-        if declaredNovel {
-            if comicScore >= 3.0 && comicScore > novelScore {
-                return BookContentKindResult(kind: .comic,
-                                             evidence: .ruleComic,
-                                             signals: comicSignals)
+        let inferredKind: BookContentKind
+        if comicScore > 0 || novelScore > 0 {
+            if comicScore >= novelScore + 1.0 {
+                inferredKind = .comic
+            } else if novelScore >= comicScore + 1.0 {
+                inferredKind = .novel
+            } else {
+                inferredKind = .unknown
             }
-            return BookContentKindResult(kind: .novel,
-                                         evidence: .ruleNovel,
-                                         signals: novelSignals.isEmpty ? ["bookSourceType=0"] : novelSignals)
+        } else {
+            inferredKind = .unknown
         }
+        return BookSourceRuntimeInference(inferredKind: inferredKind,
+                                          comicScore: comicScore,
+                                          novelScore: novelScore,
+                                          comicSignals: comicSignals,
+                                          novelSignals: novelSignals)
+    }
 
-        // 没有类型声明：两边对比较量，接近时判 unknown。
-        guard comicScore > 0 || novelScore > 0 else { return .unknown }
-        if comicScore >= novelScore + 1.0 {
-            return BookContentKindResult(kind: .comic,
-                                         evidence: .ruleComic,
-                                         signals: comicSignals)
-        }
-        if novelScore >= comicScore + 1.0 {
-            return BookContentKindResult(kind: .novel,
-                                         evidence: .ruleNovel,
-                                         signals: novelSignals)
-        }
-        return BookContentKindResult(kind: .unknown,
-                                     evidence: .insufficient,
-                                     signals: comicSignals + novelSignals)
+    /// 兼容旧调用点：按指定的声明层合成结果。
+    static func detectByRules(_ source: BookSource,
+                              declaredNovel: Bool = true) -> BookContentKindResult {
+        let declaration = declaredNovel
+            ? BookSourceContentDeclaration(rawType: 0)
+            : BookSourceContentDeclaration.unspecified
+        return BookContentKindResolver.resolve(declaration: declaration,
+                                               inference: inferRuntime(source))
     }
 }
 

@@ -19,21 +19,101 @@ final class BookSourceContentKindStore: ObservableObject {
 
     /// 单个书源的类型记录。
     struct Record: Codable, Equatable, Sendable {
-        /// 自动识别出的类型。
-        var detected: BookContentKindResult
+        /// 原始书源声明，独立保存，规则变化或重新识别不会改写这一层。
+        var declaration: BookSourceContentDeclaration
+        /// 规则静态推断，独立保存，不冒充 `bookSourceType` 声明。
+        var inference: BookSourceRuntimeInference
         /// 用户手动覆盖；`auto` 表示跟随自动识别。
         var override: BookContentKindOverride
         /// 识别 / 覆盖的最后更新时间。
         var updatedAt: Date
 
-        /// 最终生效的类型：手动覆盖优先，否则用识别结果。
+        init(declaration: BookSourceContentDeclaration,
+             inference: BookSourceRuntimeInference,
+             override: BookContentKindOverride,
+             updatedAt: Date) {
+            self.declaration = declaration
+            self.inference = inference
+            self.override = override
+            self.updatedAt = updatedAt
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case declaration
+            case inference
+            case override
+            case updatedAt
+            case detected
+        }
+
+        /// 兼容旧版 `BookSourceContentKind.json`：旧文件只有 `detected`。
+        ///
+        /// 读入时把旧结果降为推断层，声明层先置空；首次 `record(for:)`
+        /// 会用完整书源重新补齐声明与推断，因此覆盖选择不会丢。
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            override = try container.decodeIfPresent(BookContentKindOverride.self,
+                                                     forKey: .override) ?? .auto
+            updatedAt = try container.decodeIfPresent(Date.self,
+                                                       forKey: .updatedAt) ?? Date()
+            if let declaration = try container.decodeIfPresent(
+                BookSourceContentDeclaration.self, forKey: .declaration),
+               let inference = try container.decodeIfPresent(
+                BookSourceRuntimeInference.self, forKey: .inference) {
+                self.declaration = declaration
+                self.inference = inference
+            } else if let legacy = try container.decodeIfPresent(
+                BookContentKindResult.self, forKey: .detected) {
+                declaration = .unspecified
+                inference = Self.inference(fromLegacy: legacy)
+            } else {
+                declaration = .unspecified
+                inference = .none
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(declaration, forKey: .declaration)
+            try container.encode(inference, forKey: .inference)
+            try container.encode(override, forKey: .override)
+            try container.encode(updatedAt, forKey: .updatedAt)
+        }
+
+        private static func inference(fromLegacy legacy: BookContentKindResult) -> BookSourceRuntimeInference {
+            switch legacy.evidence {
+            case .ruleComic:
+                return BookSourceRuntimeInference(inferredKind: .comic,
+                                                  comicScore: 3,
+                                                  novelScore: 0,
+                                                  comicSignals: legacy.signals,
+                                                  novelSignals: [])
+            case .ruleNovel:
+                return BookSourceRuntimeInference(inferredKind: .novel,
+                                                  comicScore: 0,
+                                                  novelScore: 3,
+                                                  comicSignals: [],
+                                                  novelSignals: legacy.signals)
+            case .manual, .declaredImage, .declaredAudio, .insufficient:
+                return .none
+            }
+        }
+
+        /// 最终解析结果：手动覆盖 → 声明 → 运行时规则推断。
+        var resolved: BookContentKindResult {
+            BookContentKindResolver.resolve(declaration: declaration,
+                                            inference: inference,
+                                            override: override)
+        }
+
+        /// 最终生效的类型。
         var effectiveKind: BookContentKind {
-            override.kind ?? detected.kind
+            resolved.kind
         }
 
         /// 最终生效的依据。
         var effectiveEvidence: BookContentKindEvidence {
-            override.kind != nil ? .manual : detected.evidence
+            resolved.evidence
         }
     }
 
@@ -78,13 +158,14 @@ final class BookSourceContentKindStore: ObservableObject {
     /// 两层缓存会让「规则变了要失效」的时机变得难以推理。
     func record(for source: BookSource) -> Record {
         let key = Self.key(for: source)
+        let inspection = BookContentKindDetector.inspectCached(source)
 
-        // 已有记录：识别结果已由 detector 缓存保证「规则变了会更新」，
-        // 但记录里存的可能是旧值，需要与最新识别结果对齐（手动覆盖保留）。
+        // 已有记录：只对齐声明层和推断层，手动覆盖始终保留。
         if var existing = records[key] {
-            let latest = BookContentKindDetector.detectCached(source)
-            if existing.detected != latest {
-                existing.detected = latest
+            if existing.declaration != inspection.declaration
+                || existing.inference != inspection.inference {
+                existing.declaration = inspection.declaration
+                existing.inference = inspection.inference
                 existing.updatedAt = Date()
                 records[key] = existing
                 persist()
@@ -92,8 +173,10 @@ final class BookSourceContentKindStore: ObservableObject {
             return existing
         }
 
-        let detected = BookContentKindDetector.detectCached(source)
-        let record = Record(detected: detected, override: .auto, updatedAt: Date())
+        let record = Record(declaration: inspection.declaration,
+                            inference: inspection.inference,
+                            override: .auto,
+                            updatedAt: Date())
         records[key] = record
         persist()
         return record
@@ -109,14 +192,14 @@ final class BookSourceContentKindStore: ObservableObject {
     /// 用户手动指定类型。传 `.auto` 表示恢复自动识别（立即重算）。
     func setOverride(_ override: BookContentKindOverride, for source: BookSource) {
         let key = Self.key(for: source)
-        var record = records[key] ?? Record(detected: BookContentKindDetector.detectCached(source),
+        let inspection = BookContentKindDetector.inspectCached(source)
+        var record = records[key] ?? Record(declaration: inspection.declaration,
+                                            inference: inspection.inference,
                                             override: .auto,
                                             updatedAt: Date())
+        record.declaration = inspection.declaration
+        record.inference = inspection.inference
         record.override = override
-        // 恢复自动识别时立刻重算，避免沿用旧的识别结果。
-        if override == .auto {
-            record.detected = BookContentKindDetector.detectCached(source)
-        }
         record.updatedAt = Date()
         records[key] = record
         persist()
@@ -130,15 +213,20 @@ final class BookSourceContentKindStore: ObservableObject {
         var changed = false
         for source in sources {
             let key = Self.key(for: source)
-            let detected = BookContentKindDetector.detectCached(source)
+            let inspection = BookContentKindDetector.inspectCached(source)
             if var existing = records[key] {
-                guard existing.detected != detected else { continue }
-                existing.detected = detected
+                guard existing.declaration != inspection.declaration
+                    || existing.inference != inspection.inference else { continue }
+                existing.declaration = inspection.declaration
+                existing.inference = inspection.inference
                 existing.updatedAt = Date()
                 records[key] = existing
                 changed = true
             } else {
-                records[key] = Record(detected: detected, override: .auto, updatedAt: Date())
+                records[key] = Record(declaration: inspection.declaration,
+                                      inference: inspection.inference,
+                                      override: .auto,
+                                      updatedAt: Date())
                 changed = true
             }
         }
@@ -156,8 +244,11 @@ final class BookSourceContentKindStore: ObservableObject {
         for source in sources {
             let key = Self.key(for: source)
             if records[key] != nil { continue }
-            let detected = BookContentKindDetector.detectCached(source)
-            records[key] = Record(detected: detected, override: .auto, updatedAt: Date())
+            let inspection = BookContentKindDetector.inspectCached(source)
+            records[key] = Record(declaration: inspection.declaration,
+                                  inference: inspection.inference,
+                                  override: .auto,
+                                  updatedAt: Date())
             added += 1
             changed = true
         }
@@ -180,17 +271,21 @@ final class BookSourceContentKindStore: ObservableObject {
         }
         Task.detached(priority: .utility) {
             // 后台只做识别，不碰 `records`（@MainActor 隔离）。
-            var detected: [(String, BookContentKindResult)] = []
-            detected.reserveCapacity(pending.count)
+            var inspections: [(String, BookSourceContentKindResolution)] = []
+            inspections.reserveCapacity(pending.count)
             for source in pending {
-                detected.append((Self.key(for: source),
-                                 BookContentKindDetector.detectCached(source)))
+                inspections.append((Self.key(for: source),
+                                    BookContentKindDetector.inspectCached(source)))
             }
+            let completed = inspections
             await MainActor.run {
                 let store = BookSourceContentKindStore.shared
                 var changed = false
-                for (key, result) in detected where store.records[key] == nil {
-                    store.records[key] = Record(detected: result, override: .auto, updatedAt: Date())
+                for (key, inspection) in completed where store.records[key] == nil {
+                    store.records[key] = Record(declaration: inspection.declaration,
+                                                inference: inspection.inference,
+                                                override: .auto,
+                                                updatedAt: Date())
                     changed = true
                 }
                 if changed { store.persist() }
