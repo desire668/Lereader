@@ -317,10 +317,10 @@ struct LibraryView: View {
         }
         .contentShape(Rectangle())
         .overlay(alignment: .topLeading) {
-            if selection.isManaging {
-                selectionBadge(selected)
-                    .padding(6)
-            }
+            LibrarySelectionBadge(selected: selected,
+                                  accent: accent,
+                                  visible: selection.isManaging)
+                .padding(6)
         }
         .bookPressable(enabled: !selection.isManaging,
                        onChange: { setPressed(book, $0) })
@@ -335,28 +335,19 @@ struct LibraryView: View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(visibleBooks, id: \.id) { book in
-                    let selected = selection.isSelected(book)
                     let pressed = pressedBookID == book.id
                     BookListRow(book: book,
                                 chapterInfo: chapterInfoStore.info(for: book.id),
                                 isLoadingChapters: chapterInfoStore.isLoading(book.id),
                                 chapterLoadFailed: chapterInfoStore.hasFailed(book.id),
-                                isSelected: selection.isManaging && selected,
+                                selection: selection,
                                 isPressed: pressed)
                         .id(book.id)
-                        .background(selection.isManaging && selected ? accent.opacity(0.07) : Color.clear)
                         .overlay(alignment: .bottom) {
                             Rectangle()
                                 .fill(Color(uiColor: .separator).opacity(0.5))
                                 .frame(height: 0.5)
                                 .padding(.leading, 104)
-                        }
-                        .overlay(alignment: .topLeading) {
-                            if selection.isManaging {
-                                selectionBadge(selected)
-                                    .padding(.leading, 20)
-                                    .padding(.top, 14)
-                            }
                         }
                         .contentShape(Rectangle())
                         .bookPressable(enabled: !selection.isManaging,
@@ -364,7 +355,6 @@ struct LibraryView: View {
                         .contextMenu(if: !selection.isManaging) { bookContextMenu(book.id) }
                         .onTapGesture { handleTap(book) }
                         .accessibilityAddTraits(.isButton)
-                        .animation(.easeOut(duration: 0.18), value: selected)
                         .task { chapterInfoStore.load(for: book) }
                 }
             }
@@ -429,25 +419,6 @@ struct LibraryView: View {
             vm.alertTitle = "刷新目录失败"
             vm.alertMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
-    }
-
-    /// 管理模式下的圆形选择框：选中为强调色实心 + 白色勾选，未选中为中性描边。
-    private func selectionBadge(_ selected: Bool) -> some View {
-        ZStack {
-            Circle()
-                .fill(selected ? accent : Color.black.opacity(0.20))
-            Circle()
-                .strokeBorder(selected ? Color.white.opacity(0.95) : Color.white.opacity(0.9),
-                              lineWidth: 1.4)
-            if selected {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.white)
-            }
-        }
-        .frame(width: 23, height: 23)
-        .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
-        .transition(.scale.combined(with: .opacity))
     }
 
     // MARK: - 按压反馈与书籍菜单

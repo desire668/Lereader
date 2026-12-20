@@ -1,16 +1,55 @@
 import SwiftUI
 import UIKit
 
+/// 书籍管理模式下的圆形选择框：选中为强调色实心 + 白色勾选，未选中为中性描边。
+/// 网格与列表共用，保证两种布局的选中样式完全一致。
+///
+/// 选择框始终留在视图树里，只用透明度切换显隐：条件插入 / 移除的过渡动画
+/// 在 `LazyVStack` 复用单元格时会卡在初始或结束帧，导致进入管理不显示、
+/// 退出管理后残留。
+struct LibrarySelectionBadge: View {
+    let selected: Bool
+    let accent: Color
+    /// 是否处于书籍管理模式。
+    var visible: Bool = true
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(selected ? accent : Color.black.opacity(0.20))
+            Circle()
+                .strokeBorder(selected ? Color.white.opacity(0.95) : Color.white.opacity(0.9),
+                              lineWidth: 1.4)
+            if selected {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: 23, height: 23)
+        .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+        .scaleEffect(visible ? 1 : 0.6)
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(false)
+    }
+}
+
 /// 书架列表视图单元格：左侧封面，右侧书名、作者、当前章节、最新章节与真实阅读进度。
 struct BookListRow: View {
     let book: Book
     let chapterInfo: LibraryChapterInfoStore.Info?
     let isLoadingChapters: Bool
     let chapterLoadFailed: Bool
-    /// 管理模式下的选中状态：在封面上描一圈强调色，与圆形选择框配合。
-    var isSelected: Bool = false
+    /// 选择状态由行自己订阅：`LazyVStack` 复用单元格时，父视图传入的
+    /// `isSelected` / `isManaging` 可能停留在旧值，导致进入管理不显示、
+    /// 退出管理后残留。
+    @ObservedObject var selection: LibrarySelectionModel
     /// 按压态：只放大左侧封面，右侧书名、作者、章节与进度保持原位不动。
     var isPressed: Bool = false
+
+    private var isManaging: Bool { selection.isManaging }
+
+    private var isSelected: Bool { selection.isManaging && selection.isSelected(book) }
 
     @EnvironmentObject private var appSettings: AppSettings
 
@@ -159,6 +198,14 @@ struct BookListRow: View {
         .padding(.vertical, 10)
         .frame(minHeight: 128, alignment: .center)
         .background(Color.clear)
+        // 与网格一致：选择框叠在封面左上角内侧，整行不加底色。
+        .overlay(alignment: .topLeading) {
+            LibrarySelectionBadge(selected: isSelected,
+                                  accent: Color(hex: appSettings.appAccentHex),
+                                  visible: isManaging)
+                .padding(.leading, 22)
+                .padding(.top, 16)
+        }
         .contentShape(Rectangle())
     }
 }
