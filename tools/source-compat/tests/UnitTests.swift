@@ -9725,6 +9725,52 @@ struct UnitTests {
             check("JSON 夹具已载入", "false", "true")
         }
 
+        // 动态页快照失败后的恢复决策（错层挑战脚本占用 JS 线程时走这条路径）。
+        let firstSnapshotFailure = RenderedPageSettlePlanner.action(
+            hasSnapshot: false, stableSamples: 0, needsBrowser: false,
+            snapshotFailures: 1, deadlinePassed: false, didReload: false)
+        check("动态页首次快照失败继续等待",
+              firstSnapshotFailure == .continueWaiting ? "yes" : "no", "yes")
+        let secondSnapshotFailure = RenderedPageSettlePlanner.action(
+            hasSnapshot: false, stableSamples: 0, needsBrowser: false,
+            snapshotFailures: 2, deadlinePassed: false, didReload: false)
+        check("动态页连续快照失败时干净重载",
+              secondSnapshotFailure == .reloadFreshPage ? "yes" : "no", "yes")
+        let retryFailure = RenderedPageSettlePlanner.action(
+            hasSnapshot: false, stableSamples: 0, needsBrowser: false,
+            snapshotFailures: 2, deadlinePassed: true, didReload: true)
+        check("重载仍失败时终止而不是无限重试",
+              retryFailure == .fail ? "yes" : "no", "yes")
+        let stableSnapshot = RenderedPageSettlePlanner.action(
+            hasSnapshot: true, stableSamples: 3, needsBrowser: false,
+            snapshotFailures: 0, deadlinePassed: false, didReload: false)
+        check("动态页 DOM 连续稳定后接受",
+              stableSnapshot == .accept ? "yes" : "no", "yes")
+        let challengeSnapshot = RenderedPageSettlePlanner.action(
+            hasSnapshot: true, stableSamples: 0, needsBrowser: true,
+            snapshotFailures: 0, deadlinePassed: true, didReload: false)
+        check("验证页快照交给上层验证提示",
+              challengeSnapshot == .finishWithLatest ? "yes" : "no", "yes")
+        check("重载等待只使用剩余预算",
+              RenderedPageSettlePlanner.retryTimeout(
+                remaining: 5, configuredTimeout: 30, didReload: false) == 5
+                ? "yes" : "no",
+              "yes")
+        check("重载等待不超过配置值",
+              RenderedPageSettlePlanner.retryTimeout(
+                remaining: 30, configuredTimeout: 8, didReload: false) == 8
+                ? "yes" : "no",
+              "yes")
+        check("重载后不再获得第二次预算",
+              RenderedPageSettlePlanner.retryTimeout(
+                remaining: 30, configuredTimeout: 8, didReload: true) == nil
+                ? "yes" : "no",
+              "yes")
+        check("总预算耗尽后不再重载",
+              RenderedPageSettlePlanner.retryTimeout(
+                remaining: 0, configuredTimeout: 8, didReload: false) == nil
+                ? "yes" : "no",
+              "yes")
         BookContentKindDetector.clearCache()
 
         // 搜索资格：漫画源可参与漫画搜索，但不作为小说换源目标

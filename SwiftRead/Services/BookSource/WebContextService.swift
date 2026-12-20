@@ -73,6 +73,45 @@ struct WebContextOutput: Equatable {
     var items: [String] = []
 }
 
+/// 动态页稳定等待的下一步动作。独立成纯函数，便于离线覆盖超时与恢复分支。
+enum RenderedPageSettleAction: Equatable {
+    case continueWaiting
+    case accept
+    case finishWithLatest
+    case reloadFreshPage
+    case fail
+}
+
+enum RenderedPageSettlePlanner {
+    static func retryTimeout(remaining: TimeInterval,
+                             configuredTimeout: TimeInterval,
+                             didReload: Bool) -> TimeInterval? {
+        guard !didReload, remaining >= 0.1 else { return nil }
+        return min(max(1, configuredTimeout), remaining)
+    }
+
+    static func action(hasSnapshot: Bool,
+                       stableSamples: Int,
+                       needsBrowser: Bool,
+                       snapshotFailures: Int,
+                       deadlinePassed: Bool,
+                       didReload: Bool) -> RenderedPageSettleAction {
+        if !deadlinePassed {
+            if hasSnapshot && !needsBrowser && stableSamples >= 3 {
+                return .accept
+            }
+            if !hasSnapshot && !didReload && snapshotFailures >= 2 {
+                return .reloadFreshPage
+            }
+            return .continueWaiting
+        }
+        if hasSnapshot {
+            return .finishWithLatest
+        }
+        return didReload ? .fail : .reloadFreshPage
+    }
+}
+
 /// 一次真实网页渲染后的页面快照。
 struct WebContextRenderedPage: Sendable {
     let html: String

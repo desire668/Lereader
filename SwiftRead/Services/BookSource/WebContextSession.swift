@@ -207,16 +207,43 @@ final class WebContextSession {
                           timeout: TimeInterval = 30,
                           settleTimeout: TimeInterval = 8,
                           script: String? = nil) async throws -> WebContextRenderedPage {
+        let overallDeadline = Date().addingTimeInterval(
+            max(1, timeout) + max(0, settleTimeout))
+        return try await loadRenderedPage(urlString: urlString,
+                                          referer: referer,
+                                          headers: headers,
+                                          sourceName: sourceName,
+                                          timeout: timeout,
+                                          settleTimeout: settleTimeout,
+                                          script: script,
+                                          allowsReload: true,
+                                          overallDeadline: overallDeadline)
+    }
+
+    private func loadRenderedPage(urlString: String,
+                                  referer: String?,
+                                  headers: [String: String],
+                                  sourceName: String?,
+                                  timeout: TimeInterval,
+                                  settleTimeout: TimeInterval,
+                                  script: String?,
+                                  allowsReload: Bool,
+                                  overallDeadline: Date) async throws -> WebContextRenderedPage {
         guard let url = BookSourceNetwork.makeURL(urlString) else {
             throw WebJSError.invalidURL(urlString)
         }
         guard policy.allowsNavigation(to: url) else {
             throw WebJSError.blockedURL(urlString)
         }
+        let remainingBudget = overallDeadline.timeIntervalSinceNow
+        guard remainingBudget > 0 else {
+            throw WebJSError.timeout("页面加载重试预算已耗尽")
+        }
+        let navigationTimeout = min(max(1, timeout), remainingBudget)
 
         let view = reusableRenderedWebView()
         var request = URLRequest(url: url)
-        request.timeoutInterval = max(1, timeout)
+        request.timeoutInterval = max(0.1, navigationTimeout)
         var merged = BookSourceHTTPHeaderPolicy.merged(base: headers)
         let userAgent = BookSourceHTTPHeaderPolicy.value(named: "User-Agent", in: merged)
             ?? BookSourceNetwork.defaultUserAgent
@@ -240,23 +267,32 @@ final class WebContextSession {
         view.load(request)
 
         let timeoutTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
-            waiter.fail(WebJSError.timeout("页面加载超时（\(Int(timeout))s）"))
+            try? await Task.sleep(nanoseconds:
+                UInt64(max(0.1, navigationTimeout) * 1_000_000_000))
+            waiter.fail(WebJSError.timeout(
+                "页面加载超时（\(Int(ceil(navigationTimeout)))s）"))
         }
         defer { timeoutTask.cancel() }
         try await waiter.wait()
 
-        let deadline = Date().addingTimeInterval(max(1, min(settleTimeout, timeout)))
+        let settleWindow = min(max(0.1, min(settleTimeout, max(1, timeout))),
+                               max(0, overallDeadline.timeIntervalSinceNow))
+        let deadline = Date().addingTimeInterval(settleWindow)
         var latest: WebContextRenderedPage?
         var stableKey = ""
         var stableSamples = 0
+        var snapshotFailures = 0
+        var lastSnapshotError: Error?
 
-        while Date() < deadline {
+        while true {
             try Task.checkCancellation()
-            if !view.isLoading {
-                if let snapshot = try? await renderedSnapshot(
-                    in: view, fallbackURL: url, statusCode: waiter.lastResponseStatus) {
+            let deadlinePassed = Date() >= deadline || Date() >= overallDeadline
+            if !deadlinePassed, !view.isLoading {
+                do {
+                    let snapshot = try await renderedSnapshot(
+                        in: view, fallbackURL: url, statusCode: waiter.lastResponseStatus)
                     latest = snapshot
+                    snapshotFailures = 0
                     let requirement = BookSourceChallengeDetector.browserLoadRequirement(
                         statusCode: waiter.lastResponseStatus,
                         headers: [:],
@@ -277,22 +313,75 @@ final class WebContextSession {
                             stableKey = key
                             stableSamples = 0
                         }
-                        if stableSamples >= 3 {
-                            return try await applyingScript(script, to: snapshot, in: view)
-                        }
                     } else {
                         stableKey = ""
                         stableSamples = 0
                     }
+                } catch {
+                    snapshotFailures += 1
+                    lastSnapshotError = error
                 }
+            }
+
+            let requirement = latest.map {
+                BookSourceChallengeDetector.browserLoadRequirement(
+                    statusCode: $0.statusCode,
+                    headers: [:],
+                    html: $0.html,
+                    title: $0.title,
+                    visibleText: $0.visibleText,
+                    url: $0.finalURL.absoluteString)
+            }
+            let action = RenderedPageSettlePlanner.action(
+                hasSnapshot: latest != nil,
+                stableSamples: stableSamples,
+                needsBrowser: requirement?.needsBrowser ?? false,
+                snapshotFailures: snapshotFailures,
+                deadlinePassed: deadlinePassed,
+                didReload: !allowsReload)
+            switch action {
+            case .accept:
+                if let latest {
+                    return try await applyingScript(script, to: latest, in: view)
+                }
+            case .finishWithLatest:
+                if let latest {
+                    return try await applyingScript(script, to: latest, in: view)
+                }
+            case .reloadFreshPage:
+                let remaining = overallDeadline.timeIntervalSinceNow
+                guard let retryTimeout = RenderedPageSettlePlanner.retryTimeout(
+                    remaining: remaining,
+                    configuredTimeout: timeout,
+                    didReload: !allowsReload) else {
+                    if let lastSnapshotError {
+                        throw WebJSError.timeout(
+                            "页面脚本未完成加载（\(lastSnapshotError.localizedDescription)）")
+                    }
+                    throw WebJSError.timeout("页面加载重试预算已耗尽")
+                }
+                dropRenderedWebView()
+                return try await loadRenderedPage(
+                    urlString: url.absoluteString,
+                    referer: referer,
+                    headers: headers,
+                    sourceName: sourceName,
+                    timeout: retryTimeout,
+                    settleTimeout: min(max(0.1, settleTimeout), retryTimeout),
+                    script: script,
+                    allowsReload: false,
+                    overallDeadline: overallDeadline)
+            case .fail:
+                if let lastSnapshotError {
+                    throw WebJSError.timeout(
+                        "页面脚本未完成加载（\(lastSnapshotError.localizedDescription)）")
+                }
+                throw WebJSError.timeout("页面脚本未完成加载")
+            case .continueWaiting:
+                break
             }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
-
-        if let latest {
-            return try await applyingScript(script, to: latest, in: view)
-        }
-        throw WebJSError.timeout("页面脚本未完成加载")
     }
 
     private func applyingScript(_ script: String?,
