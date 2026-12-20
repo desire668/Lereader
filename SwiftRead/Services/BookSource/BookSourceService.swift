@@ -2168,6 +2168,12 @@ final class BookSourceService {
         let contentJSON = Self.jsonValue(from: response.text)
         var text = extractContentText(contentRule, document: document, rawText: response.text,
                                       json: contentJSON, context: context)
+        // 声明规则没命中（站点改版 / 容器 ID 拼写变化）时，按页面结构找一次正文容器。
+        // 只接受段落充分、链接密度低的容器，绝不把整页导航当正文。
+        if Self.isWeakChapterText(text),
+           let fallback = LegadoContentFallback.text(in: document) {
+            text = fallback
+        }
         // 有些站点在「限流 / 需登录 / 正在补章」时仍返回 200，并把提示文案塞进正文字段
         //（墨阁阅读的 `$.text` 就是这样）。这类文案不是正文：必须在落缓存前拦掉，
         // 否则用户看到的是「阅读速度过快」而不是小说内容，且会被当成正常正文缓存下来。
@@ -2517,6 +2523,20 @@ final class BookSourceService {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
+    }
+
+    /// 规则产出的正文是否「弱到需要结构兜底」：空串，或只有一句导航 / 提示。
+    ///
+    /// 不按书源名、也不按固定字数阈值判断：只要规则结果明显不像一章正文，
+    /// 就允许页面结构给出一份更强候选；兜底候选本身还会再做链接密度与段落检查。
+    static func isWeakChapterText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let compact = trimmed.filter { !$0.isWhitespace && !$0.isNewline }
+        guard compact.count < 80 else { return false }
+        let navigation = ["上一章", "下一章", "上一页", "下一页", "目录", "书架",
+                          "加入书签", "投推荐票", "返回", "首页", "登录", "注册"]
+        return navigation.contains { trimmed.contains($0) }
     }
 
     /// `ruleContent.replaceRegex` 是阅读 3.0 的正文清洗规则，格式为

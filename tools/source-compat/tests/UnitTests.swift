@@ -10701,6 +10701,51 @@ struct UnitTests {
             for: m23MissChapter, book: m23MissBook, source: m23MissSource)
         check("M23 正文选择器未命中不返回整页", m23Miss?.text ?? "空", "空")
 
+        // 站点改版：声明容器 ID 拼写变化（YiJianZhan / YiJianZhang），规则命中 0 个节点。
+        // 通用兜底必须能从页面结构里找回正文，而不是返回整页导航。
+        let m23DriftHTML = """
+        <html><body>
+          <header><a href="/">首页</a><a href="/books">书库</a></header>
+          <div class="read-title">第一章 旧城</div>
+          <div id="reader-body">
+            <p>雨从黄昏一直下到深夜，旧城的屋檐下只剩一盏将熄未熄的灯。石板路被雨水浸得发亮，鞋底踩上去会发出细小的水声。</p>
+            <p>他沿着河堤慢慢走，把信纸折好放进外衣内袋，没有回头。远处的钟楼敲了三下，渡口最后一班船刚刚离开。</p>
+            <p>街角的店铺都关了门，只有茶摊还亮着一盏昏黄的灯。老板把最后一张竹椅收进屋里，又抬头看了看天色。</p>
+            <p>他想起白天在旧书铺里翻到的那页手稿，字迹被水渍晕开，只剩半句能够辨认：等雨停了，就沿河往北走。</p>
+            <p>河面比来时更宽了，浮木和落叶顺流而下。他站了一会儿，把伞收起来，任凭雨水顺着额角往下淌。</p>
+          </div>
+          <footer><a href="/privacy">隐私</a><a href="/login">登录</a></footer>
+        </body></html>
+        """
+        let m23DriftURL = "data:text/html;base64,"
+            + Data(m23DriftHTML.utf8).base64EncodedString()
+        let m23DriftSource = m23Source(
+            "正文容器改版源", url: "https://m23-drift.example",
+            content: ["content": "id.YiJianZhang@html"])
+        let m23DriftBook = RemoteBook(sourceID: m23DriftSource.id, name: "测试",
+                                      author: "", kind: "", intro: "", coverURL: "",
+                                      bookURL: m23DriftURL, lastChapter: "")
+        let m23Drift = try? await BookSourceService.shared.content(
+            for: RemoteChapter(name: "第一章", url: m23DriftURL),
+            book: m23DriftBook, source: m23DriftSource)
+        check("M23 正文容器失效时结构兜底",
+              m23Drift?.text.contains("雨从黄昏一直下到深夜") ?? false ? "true" : "false",
+              "true")
+        check("M23 正文兜底不带页头导航",
+              m23Drift?.text.contains("隐私") ?? true ? "true" : "false",
+              "false")
+
+        // 目录空壳页：HTTP 200 但规则命中 0 章，必须视为无效页面而不是真实空目录。
+        let m23EmptyTOC = "<html><body><div id=\"readerlist\"></div></body></html>"
+        check("M23 空壳目录页判为无效",
+              "\(BookSourceService.isUsableTOCPage(m23EmptyTOC))", "false")
+        let m23UsableTOC = #"<div id="readerlist"><ul><li><a href="/c/1">第一章</a></li></ul></div>"#
+        check("M23 正常目录页判为有效",
+              "\(BookSourceService.isUsableTOCPage(m23UsableTOC))",
+              "true")
+        check("M23 空目录页有界重试常量",
+              "\(TocPaginationLimits.emptyPageRetries)", "1")
+
         check("M23 timeout 可重试", "\(BookSourceNetwork.shouldRetry(.timeout))", "true")
         check("M23 transport 可重试", "\(BookSourceNetwork.shouldRetry(.transport("x")))", "true")
         check("M23 503 可重试", "\(BookSourceNetwork.shouldRetry(.httpStatus(503)))", "true")

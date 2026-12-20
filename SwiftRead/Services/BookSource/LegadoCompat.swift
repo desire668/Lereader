@@ -713,6 +713,139 @@ extension HTMLNode {
     }
 }
 
+// MARK: - 正文容器兜底
+
+/// 当声明规则没有命中正文时，从页面结构里找出最可能的正文容器。
+///
+/// 只处理「规则失效 / 站点改版」这一种情况：优先选择段落断裂多、链接密度低、
+/// 文本量大的容器，并排除导航、页脚、侧栏等页面外壳。找不到足够证据时返回 nil，
+/// 绝不把整页导航当成正文。
+enum LegadoContentFallback {
+    private static let chromeTags: Set<String> = [
+        "header", "nav", "footer", "aside", "script", "style", "form", "select"
+    ]
+    private static let candidateTags: Set<String> = [
+        "div", "article", "section", "main", "td", "dd", "pre"
+    ]
+
+    static func text(in document: HTMLDocument) -> String? {
+        var candidates: [(node: HTMLNode, text: String, score: Int)] = []
+        for node in [document.root] + document.root.descendants() {
+            let tag = node.tag.lowercased()
+            guard candidateTags.contains(tag), !isInsideChrome(node) else { continue }
+            let plain = contentText(of: node)
+            guard plain.count >= minimumCharacters else { continue }
+            let breaks = paragraphBreaks(in: node)
+            guard breaks >= 3 else { continue }
+            let linkLength = linkTextLength(in: node)
+            // 链接密度必须按**整个容器**算：只算正文段落的长度会让带导航的整页
+            // 容器看起来「链接占比很低」，正是「兜底把页头页脚当正文」的成因。
+            let containerLength = node.plainTextValue.count
+            guard Double(linkLength) / Double(max(containerLength, 1)) <= 0.2 else { continue }
+            let score = plain.count + breaks * 40 - linkLength * 3
+            candidates.append((node, plain, score))
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // 同一段正文会同时命中父容器和子容器。取「文本量接近最高分、且层级最深」的节点：
+        // 父容器只是多包了一层外壳，不因为它更长就胜出；反过来，如果子容器只覆盖
+        // 正文的一部分，文本量会明显偏低，此时仍由父容器胜出。
+        let best = candidates.max { $0.score < $1.score }!
+        let viable = candidates.filter { Double($0.text.count) >= Double(best.text.count) * 0.6 }
+        let deepest = viable.filter { candidate in
+            !viable.contains { other in
+                other.node !== candidate.node
+                    && isDescendant(other.node, of: candidate.node)
+            }
+        }
+        return (deepest.isEmpty ? [best] : deepest).max { $0.score < $1.score }?.text
+    }
+
+    /// 兜底正文的最小长度。
+    ///
+    /// 刻意保持很低的门槛：短章节、诗歌、人物介绍、只有几行的简介都可能只有几十字，
+    /// 用固定 300 / 120 字会把它们判成「没有正文」，站点改版时整章直接报错。
+    /// 真正的噪声由段落数、链接密度、页面外壳排除来挡，长度只负责挡掉空容器。
+    private static let minimumCharacters = 50
+
+    /// 取容器正文，并剥掉容器内部的页面外壳（页头、导航、页脚、侧栏）。
+    private static func contentText(of node: HTMLNode) -> String {
+        var buffer = ""
+        appendContentText(node, to: &buffer)
+        return normalize(buffer)
+    }
+
+    private static func appendContentText(_ node: HTMLNode, to buffer: inout String) {
+        if node.isText {
+            buffer += node.text
+            return
+        }
+        let name = node.tag.lowercased()
+        if chromeTags.contains(name) || name == "script" || name == "style" { return }
+        if name == "br" {
+            buffer += "\n"
+            return
+        }
+        let blockTags: Set<String> = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+                                      "li", "tr", "blockquote", "section", "article",
+                                      "dd", "dt", "pre"]
+        let isBlock = blockTags.contains(name)
+        if isBlock, !buffer.hasSuffix("\n") { buffer += "\n" }
+        for child in node.children { appendContentText(child, to: &buffer) }
+        if isBlock, !buffer.hasSuffix("\n") { buffer += "\n" }
+    }
+
+    /// 与 `plainTextValue` 相同的段落折叠，但作用在已剥离外壳的文本上。
+    private static func normalize(_ buffer: String) -> String {
+        var lines: [String] = []
+        for raw in buffer.components(separatedBy: "\n") {
+            let line = raw.replacingOccurrences(of: "\u{00A0}", with: " ")
+                .trimmingCharacters(in: .whitespaces)
+            if line.isEmpty {
+                if lines.last?.isEmpty == false { lines.append("") }
+            } else {
+                lines.append(line)
+            }
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .newlines)
+    }
+
+    private static func paragraphBreaks(in node: HTMLNode) -> Int {
+        var count = 0
+        for child in node.descendants() {
+            let tag = child.tag.lowercased()
+            if tag == "br" || tag == "p" || tag == "dd" || tag == "blockquote" {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    private static func linkTextLength(in node: HTMLNode) -> Int {
+        node.descendants()
+            .filter { $0.tag == "a" }
+            .reduce(0) { $0 + $1.plainTextValue.trimmingCharacters(in: .whitespacesAndNewlines).count }
+    }
+
+    private static func isInsideChrome(_ node: HTMLNode) -> Bool {
+        var current: HTMLNode? = node
+        while let candidate = current {
+            if chromeTags.contains(candidate.tag.lowercased()) { return true }
+            current = candidate.parent
+        }
+        return false
+    }
+
+    private static func isDescendant(_ node: HTMLNode, of ancestor: HTMLNode) -> Bool {
+        var current = node.parent
+        while let parent = current {
+            if parent === ancestor { return true }
+            current = parent.parent
+        }
+        return false
+    }
+}
+
 // MARK: - 简介文本规整
 
 /// 书籍简介常同时混有 HTML、字面量转义和网页空白：
