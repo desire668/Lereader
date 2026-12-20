@@ -30,31 +30,63 @@ final class BookSourceImporter: ObservableObject {
 
     /// 本地文件导入（文件选择器或系统分享）。
     func importFromFile(url: URL) async {
+        let staged: StagedIncomingFile
+        do {
+            staged = try IncomingFileStager.stage(url)
+        } catch {
+            reportIncomingFileError(error)
+            return
+        }
+        defer { staged.remove() }
+        await importStagedFile(staged)
+    }
+
+    /// 解析已经复制进 App 沙盒的分享文件。
+    ///
+    /// 外部分享入口必须先在 `onOpenURL` 回调内同步调用 `IncomingFileStager.stage`，
+    /// 再把返回的副本交给本方法；本方法不会接触系统临时 URL。
+    func importStagedFile(_ file: StagedIncomingFile) async {
         statusText = "正在读取文件…"
         isWorking = true
         defer { isWorking = false }
 
         let importLog = Logger(subsystem: "com.swiftread.app", category: "Import")
-        importLog.info("parser input URL: \(url.path, privacy: .public)")
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            importLog.fault("parser input URL missing before parse")
-            alert = ImportAlert(title: "导入失败", message: "文件在导入前丢失，请重试")
+        importLog.info("parser input file: \(file.originalName, privacy: .public)")
+        guard FileManager.default.fileExists(atPath: file.url.path) else {
+            importLog.fault("staged file missing before parse")
+            reportIncomingFileError(IncomingFileError.missing(file.originalName))
+            return
+        }
+        guard FileManager.default.isReadableFile(atPath: file.url.path) else {
+            importLog.error("staged file unreadable")
+            reportIncomingFileError(IncomingFileError.noPermission(file.originalName))
             return
         }
 
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-
         do {
-            let data = try Data(contentsOf: url)
-            let origin = url.lastPathComponent
-            let parsed = try BookSourceParser.parse(data: data, origin: origin)
+            let data = try Data(contentsOf: file.url)
+            guard !data.isEmpty else {
+                throw IncomingFileError.empty(file.originalName)
+            }
+            let parsed = try BookSourceParser.parse(data: data, origin: file.originalName)
             importLog.info("parser completed: \(parsed.sources.count, privacy: .public) source(s)")
             present(parsed)
+        } catch let error as BookSourceImportError {
+            reportIncomingFileError(error)
+        } catch let error as IncomingFileError {
+            reportIncomingFileError(error)
         } catch {
-            importLog.error("import failed: \(error.localizedDescription, privacy: .public)")
-            alert = ImportAlert(title: "导入失败", message: error.localizedDescription)
+            reportIncomingFileError(IncomingFileError.readFailed(file.originalName,
+                                                                 error.localizedDescription))
         }
+    }
+
+    func reportIncomingFileError(_ error: Error) {
+        let message = (error as? LocalizedError)?.errorDescription
+            ?? error.localizedDescription
+        Logger(subsystem: "com.swiftread.app", category: "Import")
+            .error("import failed: \(message, privacy: .public)")
+        alert = ImportAlert(title: "导入失败", message: message)
     }
 
     /// 网络 URL 导入（管理页面输入框）。

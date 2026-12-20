@@ -168,11 +168,28 @@ struct RootTabView: View {
     /// - 其它文件 → 原有书籍 / 字体导入
     private func handleOpenURL(_ url: URL) {
         if url.isFileURL {
-            if url.pathExtension.lowercased() == "json" {
-                Task { await sourceImporter.importFromFile(url: url) }
-            } else {
-                openCenter.enqueue(url)
-                router.selection = .library
+            let likelySourceJSON = IncomingFileClassifier.isLikelyBookSourceJSON(url)
+            do {
+                // 系统交付的文件 URL 只在当前回调内可靠；先同步复制到 App 沙盒，
+                // 后续异步解析只接触自有副本，不再持有外部临时 URL。
+                let staged = try IncomingFileStager.stage(url)
+                if IncomingFileClassifier.kind(sourceURL: url, stagedFile: staged) == .bookSourceJSON {
+                    guard openCenter.claim(staged) else {
+                        staged.remove()
+                        return
+                    }
+                    Task {
+                        defer { staged.remove() }
+                        await sourceImporter.importStagedFile(staged)
+                    }
+                } else {
+                    openCenter.enqueue(staged)
+                    router.selection = .library
+                }
+            } catch {
+                if likelySourceJSON {
+                    sourceImporter.reportIncomingFileError(error)
+                }
             }
             return
         }

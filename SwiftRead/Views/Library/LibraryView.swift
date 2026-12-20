@@ -176,10 +176,11 @@ struct LibraryView: View {
 
     /// 处理系统投递进来的文件：字体走字体注册，TXT/EPUB 走统一导入服务。
     private func processPendingExternalFiles() async {
-        let urls = openCenter.drain()
-        guard !urls.isEmpty else { return }
-        for url in urls {
-            await handleExternalFile(url)
+        let files = openCenter.drain()
+        guard !files.isEmpty else { return }
+        for file in files {
+            defer { file.remove() }
+            await handleExternalFile(file.url)
         }
     }
 
