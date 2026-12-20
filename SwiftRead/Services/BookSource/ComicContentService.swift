@@ -114,7 +114,7 @@ struct ComicContentService {
         for reference in references where !reference.headers.isEmpty {
             imageHeaders[reference.url] = reference.headers
         }
-        var visited = Set([spec.url])
+        var visited = Set([spec.requestIdentity])
         var pages = 1
 
         // 正文分页：`nextContentUrl` 可能是选择器、地址、地址数组或对象数组。
@@ -137,7 +137,7 @@ struct ComicContentService {
             while pages < Self.maxContentPages, !queue.isEmpty {
                 if Task.isCancelled { break }
                 let next = queue.removeFirst()
-                guard visited.insert(next.url).inserted else { continue }
+                guard visited.insert(next.requestIdentity).inserted else { continue }
                 guard var page = await fetch(spec: next, source: source, referer: spec.url,
                                              book: book, chapter: chapter,
                                              taskID: taskID,

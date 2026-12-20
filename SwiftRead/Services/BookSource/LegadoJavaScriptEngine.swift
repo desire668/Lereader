@@ -153,7 +153,7 @@ final class LegadoJavaScriptEngine {
             LegadoJavaRuntime.install(in: js, source: context.source)
             JsoupBridge.install(in: js)
             self.installExploreInfoMap(in: js, source: context.source)
-            self.installScriptLibrary(in: js, source: context.source)
+            self.installScriptLibrary(in: js, source: context.source, context: context)
 
             let value = js.evaluateScript(trimmed)
             self.persistExploreInfoMap(from: js, source: context.source)
@@ -579,7 +579,9 @@ final class LegadoJavaScriptEngine {
     ///
     /// 阅读 3.0 书源大量依赖 jsLib 里的 `cover()`、`words()`、`getCover()` 等函数，
     /// 不注入的话这些规则会直接抛 `xxx is not defined`，表现为「分类能取、封面/详情为空」。
-    private func installScriptLibrary(in js: JSContext, source: BookSource) {
+    private func installScriptLibrary(in js: JSContext,
+                                      source: BookSource,
+                                      context: LegadoRuleContext? = nil) {
         let library = source.string("jsLib").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !library.isEmpty else { return }
         // 阅读 3.0 的 jsLib 是 JSON Map：key 为库名，value 是 JS 代码或远程地址。
@@ -590,7 +592,9 @@ final class LegadoJavaScriptEngine {
                 let value = entry.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !value.isEmpty else { continue }
                 if let urlString = Self.scriptLibraryURL(value, source: source) {
-                    let code = Self.remoteScript(urlString: urlString, source: source)
+                    let code = Self.remoteScript(urlString: urlString,
+                                                 source: source,
+                                                 context: context)
                     guard !code.isEmpty else { continue }
                     js.evaluateScript(code)
                 } else {
@@ -622,9 +626,19 @@ final class LegadoJavaScriptEngine {
         return nil
     }
 
-    private static func remoteScript(urlString: String, source: BookSource) -> String {
+    private static func remoteScript(urlString: String,
+                                     source: BookSource,
+                                     context: LegadoRuleContext?) -> String {
+        let cookieRevision = BookSourceCookieStore.shared.revision
+        let declarationRevision = BookSourceDeclaration(source).revision.value
+        let cacheKey = [
+            source.cookieScope,
+            declarationRevision,
+            "\(cookieRevision)",
+            urlString
+        ].joined(separator: "\u{1F}")
         scriptCacheLock.lock()
-        if let cached = scriptCache[urlString] {
+        if let cached = scriptCache[cacheKey] {
             scriptCacheLock.unlock()
             return cached
         }
@@ -634,8 +648,9 @@ final class LegadoJavaScriptEngine {
         do {
             let response = try BookSourceNetwork.shared.fetchSyncResponse(
                 urlString: urlString,
-                headers: BookSourceService.shared.resolvedHeadersCached(for: source),
-                referer: source.sourceURL,
+                headers: BookSourceService.shared.resolvedHeadersCached(
+                    for: source, context: context),
+                referer: context?.baseURL?.absoluteString ?? source.sourceURL,
                 retry: 0,
                 timeout: 5,
                 cookieScope: source.cookieScope,
@@ -650,7 +665,7 @@ final class LegadoJavaScriptEngine {
             code = ""
         }
         scriptCacheLock.lock()
-        scriptCache[urlString] = code
+        scriptCache[cacheKey] = code
         scriptCacheLock.unlock()
         return code
     }
@@ -662,8 +677,10 @@ final class LegadoJavaScriptEngine {
         // 请求头必须走「执行 header 脚本后的结果」，不能用原始 JSON 文本：
         // 韩国漫画 8357 的 header 是 JS（读 Cookie + 拼 Accept-Language），站点缺这个头
         // 一律 404。若这里只 parseHeaders(原始串)，java.ajax 的每个请求都会裸奔失败。
-        let baseHeaders = source.map { BookSourceService.shared.resolvedHeadersCached(for: $0) } ?? [:]
-        let referer = source?.sourceURL
+        let baseHeaders = source.map {
+            BookSourceService.shared.resolvedHeadersCached(for: $0, context: context)
+        } ?? [:]
+        let referer = context?.baseURL?.absoluteString ?? source?.sourceURL
         // 阅读 3.0 的 `java.ajax` 只有一个字符串参数，但地址后面可以跟一段 JSON 选项：
         // `java.ajax(url + "," + JSON.stringify({method:"POST", body:"...", headers:{...}}))`。
         // 书旗这类纯 APP 接口书源的所有请求都走这个写法，把整串当 URL 会直接失败。
@@ -965,12 +982,15 @@ final class LegadoJavaScriptEngine {
         guard !Thread.isMainThread else { return nil }
         let semaphore = DispatchSemaphore(value: 0)
         let box = LegadoWebPageResultBox()
+        var resolvedSource = source
+        resolvedSource?.header = ""
+        let renderSource = resolvedSource
         let task = Task { @MainActor in
             defer { semaphore.signal() }
             do {
                 let page = try await WebContextService.shared.renderPage(
                     urlString: urlString,
-                    source: source,
+                    source: renderSource,
                     referer: referer,
                     headers: headers,
                     timeout: TimeInterval(max(5, min(BookSourceRuntime.shared.jsTimeout, 30))),
@@ -982,9 +1002,20 @@ final class LegadoJavaScriptEngine {
             }
         }
         let budget = TimeInterval(max(4, min(BookSourceRuntime.shared.jsTimeout - 2, 24)))
-        guard semaphore.wait(timeout: .now() + budget) == .success else {
-            task.cancel()
-            return nil
+        let deadline = Date().addingTimeInterval(budget)
+        while true {
+            if Task.isCancelled {
+                task.cancel()
+                return nil
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                task.cancel()
+                return nil
+            }
+            if semaphore.wait(timeout: .now() + min(0.05, remaining)) == .success {
+                break
+            }
         }
         return try? box.result()?.get()
         #else

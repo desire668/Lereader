@@ -16,8 +16,9 @@ Cookie、Token 或访问参数。本地 Mock 响应用于验证请求协议，�
 | `xml/` | 1 | XML 根节点与层级结构 |
 | `encoding/` | 1 | 无声明 GBK / GB18030 字节样本 |
 | `inference/` | 1 | M22 规则优先级与声明修订样本源 |
+| `execution/` | 1 | M23 动态 Header、隔离、取消超时与 POST 分页脚本 |
 
-`cases/` 保存 63 个结构化用例及对应 Expected。每个用例声明来源类别、业务阶段、
+`cases/` 保存 65 个结构化用例及对应 Expected。每个用例声明来源类别、业务阶段、
 解析技术、覆盖能力、隐私说明、输入文件和预期结果。`manifest.json` 声明用例目录
 与总数；执行器会拒绝缺少元数据、重复 ID 或总数不一致的清单。
 
@@ -29,6 +30,8 @@ Cookie、Token 或访问参数。本地 Mock 响应用于验证请求协议，�
 - WebContext：生产页面垫片、结果信封、Cookie 状态、同步请求回放、超时与轮数上限。
 - End-to-End：书源导入预览、规则配置解析、搜索、目录、正文和漫画图片提取。
 - Runtime Inference：响应结构、MIME 冲突、编码置信度、分页与页面上下文、规则优先级、失效与并发隔离。
+- Request Execution：动态 Header 上下文、声明修订失效、跨书源 Cookie/Header 隔离、
+  请求超时与取消、远程 jsLib 隔离、POST 目录/小说/漫画分页身份与去重。
 
 ## 执行
 
@@ -37,6 +40,6 @@ bash tools/source-compat/fixtures-test.sh
 ```
 
 入口会编译项目中的真实生产源码，启动仅监听本机的 Mock HTTP 服务，并输出断言数、
-样本数、七个测试分组以及逐条失败差异。测试不访问互联网，不修改书源原始 JSON。
+样本数、八个测试分组以及逐条失败差异。测试不访问互联网，不修改书源原始 JSON。
 
 新增样本时必须同时提交输入、Expected、元数据，并更新 `manifest.json` 的总数。

@@ -740,6 +740,7 @@ final class BookSourceService {
         var tocDocument = document
         var tocBase = response.finalURL
         var tocJSON = jsonRoot
+        var tocInitialSpec = spec
         // 目录页原始文本：接口型目录（JSON 响应）的 JS 分页规则要读它。
         var tocText: String? = jsonRoot == nil ? nil : detailText
         var tocIssue: TocIssue?
@@ -752,8 +753,9 @@ final class BookSourceService {
             if target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 tocIssue = .requestNotSent
             } else if let tocSpec = tocSpec(from: target, source: source, base: response.finalURL) {
-                // 目录地址就是详情页本身时不必重复请求（书旗的 tocUrl 常指向同一页）。
-                if tocSpec.url != response.finalURL.absoluteString {
+                // 只有 URL、方法、请求体都相同时才复用详情响应。POST 接口常把
+                // 详情和目录放在同一地址，只比较 URL 会直接丢掉目录请求。
+                if tocSpec.requestIdentity != spec.requestIdentity {
                     do {
                         let tocContext = LegadoRuleContext(
                             source: source,
@@ -773,6 +775,7 @@ final class BookSourceService {
                         tocBase = tocResponse.finalURL
                         tocJSON = Self.jsonValue(from: tocResponse.text)
                         tocText = tocResponse.text
+                        tocInitialSpec = tocSpec
                     } catch {
                         // 目录页失败时退回本页解析，避免整条详情链断掉；
                         // 但失败原因必须留下，不能记成「规则不匹配」。
@@ -852,6 +855,7 @@ final class BookSourceService {
                         tocBase = catalogBase
                         tocJSON = catalogJSON
                         tocText = catalogResponse.text
+                        tocInitialSpec = entrySpec
                         parsed = catalogParsed
                         tocIssue = nil
                     } else if parsed.chapters.isEmpty, let issue = catalogParsed.issue {
@@ -884,7 +888,8 @@ final class BookSourceService {
                                                         book: book,
                                                         applyOrder: !descendingTOC,
                                                         responseText: tocText,
-                                                        taskID: tocTaskID)
+                                                        taskID: tocTaskID,
+                                                        initialRequest: tocInitialSpec)
             chapters = outcome.chapters
             pagination = outcome.report
         }
@@ -1805,7 +1810,8 @@ final class BookSourceService {
                                  pageLimit: Int = TocPaginationLimits.maxPages,
                                  pageRetries: Int = TocPaginationLimits.pageRetries,
                                  fetch: TocPageFetcher? = nil,
-                                 taskID: UUID? = nil)
+                                 taskID: UUID? = nil,
+                                 initialRequest: LegadoRequestSpec? = nil)
         async -> (chapters: [RemoteChapter], report: TocPaginationReport) {
         var merger = TocMerger(seed: seed)
         var report = TocPaginationReport()
@@ -1850,7 +1856,12 @@ final class BookSourceService {
                                      taskID: paginationTaskID,
                                      requestURL: base.absoluteString,
                                      requestContextKey: requestContextKey)
-        var visited: Set<String> = [TocMerger.normalizedURL(base.absoluteString)]
+        var visited: Set<String> = [
+            LegadoRequestSpec.requestIdentity(url: base.absoluteString)
+        ]
+        if let initialRequest {
+            visited.insert(initialRequest.requestIdentity)
+        }
         var pageNumber = 1
         var emptyStreak = 0
         let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
@@ -1873,7 +1884,7 @@ final class BookSourceService {
             }
 
             let next = queue.removeFirst()
-            let key = TocMerger.normalizedURL(next.url)
+            let key = next.requestIdentity
             guard visited.insert(key).inserted else {
                 // 与当前页 / 已抓页相同：跳过，避免在同一个地址上打转。
                 report.skippedPages.append(next.url)
@@ -2034,7 +2045,7 @@ final class BookSourceService {
                 if let absolute = URL(string: spec.url, relativeTo: base)?.absoluteString {
                     spec.url = absolute
                 }
-                guard seen.insert(spec.url).inserted else { continue }
+                guard seen.insert(spec.requestIdentity).inserted else { continue }
                 output.append(spec)
                 if output.count >= limit { break }
             }
@@ -2179,12 +2190,12 @@ final class BookSourceService {
                                          taskID: taskID,
                                          requestURL: spec.url,
                                          requestContextKey: requestContextKey)
-            var visited = Set([spec.url])
+            var visited = Set([spec.requestIdentity])
             var pages = 0
             while !queue.isEmpty && pages < 8 {
                 try Task.checkCancellation()
                 let next = queue.removeFirst()
-                guard visited.insert(next.url).inserted else { continue }
+                guard visited.insert(next.requestIdentity).inserted else { continue }
                 pages += 1
                 let nextContext = LegadoRuleContext(
                     source: source,
@@ -2458,7 +2469,7 @@ final class BookSourceService {
                                                     baseURL: base),
                       URL(string: resolved.url) != nil else { continue }
                 let absolute = resolved.url
-                guard seen.insert(absolute).inserted else { continue }
+                guard seen.insert(resolved.requestIdentity).inserted else { continue }
                 var final = resolved
                 final.url = absolute
                 output.append(final)
@@ -2821,7 +2832,9 @@ final class BookSourceService {
     private func makeExecutionContext(for spec: LegadoRequestSpec,
                                       source: BookSource,
                                       referer: String?,
-                                      ruleContext: LegadoRuleContext?) -> BookSourceExecutionContext {
+                                      ruleContext: LegadoRuleContext?,
+                                      headers: [String: String],
+                                      webContextSessionKey: String? = nil) -> BookSourceExecutionContext {
         let taskID = ruleContext?.taskID ?? UUID()
         let contextKey: String
         if let supplied = ruleContext?.requestContextKey, !supplied.isEmpty {
@@ -2837,6 +2850,9 @@ final class BookSourceService {
             url: spec.url,
             method: spec.method,
             body: spec.body ?? "",
+            headers: headers,
+            charset: spec.charset ?? source.string("charset"),
+            responseType: spec.type,
             contextKey: contextKey,
             taskID: taskID)
         var parameters = ruleContext?.variables ?? [:]
@@ -2852,7 +2868,7 @@ final class BookSourceService {
             referer: referer,
             finalURL: nil,
             sourceScope: source.cookieScope,
-            webContextSessionKey: nil)
+            webContextSessionKey: webContextSessionKey)
         return ExecutionContextResolver.resolve(
             source: source,
             stage: ruleContext?.stage ?? .other,
@@ -2912,13 +2928,17 @@ final class BookSourceService {
                            referer: String?,
                            timeout: Int? = nil,
                            context: LegadoRuleContext? = nil) async throws -> BookSourceResponse {
-        let baseHeaders = resolvedHeaders(for: source)
+        let headerContext = context ?? LegadoRuleContext(
+            source: source,
+            baseURL: URL(string: spec.url) ?? BookSourceNetwork.makeURL(source.sourceURL))
+        let baseHeaders = resolvedHeadersCached(for: source, context: headerContext)
         let headers = BookSourceNetwork.mergeHeaders(base: baseHeaders,
                                                      override: spec.headers)
         let executionContext = makeExecutionContext(for: spec,
                                                     source: source,
                                                     referer: referer,
-                                                    ruleContext: context)
+                                                    ruleContext: headerContext,
+                                                    headers: headers)
         let canRender = spec.method.uppercased() == "GET"
             && spec.body == nil
             && (spec.type?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -2935,7 +2955,10 @@ final class BookSourceService {
                 return recordResponseInference(response,
                                                spec: spec,
                                                source: source,
-                                               executionContext: executionContext)
+                                               executionContext: executionContext.binding(
+                                                   webContextSessionKey: source.cookieScope))
+            } catch where Task.isCancelled || Self.isCancellationError(error) {
+                throw CancellationError()
             } catch {
                 if let webError = error as? WebContextError,
                    case .verificationRequired = webError {
@@ -2981,7 +3004,10 @@ final class BookSourceService {
                     return recordResponseInference(renderedResponse,
                                                    spec: spec,
                                                    source: source,
-                                                   executionContext: executionContext)
+                                                   executionContext: executionContext.binding(
+                                                       webContextSessionKey: source.cookieScope))
+                } catch where Task.isCancelled || Self.isCancellationError(error) {
+                    throw CancellationError()
                 } catch {
                     throw challengeFailure(spec: spec,
                                            source: source,
@@ -3008,7 +3034,10 @@ final class BookSourceService {
                     return recordResponseInference(renderedResponse,
                                                    spec: spec,
                                                    source: source,
-                                                   executionContext: executionContext)
+                                                   executionContext: executionContext.binding(
+                                                       webContextSessionKey: source.cookieScope))
+                } catch where Task.isCancelled || Self.isCancellationError(error) {
+                    throw CancellationError()
                 } catch {
                     throw error
                 }
@@ -3023,9 +3052,13 @@ final class BookSourceService {
                                    referer: String?,
                                    headers: [String: String],
                                    timeout: Int?) async throws -> BookSourceResponse {
+        // 调用方已经按当前执行上下文解析并合并过请求头。清空副本中的 header 规则，
+        // 防止 WebContextService 再取一份其他页面的缓存头，把动态键残留到本次页面。
+        var renderSource = source
+        renderSource.header = ""
         let page = try await WebContextService.shared.renderPage(
             urlString: spec.url,
-            source: source,
+            source: renderSource,
             referer: referer,
             headers: headers,
             timeout: TimeInterval(timeout ?? BookSourceRuntime.shared.contentTimeout))
@@ -3210,24 +3243,54 @@ final class BookSourceService {
     }
 
     /// 解析书源请求头。`header` 既可以是 JSON，也可以是返回 JSON 字符串的 JS（阅读 3.0 允许）。
-    func resolvedHeaders(for source: BookSource) -> [String: String] {
+    ///
+    /// JS 形态可能读取 `page`、关键词、书籍或章节变量，因此调用方有执行上下文时
+    /// 必须一并传入；不能把某次搜索解析出的请求头复用到目录或另一本书。
+    func resolvedHeaders(for source: BookSource,
+                         context: LegadoRuleContext? = nil) -> [String: String] {
         let raw = source.header.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return [:] }
-        if LegadoExplore.isScript(raw) {
-            guard let code = LegadoRuleEngine.jsBody(raw) else { return [:] }
-            let context = LegadoRuleContext(source: source, baseURL: URL(string: source.sourceURL))
-            let text = LegadoJavaScriptEngine.shared.evaluate(code, result: "", context: context).first ?? ""
-            return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(text), source: source)
+        guard LegadoExplore.isScript(raw) else {
+            return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(raw), source: source)
         }
-        return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(raw), source: source)
+        let resolutionKey = headerCacheKey(for: source, context: context)
+        guard beginHeaderResolution(resolutionKey) else {
+            return parseHeaders(raw)
+        }
+        defer { endHeaderResolution(resolutionKey) }
+        return resolveHeadersWithoutTracking(for: source, context: context)
+    }
+
+    private func resolveHeadersWithoutTracking(for source: BookSource,
+                                               context: LegadoRuleContext?) -> [String: String] {
+        let raw = source.header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return [:] }
+        guard LegadoExplore.isScript(raw), let code = LegadoRuleEngine.jsBody(raw) else {
+            return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(raw), source: source)
+        }
+        let effectiveContext = context ?? LegadoRuleContext(
+            source: source,
+            baseURL: BookSourceNetwork.makeURL(source.sourceURL))
+        let text = LegadoJavaScriptEngine.shared.evaluate(
+            code, result: "", context: effectiveContext).first ?? ""
+        return DeviceVisitorIdentity.applyingDeviceScope(to: parseHeaders(text), source: source)
     }
 
     // MARK: - 请求头缓存（供 JS 桥复用）
 
-    private var headerCache: [UUID: (date: Date, revision: Int, headers: [String: String])] = [:]
+    private struct HeaderCacheEntry {
+        let sourceID: UUID
+        let date: Date
+        let declarationRevision: String
+        let cookieRevision: Int
+        let headers: [String: String]
+    }
+
+    private var headerCache: [String: HeaderCacheEntry] = [:]
     private let headerCacheLifetime: TimeInterval = 60
+    private let headerCacheLimit = 64
     private let headerLock = NSLock()
-    private var headerResolving: Set<UUID> = []
+    private var headerResolvingKeys: Set<String> = []
 
     /// 带短时缓存的请求头解析。
     ///
@@ -3235,39 +3298,103 @@ final class BookSourceService {
     /// 而 header 规则本身是 JS（可能读 Cookie）。若每次都现场求值，一层脚本里
     /// 的每个 ajax 都要新建一次 JSContext；更重要的是桥安装阶段求值会递归。
     ///
-    /// 这里做两件事：
-    /// 1. 60 秒内复用同一份结果（Cookie 变化由 TTL 兜住）；
-    /// 2. 检测到重入时退回原始 JSON 解析，绝不递归求值。
+    /// 缓存按「声明版本 + 上下文指纹 + Cookie 版本 + 书源变量快照」区分，
+    /// 规则更新、分页/书籍变化或 Cookie 变化都会自然失效。
+    /// 重入检测按完整上下文键区分：同书源不同分页/章节可并发解析，
+    /// 只有同一上下文经 JS 桥再次回到 Header 解析时才退回原始规则。
     func resolvedHeadersCached(for source: BookSource) -> [String: String] {
-        headerLock.lock()
+        resolvedHeadersCached(for: source, context: nil)
+    }
+
+    func resolvedHeadersCached(for source: BookSource,
+                               context: LegadoRuleContext?) -> [String: String] {
+        let cacheKey = headerCacheKey(for: source, context: context)
+        let declarationRevision = BookSourceDeclaration(source).revision.value
         let cookieRevision = BookSourceCookieStore.shared.revision
-        if let cached = headerCache[source.id],
+        headerLock.lock()
+        if let cached = headerCache[cacheKey],
            Date().timeIntervalSince(cached.date) < headerCacheLifetime,
-           cached.revision == cookieRevision {
+           cached.declarationRevision == declarationRevision,
+           cached.cookieRevision == cookieRevision {
             headerLock.unlock()
             return cached.headers
         }
-        if headerResolving.contains(source.id) {
+        if headerResolvingKeys.contains(cacheKey) {
             headerLock.unlock()
-            // 重入：正在解析同一个书源的 header，直接退回原始解析避免无限递归。
+            // 重入：同一上下文正在解析 header，退回原始解析避免无限递归。
             return parseHeaders(source.header)
         }
-        headerResolving.insert(source.id)
+        headerResolvingKeys.insert(cacheKey)
         headerLock.unlock()
 
-        let headers = resolvedHeaders(for: source)
+        defer { endHeaderResolution(cacheKey) }
+        let headers = resolveHeadersWithoutTracking(for: source, context: context)
 
         headerLock.lock()
-        headerResolving.remove(source.id)
-        headerCache[source.id] = (Date(), cookieRevision, headers)
+        headerCache[cacheKey] = HeaderCacheEntry(
+            sourceID: source.id,
+            date: Date(),
+            declarationRevision: declarationRevision,
+            cookieRevision: cookieRevision,
+            headers: headers)
+        pruneHeaderCacheLocked()
         headerLock.unlock()
         return headers
+    }
+
+    private func headerCacheKey(for source: BookSource,
+                                context: LegadoRuleContext?) -> String {
+        var fingerprint = BookSourceStableFingerprint()
+        fingerprint.combine(source.cookieScope)
+        let effective = context ?? LegadoRuleContext(
+            source: source,
+            baseURL: BookSourceNetwork.makeURL(source.sourceURL))
+        fingerprint.combine(effective.baseURL?.absoluteString ?? "")
+        fingerprint.combine(effective.stage.rawValue)
+        fingerprint.combine(effective.page)
+        fingerprint.combine(effective.requestContextKey)
+        combine(effective.variables, into: &fingerprint)
+        combine(effective.book, into: &fingerprint)
+        combine(effective.chapter, into: &fingerprint)
+        combine(BookSourceVariableStore.shared.webContextVariables(
+            for: source.cookieScope), into: &fingerprint)
+        return source.id.uuidString + "\u{1F}" + fingerprint.hex
+    }
+
+    private func combine(_ values: [String: String],
+                         into fingerprint: inout BookSourceStableFingerprint) {
+        for key in values.keys.sorted() {
+            fingerprint.combine(key)
+            fingerprint.combine(values[key] ?? "")
+        }
+    }
+
+    private func beginHeaderResolution(_ key: String) -> Bool {
+        headerLock.lock()
+        defer { headerLock.unlock() }
+        guard !headerResolvingKeys.contains(key) else { return false }
+        headerResolvingKeys.insert(key)
+        return true
+    }
+
+    private func endHeaderResolution(_ key: String) {
+        headerLock.lock()
+        headerResolvingKeys.remove(key)
+        headerLock.unlock()
+    }
+
+    private func pruneHeaderCacheLocked() {
+        guard headerCache.count > headerCacheLimit else { return }
+        let ordered = headerCache.sorted { $0.value.date < $1.value.date }
+        for item in ordered.prefix(headerCache.count - headerCacheLimit) {
+            headerCache.removeValue(forKey: item.key)
+        }
     }
 
     /// 书源规则变更后让请求头缓存失效。
     func invalidateHeaderCache(for sourceID: UUID) {
         headerLock.lock()
-        headerCache[sourceID] = nil
+        headerCache = headerCache.filter { $0.value.sourceID != sourceID }
         headerLock.unlock()
     }
 

@@ -1,0 +1,13 @@
+{
+  "headerContextRule": "@js:JSON.stringify({\"X-Page\":String(page),\"X-Key\":String(key)})",
+  "headerCacheV1": "{\"X-Cache\":\"v1\"}",
+  "headerCacheV2": "{\"X-Cache\":\"v2\"}",
+  "sourceHeaderA": "{\"X-Source\":\"source-a\",\"Cookie\":\"explicit=a\"}",
+  "sourceHeaderB": "{\"X-Source\":\"source-b\",\"Cookie\":\"explicit=b\"}",
+  "scriptHeaderA": "{\"X-Script-Name\":\"source-a\"}",
+  "scriptHeaderB": "{\"X-Script-Name\":\"source-b\"}",
+  "scriptURLTemplate": "__MOCK__/script?case=__CASE__",
+  "scriptLibraryKey": "fixture",
+  "postPaginationRule": "@js:[{url:'__MOCK__/paged',method:'POST',body:'page=2'},{url:'__MOCK__/paged',method:'POST',body:'page=3'}]",
+  "comicPaginationRule": "@js:[{url:'__MOCK__/comic',method:'POST',body:'page=2'},{url:'__MOCK__/comic',method:'POST',body:'page=3'}]"
+}

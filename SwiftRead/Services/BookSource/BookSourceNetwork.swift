@@ -771,9 +771,24 @@ final class BookSourceNetwork {
         // JS 里的同步请求比普通请求多给 5 秒余量，但同样受「超时时间」设置支配。
         let syncTimeout = TimeInterval(max(BookSourceRuntime.shared.searchTimeout,
                                            BookSourceRuntime.shared.contentTimeout)) + 5
-        if semaphore.wait(timeout: .now() + syncTimeout) == .timedOut {
-            task.cancel()
-            throw BookSourceNetworkError.timeout
+        let deadline = Date().addingTimeInterval(syncTimeout)
+        while true {
+            if Task.isCancelled {
+                task.cancel()
+                throw BookSourceNetworkError.cancelled
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                if box.result() == nil {
+                    task.cancel()
+                    throw BookSourceNetworkError.timeout
+                }
+                break
+            }
+            let slice = min(0.05, remaining)
+            if semaphore.wait(timeout: .now() + slice) == .success {
+                break
+            }
         }
         switch box.result() {
         case .success(let response): return response

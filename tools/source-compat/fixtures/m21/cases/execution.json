@@ -1,0 +1,62 @@
+{
+  "cases": [
+    {
+      "id": "execution-request-lifecycle",
+      "group": "Request Execution Stability Tests",
+      "stage": "request-lifecycle",
+      "probe": "execution-request-lifecycle",
+      "input": "execution/runtime.json",
+      "technologies": ["Foundation", "URLSession", "JavaScriptCore"],
+      "capabilities": [
+        "上下文 Header",
+        "Header 缓存失效",
+        "跨书源 Cookie 隔离",
+        "请求超时",
+        "异步与同步取消",
+        "远程 jsLib 隔离"
+      ],
+      "sourceCategory": "人工构造的本地 Mock 请求与脚本样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "expected": {
+        "checks": {
+          "headerContext": "2:alpha|2:alpha|3:beta",
+          "headerCache": "v1->v2",
+          "descriptorMigration": "POST|nil|nil|set|set",
+          "descriptorRoundTrip": "ok",
+          "sourceIsolation": "source-a:stored=scope-a; explicit=a|source-b:stored=scope-b; explicit=b",
+          "timeout": "timeout",
+          "cancel": "cancelled",
+          "syncCancel": "cancelled",
+          "scriptIsolation": "source-a|source-b"
+        }
+      }
+    },
+    {
+      "id": "execution-pagination-isolation",
+      "group": "Request Execution Stability Tests",
+      "stage": "pagination",
+      "probe": "execution-pagination",
+      "input": "execution/runtime.json",
+      "technologies": ["URLSession", "JavaScriptCore", "CSS"],
+      "capabilities": [
+        "POST 分页请求身份",
+        "目录分页去重",
+        "小说正文分页",
+        "漫画正文分页"
+      ],
+      "sourceCategory": "人工构造的本地 Mock 分页样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "expected": {
+        "checks": {
+          "postPageCount": "2",
+          "postBodies": "page=2|page=3",
+          "tocFetchedBodies": "page=2|page=3",
+          "tocChapterCount": "0",
+          "contentText": "第一页\n第二页\n第三页",
+          "comicImages": "/image/1-1.jpg|/image/1-2.jpg|/image/2-1.jpg|/image/2-2.jpg|/image/3-1.jpg|/image/3-2.jpg",
+          "comicError": "none"
+        }
+      }
+    }
+  ]
+}
