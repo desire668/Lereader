@@ -1,0 +1,7 @@
+{
+  "flat": {"chapters": [{"title": "第一章", "url": "/c/1"}, {"title": "第二章", "url": "/c/2"}]},
+  "volumes": [
+    {"title": "卷一", "chapters": [{"title": "第一章", "url": "/c/1"}, {"title": "第二章", "url": "/c/2"}]},
+    {"title": "卷二", "chapters": [{"title": "第三章", "url": "/c/3"}]}
+  ]
+}

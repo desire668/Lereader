@@ -1,0 +1,165 @@
+{
+  "category": "requests",
+  "cases": [
+    {
+      "id": "request.get",
+      "group": "Request Compatibility Tests",
+      "stage": "search",
+      "technologies": ["Request Spec", "BookSourceNetwork"],
+      "capabilities": ["GET 请求", "查询参数模板", "参数编码"],
+      "sourceCategory": "人工构造本地 Mock 样本",
+      "privacy": "仅使用 fixture-only 占位值",
+      "probe": "request-transport",
+      "input": "requests/get.request",
+      "expected": {
+        "keyword": "offline-test",
+        "page": 2,
+        "method": "GET",
+        "path": "/echo",
+        "query": {"q": ["offline-test"], "page": ["2"]},
+        "body": ""
+      }
+    },
+    {
+      "id": "request.post.form",
+      "group": "Request Compatibility Tests",
+      "stage": "search",
+      "technologies": ["Request Spec", "BookSourceNetwork"],
+      "capabilities": ["POST 请求", "表单编码", "自定义 Header"],
+      "sourceCategory": "人工构造本地 Mock 样本",
+      "privacy": "仅使用 fixture-only 占位值",
+      "probe": "request-transport",
+      "input": "requests/post-form.request",
+      "expected": {
+        "keyword": "offline-test",
+        "page": 2,
+        "method": "POST",
+        "path": "/echo",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded",
+          "x-fixture-case": "form"
+        },
+        "body": "keyword=offline-test&page=2"
+      }
+    },
+    {
+      "id": "request.post.json",
+      "group": "Request Compatibility Tests",
+      "stage": "content",
+      "technologies": ["Request Spec", "BookSourceNetwork"],
+      "capabilities": ["POST 请求", "JSON 请求体", "对象型 body"],
+      "sourceCategory": "人工构造本地 Mock 样本",
+      "privacy": "仅使用 fixture-only 占位值",
+      "probe": "request-transport",
+      "input": "requests/post-json.request",
+      "expected": {
+        "keyword": "离线 测试",
+        "page": 3,
+        "method": "POST",
+        "path": "/echo",
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture-case": "json"
+        },
+        "bodyJSON": {"keyword": "离线 测试", "page": "3"}
+      }
+    },
+    {
+      "id": "request.headers",
+      "group": "Request Compatibility Tests",
+      "stage": "bookInfo",
+      "technologies": ["Request Spec", "BookSourceNetwork"],
+      "capabilities": ["自定义 Header", "多请求头", "查询参数"],
+      "sourceCategory": "人工构造本地 Mock 样本",
+      "privacy": "无凭据，Header 均为测试占位值",
+      "probe": "request-transport",
+      "input": "requests/custom-headers.request",
+      "expected": {
+        "keyword": "ignored",
+        "page": 1,
+        "method": "GET",
+        "path": "/echo",
+        "query": {"source": ["custom"]},
+        "headers": {
+          "x-fixture": "header-value",
+          "x-trace": "trace-21"
+        }
+      }
+    },
+    {
+      "id": "request.cookie",
+      "group": "Request Compatibility Tests",
+      "stage": "content",
+      "technologies": ["Request Spec", "BookSourceNetwork"],
+      "capabilities": ["Cookie 请求头", "测试 Cookie 状态"],
+      "sourceCategory": "人工构造本地 Mock 样本",
+      "privacy": "Cookie 为无账号意义的 fixture-only 测试值",
+      "probe": "request-transport",
+      "input": "requests/cookie.request",
+      "expected": {
+        "keyword": "ignored",
+        "page": 1,
+        "method": "GET",
+        "path": "/echo",
+        "headers": {"cookie": "session=fixture-only; theme=light"}
+      }
+    },
+    {
+      "id": "request.gbk",
+      "group": "Request Compatibility Tests",
+      "stage": "content",
+      "technologies": ["Request Spec", "BookSourceNetwork", "GBK Decoder"],
+      "capabilities": ["GBK 编码", "字符集声明", "响应乱码保护"],
+      "sourceCategory": "人工构造本地 Mock 样本",
+      "privacy": "无真实站点内容或用户信息",
+      "probe": "request-transport",
+      "input": "requests/gbk.request",
+      "expected": {
+        "keyword": "offline-test",
+        "page": 1,
+        "method": "GET",
+        "path": "/gbk",
+        "query": {"q": ["offline-test"]},
+        "responseText": "中文编码测试|fixture"
+      }
+    },
+    {
+      "id": "request.pagination",
+      "group": "Request Compatibility Tests",
+      "stage": "toc",
+      "technologies": ["Request Spec", "BookSourceNetwork"],
+      "capabilities": ["分页请求", "页码参数模板"],
+      "sourceCategory": "人工构造本地 Mock 样本",
+      "privacy": "无真实站点内容或用户信息",
+      "probe": "request-transport",
+      "input": "requests/pagination.request",
+      "expected": {
+        "keyword": "ignored",
+        "page": 2,
+        "method": "GET",
+        "path": "/echo",
+        "query": {"page": ["2"], "size": ["20"]}
+      }
+    },
+    {
+      "id": "request.object-spec",
+      "group": "Request Compatibility Tests",
+      "stage": "content",
+      "technologies": ["Request Spec"],
+      "capabilities": ["对象型请求参数", "请求参数模板", "JSON 请求体", "字符集声明"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容或用户信息",
+      "probe": "request-spec",
+      "input": "requests/object.request",
+      "expected": {
+        "keyword": "测试参数",
+        "page": 4,
+        "url": "https://fixture.example/object?page=4",
+        "method": "POST",
+        "bodyJSON": {"keyword": "测试参数", "page": "4"},
+        "charset": "utf-8",
+        "headers": {"X-Fixture-Case": "object"}
+      }
+    }
+  ]
+}

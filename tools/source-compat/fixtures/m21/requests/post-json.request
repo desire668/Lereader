@@ -1,0 +1,1 @@
+{{sourceUrl}}/echo,{"method":"POST","body":{"keyword":"{{key}}","page":"{{page}}"},"headers":{"Content-Type":"application/json","X-Fixture-Case":"json"}}

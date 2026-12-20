@@ -1,0 +1,22 @@
+{
+  "bookSourceName": "离线小说样本源",
+  "bookSourceUrl": "https://fixture.example",
+  "bookSourceType": 0,
+  "enabled": true,
+  "ruleSearch": {
+    "bookList": ".result-list > article.book",
+    "name": "h2 a@text",
+    "author": "class.author@text",
+    "coverUrl": "img@data-src",
+    "bookUrl": "h2 a@href",
+    "intro": "class.intro@text"
+  },
+  "ruleToc": {
+    "chapterList": ".catalog li",
+    "chapterName": "a@text",
+    "chapterUrl": "a@href"
+  },
+  "ruleContent": {
+    "content": "id.content@html"
+  }
+}

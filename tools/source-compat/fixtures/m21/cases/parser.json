@@ -1,0 +1,440 @@
+{
+  "category": "parser",
+  "cases": [
+    {
+      "id": "html.search.basic",
+      "group": "Parser Unit Tests",
+      "stage": "search",
+      "technologies": ["CSS", "Legado Rule Engine"],
+      "capabilities": ["搜索列表", "书名", "作者", "封面", "详情地址", "简介"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/search-basic.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": ".result-list > article.book",
+        "itemCount": 2,
+        "itemFields": [
+          {"name": "name", "rule": "h2 a@text", "values": ["山海旧事", "长夜归途"]},
+          {"name": "author", "rule": "class.author@text", "values": ["林间客", "沈舟"]},
+          {"name": "cover", "rule": "img@data-src", "values": ["/covers/1001.jpg", "/covers/1002.jpg"]},
+          {"name": "bookUrl", "rule": "h2 a@href", "values": ["/book/1001", "/book/1002"]},
+          {"name": "intro", "rule": "class.intro@text", "values": ["少年从旧城出发，寻找失落的山海图。", "风雪封山以后，归途只剩一盏灯。"]}
+        ]
+      }
+    },
+    {
+      "id": "html.search.nested",
+      "group": "Rule Compatibility Tests",
+      "stage": "search",
+      "technologies": ["XPath", "Legado Rule Engine"],
+      "capabilities": ["多层嵌套搜索列表", "XPath", "旧式 class 规则"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/search-nested.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": "//article[@data-role='card']",
+        "itemCount": 2,
+        "itemFields": [
+          {"name": "name", "rule": "class.title@tag.a@text", "values": ["雾港来信", "星河渡口"]},
+          {"name": "author", "rule": "class.author@text", "values": ["顾遥", "程野"]},
+          {"name": "kind", "rule": "class.tag@text", "values": ["悬疑", "科幻"]}
+        ]
+      }
+    },
+    {
+      "id": "html.detail",
+      "group": "Parser Unit Tests",
+      "stage": "bookInfo",
+      "technologies": ["CSS", "HTML Entity", "Legado Rule Engine"],
+      "capabilities": ["书籍详情", "简介段落", "封面元数据", "最新章节"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/detail.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": ".book-detail",
+        "itemCount": 1,
+        "itemFields": [
+          {"name": "name", "rule": "h1@text", "values": ["山海旧事"]},
+          {"name": "author", "rule": "class.author@text", "values": ["林间客"]},
+          {"name": "kind", "rule": "class.kind@text", "values": ["玄幻"]},
+          {"name": "lastChapter", "rule": "class.latest@text", "values": ["第20章 长夜将明"]}
+        ],
+        "documentFields": [
+          {"name": "cover", "rule": "meta[property='og:image']@content", "value": "/images/detail-cover.jpg"}
+        ],
+        "plainTextFields": [
+          {"name": "intro", "rule": "class.intro@html", "value": "少年从旧城出发，\n寻找失落的山海图。"}
+        ]
+      }
+    },
+    {
+      "id": "html.toc.page1",
+      "group": "Rule Compatibility Tests",
+      "stage": "toc",
+      "technologies": ["CSS", "Legado Rule Engine"],
+      "capabilities": ["章节目录", "章节顺序", "章节地址", "下一页地址"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/toc-page1.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": ".catalog li",
+        "itemCount": 3,
+        "itemFields": [
+          {"name": "chapterName", "rule": "a@text", "values": ["第1章 旧城", "第2章 雨夜", "第3章 灯塔"]},
+          {"name": "chapterUrl", "rule": "a@href", "values": ["/read/3001", "/read/3002", "/read/3003"]}
+        ],
+        "documentFields": [
+          {"name": "nextTocUrl", "rule": "class.next@href", "value": "/book/1001?page=2"}
+        ]
+      }
+    },
+    {
+      "id": "html.toc.page2",
+      "group": "Rule Compatibility Tests",
+      "stage": "toc",
+      "technologies": ["CSS", "Legado Rule Engine"],
+      "capabilities": ["目录分页结果", "章节顺序", "章节地址"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/toc-page2.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": ".catalog li",
+        "itemCount": 2,
+        "itemFields": [
+          {"name": "chapterName", "rule": "a@text", "values": ["第4章 渡海", "第5章 归港"]},
+          {"name": "chapterUrl", "rule": "a@href", "values": ["/read/3004", "/read/3005"]}
+        ]
+      }
+    },
+    {
+      "id": "html.chapter",
+      "group": "Parser Unit Tests",
+      "stage": "content",
+      "technologies": ["CSS", "Paragraph Structure"],
+      "capabilities": ["章节正文", "正文文本", "段落结构"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/chapter.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": "#content",
+        "itemCount": 1,
+        "plainTextFields": [
+          {"name": "content", "rule": "#content@html", "value": "雨从黄昏一直下到深夜。\n只有一盏将熄未熄的灯，照着旧城最后一条街。"}
+        ]
+      }
+    },
+    {
+      "id": "html.content.paginated",
+      "group": "Rule Compatibility Tests",
+      "stage": "content",
+      "technologies": ["CSS", "Legado Rule Engine"],
+      "capabilities": ["分页正文", "下一页地址", "段落结构"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/paginated-content.html",
+      "expected": {
+        "baseURL": "https://fixture.example/chapter/3001?page=1",
+        "itemRule": "#content",
+        "itemCount": 1,
+        "plainTextFields": [
+          {"name": "content", "rule": "#content@html", "value": "第一页正文。"}
+        ],
+        "documentFields": [
+          {"name": "nextContentUrl", "rule": "class.content-next@href", "value": "/chapter/3001?page=2"}
+        ]
+      }
+    },
+    {
+      "id": "html.images.lazy",
+      "group": "Rule Compatibility Tests",
+      "stage": "comicContent",
+      "technologies": ["CSS", "Legado Rule Engine"],
+      "capabilities": ["懒加载图片", "图片顺序", "占位图排除属性"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/lazy-images.html",
+      "expected": {
+        "baseURL": "https://fixture.example/chapter/1/",
+        "documentValues": [
+          {"name": "original", "rule": "class.pages@tag.img@data-original", "values": ["/images/1.jpg"]},
+          {"name": "dataSrc", "rule": "class.pages@tag.img@data-src", "values": ["//cdn.fixture.example/2.jpg"]},
+          {"name": "lazySrc", "rule": "class.pages@tag.img@data-lazy-src", "values": ["../images/3.jpg"]}
+        ]
+      }
+    },
+    {
+      "id": "html.special-characters",
+      "group": "Parser Unit Tests",
+      "stage": "content",
+      "technologies": ["HTML Entity", "Paragraph Structure"],
+      "capabilities": ["特殊字符", "实体解码", "中文标点"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/special-chars.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": ".content",
+        "itemCount": 1,
+        "plainTextFields": [
+          {"name": "content", "rule": "class.content@html", "value": "A&B ＜标记＞ 中文\n破折号——引号“测试”"}
+        ]
+      }
+    },
+    {
+      "id": "html.search.empty",
+      "group": "Parser Unit Tests",
+      "stage": "search",
+      "technologies": ["CSS"],
+      "capabilities": ["空列表", "零结果"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/empty-list.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": ".result-list > article.book",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "html.malformed",
+      "group": "Regression Tests",
+      "stage": "search",
+      "technologies": ["CSS", "HTML Recovery"],
+      "capabilities": ["异常 HTML", "未闭合标签恢复", "脚本节点排除"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "html/malformed.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": ".result-list > article.book",
+        "itemCount": 2,
+        "itemFields": [
+          {"name": "name", "rule": "h2 a@text", "values": ["残页一", "残页二"]},
+          {"name": "author", "rule": "class.author@text", "values": ["甲", "乙"]}
+        ]
+      }
+    },
+    {
+      "id": "json.top-array",
+      "group": "Parser Unit Tests",
+      "stage": "search",
+      "technologies": ["JSONPath", "Legado Rule Engine"],
+      "capabilities": ["顶层数组", "数组顺序", "字段提取"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "json-rule",
+      "input": "json/top-array.json",
+      "expected": {
+        "baseURL": "https://json.fixture.example/",
+        "itemPath": "$[*]",
+        "itemCount": 2,
+        "itemFields": [
+          {"name": "name", "rule": "$.name", "values": ["云上书院", "海边客栈"]},
+          {"name": "author", "rule": "$.author", "values": ["沈青", "陆遥"]},
+          {"name": "url", "rule": "$.url", "values": ["/book/88", "/book/89"]}
+        ]
+      }
+    },
+    {
+      "id": "json.top-object",
+      "group": "Parser Unit Tests",
+      "stage": "bookInfo",
+      "technologies": ["JSONPath", "Legado Rule Engine"],
+      "capabilities": ["顶层对象", "对象字段提取"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "json-rule",
+      "input": "json/top-object.json",
+      "expected": {
+        "baseURL": "https://json.fixture.example/",
+        "itemPath": "$.book",
+        "itemCount": 1,
+        "itemFields": [
+          {"name": "name", "rule": "$.name", "values": ["松间月"]},
+          {"name": "author", "rule": "$.author", "values": ["闻溪"]},
+          {"name": "cover", "rule": "$.cover", "values": ["/cover/90.jpg"]}
+        ]
+      }
+    },
+    {
+      "id": "json.nested-object",
+      "group": "Rule Compatibility Tests",
+      "stage": "bookInfo",
+      "technologies": ["JSONPath", "Legado Rule Engine"],
+      "capabilities": ["多层嵌套对象", "深度字段提取"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "json-rule",
+      "input": "json/nested.json",
+      "expected": {
+        "baseURL": "https://json.fixture.example/",
+        "itemPath": "$.data.result.book",
+        "itemCount": 1,
+        "itemFields": [
+          {"name": "name", "rule": "$.name", "values": ["深谷钟声"]},
+          {"name": "author", "rule": "$.author", "values": ["白帆"]}
+        ],
+        "directValues": [
+          {"name": "tags", "path": "$.data.result.tags[*]", "values": ["冒险", "历史"]}
+        ]
+      }
+    },
+    {
+      "id": "json.nested-array",
+      "group": "Rule Compatibility Tests",
+      "stage": "search",
+      "technologies": ["JSONPath", "Legado Rule Engine"],
+      "capabilities": ["嵌套数组", "通配符", "跨组保序"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "json-rule",
+      "input": "json/nested-array.json",
+      "expected": {
+        "baseURL": "https://json.fixture.example/",
+        "itemPath": "$.data.groups[*].books[*]",
+        "itemCount": 3,
+        "itemFields": [
+          {"name": "name", "rule": "$.name", "values": ["青石巷", "晚风集", "远山书"]},
+          {"name": "url", "rule": "$.url", "values": ["/book/101", "/book/102", "/book/103"]}
+        ]
+      }
+    },
+    {
+      "id": "json.empty-array",
+      "group": "Parser Unit Tests",
+      "stage": "search",
+      "technologies": ["JSONPath"],
+      "capabilities": ["空数组", "零结果"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "json-rule",
+      "input": "json/empty-array.json",
+      "expected": {
+        "baseURL": "https://json.fixture.example/",
+        "itemPath": "$.data.books[*]",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "json.null-mixed",
+      "group": "Parser Unit Tests",
+      "stage": "search",
+      "technologies": ["JSONPath", "Legado Rule Engine"],
+      "capabilities": ["null 字段", "数字", "字符串", "布尔值", "字段类型保持"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "json-rule",
+      "input": "json/null-mixed.json",
+      "expected": {
+        "baseURL": "https://json.fixture.example/",
+        "itemPath": "$.items[*]",
+        "itemCount": 1,
+        "itemFields": [
+          {"name": "name", "rule": "$.name", "values": ["混合字段"]},
+          {"name": "nullField", "rule": "$.note", "values": [""]},
+          {"name": "numberField", "rule": "$.views", "values": ["12"]},
+          {"name": "booleanField", "rule": "$.active", "values": ["1"]},
+          {"name": "stringNumber", "rule": "$.score", "values": ["4.5"]}
+        ],
+        "rawTypes": [
+          {"path": "$.items[0].note", "type": "null", "string": ""},
+          {"path": "$.items[0].views", "type": "number", "string": "12"},
+          {"path": "$.items[0].active", "type": "boolean", "string": "1"},
+          {"path": "$.items[0].score", "type": "string", "string": "4.5"},
+          {"path": "$.items[0].edition", "type": "number", "string": "0"}
+        ]
+      }
+    },
+    {
+      "id": "json.filter",
+      "group": "Rule Compatibility Tests",
+      "stage": "search",
+      "technologies": ["JSONPath"],
+      "capabilities": ["JSONPath 等值过滤", "JSONPath 不等过滤"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "json-rule",
+      "input": "json/filter.json",
+      "expected": {
+        "baseURL": "https://json.fixture.example/",
+        "itemPath": "$.data.books[?(@.kind == 'novel')]",
+        "itemCount": 2,
+        "itemFields": [
+          {"name": "name", "rule": "$.name", "values": ["入山记", "归城录"]}
+        ],
+        "filterPaths": [
+          {"path": "$.data.books[?(@.state != 'open')]", "values": ["海图集", "归城录"]}
+        ]
+      }
+    },
+    {
+      "id": "json.toc-structures",
+      "group": "Rule Compatibility Tests",
+      "stage": "toc",
+      "technologies": ["JSONPath", "Legado Rule Engine"],
+      "capabilities": ["多种目录字段结构", "扁平目录", "分卷目录", "目录顺序"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "json-rule",
+      "input": "json/toc-structures.json",
+      "expected": {
+        "baseURL": "https://json.fixture.example/",
+        "itemPath": "$.volumes[*].chapters[*]",
+        "itemCount": 3,
+        "itemFields": [
+          {"name": "chapterName", "rule": "$.title", "values": ["第一章", "第二章", "第三章"]},
+          {"name": "chapterUrl", "rule": "$.url", "values": ["/c/1", "/c/2", "/c/3"]}
+        ],
+        "alternateStructures": [
+          {
+            "name": "flat",
+            "itemPath": "$.flat.chapters[*]",
+            "itemCount": 2,
+            "values": ["第一章", "第二章"]
+          }
+        ]
+      }
+    },
+    {
+      "id": "json.content-nested",
+      "group": "Rule Compatibility Tests",
+      "stage": "content",
+      "technologies": ["JSONPath", "Legado Rule Engine"],
+      "capabilities": ["正文数据嵌套结构", "正文文本", "图片 URL", "数字字段"],
+      "sourceCategory": "人工构造结构等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "json-rule",
+      "input": "json/content-nested.json",
+      "expected": {
+        "baseURL": "https://json.fixture.example/",
+        "itemPath": "$.data.chapter",
+        "itemCount": 1,
+        "itemFields": [
+          {"name": "title", "rule": "$.title", "values": ["夜航"]},
+          {"name": "content", "rule": "$.content", "values": ["第一段。\n第二段。"]},
+          {"name": "wordCount", "rule": "$.wordCount", "values": ["8"]}
+        ],
+        "directValues": [
+          {"name": "images", "path": "$.data.chapter.images[*]", "values": ["/img/1.jpg", "/img/2.jpg"]}
+        ]
+      }
+    }
+  ]
+}

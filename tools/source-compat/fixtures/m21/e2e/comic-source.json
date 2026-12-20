@@ -1,0 +1,9 @@
+{
+  "bookSourceName": "离线漫画样本源",
+  "bookSourceUrl": "https://comic.fixture.example",
+  "bookSourceType": 2,
+  "enabled": true,
+  "ruleContent": {
+    "content": "class.pages@html"
+  }
+}

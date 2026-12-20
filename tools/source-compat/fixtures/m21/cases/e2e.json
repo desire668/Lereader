@@ -1,0 +1,79 @@
+{
+  "category": "e2e",
+  "cases": [
+    {
+      "id": "e2e.novel.html",
+      "group": "End-to-End Offline Tests",
+      "stage": "search-detail-toc-content",
+      "technologies": ["BookSourceParser", "Rule Resolver", "CSS", "Legado Rule Engine"],
+      "capabilities": ["HTML 书源导入", "搜索", "目录", "正文", "离线全链路"],
+      "sourceCategory": "人工构造书源与脱敏等价响应",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "e2e-novel",
+      "input": "e2e/novel-source.json",
+      "resources": {
+        "search": "html/search-basic.html",
+        "toc": "html/toc-page1.html",
+        "content": "html/chapter.html"
+      },
+      "expected": {
+        "sourceCount": 1,
+        "searchCount": 2,
+        "searchNames": ["山海旧事", "长夜归途"],
+        "searchAuthors": ["林间客", "沈舟"],
+        "tocCount": 3,
+        "tocNames": ["第1章 旧城", "第2章 雨夜", "第3章 灯塔"],
+        "tocURLs": ["/read/3001", "/read/3002", "/read/3003"],
+        "contentText": "雨从黄昏一直下到深夜。\n只有一盏将熄未熄的灯，照着旧城最后一条街。"
+      }
+    },
+    {
+      "id": "e2e.json.novel",
+      "group": "End-to-End Offline Tests",
+      "stage": "search-detail-toc-content",
+      "technologies": ["BookSourceParser", "Rule Resolver", "JSONPath", "Legado Rule Engine"],
+      "capabilities": ["JSON 书源导入", "搜索", "分卷目录", "嵌套正文", "离线全链路"],
+      "sourceCategory": "人工构造书源与脱敏等价响应",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "e2e-json",
+      "input": "e2e/json-source.json",
+      "resources": {
+        "search": "json/top-array.json",
+        "toc": "json/toc-structures.json",
+        "content": "json/content-nested.json"
+      },
+      "expected": {
+        "sourceCount": 1,
+        "searchCount": 2,
+        "searchNames": ["云上书院", "海边客栈"],
+        "tocCount": 3,
+        "tocNames": ["第一章", "第二章", "第三章"],
+        "contentText": "第一段。\n第二段。",
+        "images": ["/img/1.jpg", "/img/2.jpg"]
+      }
+    },
+    {
+      "id": "e2e.comic.images",
+      "group": "End-to-End Offline Tests",
+      "stage": "comicContent",
+      "technologies": ["BookSourceParser", "Rule Resolver", "CSS", "ComicImageListExtractor"],
+      "capabilities": ["漫画书源导入", "懒加载图片", "相对 URL", "图片顺序", "占位图过滤"],
+      "sourceCategory": "人工构造书源与脱敏等价响应",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "e2e-comic",
+      "input": "e2e/comic-source.json",
+      "resources": {
+        "content": "html/lazy-images.html"
+      },
+      "expected": {
+        "sourceCount": 1,
+        "baseURL": "https://comic.fixture.example/chapter/1/",
+        "images": [
+          "https://comic.fixture.example/images/1.jpg",
+          "https://cdn.fixture.example/2.jpg",
+          "https://comic.fixture.example/chapter/images/3.jpg"
+        ]
+      }
+    }
+  ]
+}

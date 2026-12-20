@@ -1,0 +1,142 @@
+{
+  "category": "webcontext",
+  "cases": [
+    {
+      "id": "web.context.static-html",
+      "group": "WebContext Tests",
+      "stage": "bookInfo",
+      "technologies": ["HTML Parser", "WebContext Prelude", "JavaScriptCore"],
+      "capabilities": ["静态 HTML", "页面 DOM 依赖", "网页脚本结果信封"],
+      "sourceCategory": "人工构造本地页面及可控 DOM 依赖",
+      "privacy": "无真实站点、Cookie、Token 或账号信息",
+      "probe": "web-script",
+      "input": "webcontext/static.html",
+      "expected": {
+        "userRule": "script#page-script@html",
+        "domSelectors": [".headline", ".author"],
+        "documentTitle": "静态书页",
+        "value": "山海旧事|林间客",
+        "pendingCount": 0
+      }
+    },
+    {
+      "id": "web.context.dynamic-render",
+      "group": "WebContext Tests",
+      "stage": "bookInfo",
+      "technologies": ["WebContext Prelude", "WebReplayPlanner", "JavaScriptCore"],
+      "capabilities": ["JS 动态渲染页面", "同步请求回放", "模拟响应缓存"],
+      "sourceCategory": "人工构造本地页面及 Mock 响应",
+      "privacy": "无真实网络请求和用户信息",
+      "probe": "web-script",
+      "input": "webcontext/dynamic-render.html",
+      "expected": {
+        "userRule": "script#page-script@html",
+        "documentTitle": "",
+        "value": "动态渲染书名",
+        "pendingCount": 1,
+        "replay": {
+          "kind": "ajax",
+          "raw": "/api/dynamic",
+          "code": 200,
+          "body": "{\"title\":\"动态渲染书名\"}"
+        }
+      }
+    },
+    {
+      "id": "web.context.cookie-dependency",
+      "group": "WebContext Tests",
+      "stage": "content",
+      "technologies": ["WebCookieJar", "WebContext Prelude", "JavaScriptCore"],
+      "capabilities": ["Cookie 依赖页面", "Cookie 域路径匹配", "受控 Cookie 状态"],
+      "sourceCategory": "人工构造本地页面及可控 Cookie 状态",
+      "privacy": "Cookie 为无账号意义的 fixture-session 测试值",
+      "probe": "web-script",
+      "input": "webcontext/cookie-dependency.html",
+      "expected": {
+        "userRule": "script#page-script@html",
+        "documentTitle": "",
+        "setCookie": "sid=fixture-session; Domain=fixture.example; Path=/; Secure; HttpOnly",
+        "cookieURL": "https://fixture.example/chapter",
+        "documentCookie": "sid=fixture-session",
+        "value": "sid=fixture-session|sid=fixture-session",
+        "pendingCount": 0
+      }
+    },
+    {
+      "id": "web.context.page-toc",
+      "group": "WebContext Tests",
+      "stage": "toc",
+      "technologies": ["WebContext Prelude", "WebBridgeProtocol", "WebReplayPlanner"],
+      "capabilities": ["需要页面上下文的章节目录", "书源变量", "目录响应回放"],
+      "sourceCategory": "人工构造本地页面及 Mock 响应",
+      "privacy": "无真实网络请求和用户信息",
+      "probe": "web-script",
+      "input": "webcontext/context-toc.html",
+      "expected": {
+        "userRule": "script#page-script@html",
+        "documentTitle": "",
+        "variables": {"tocPath": "/api/toc"},
+        "value": "第一章,第二章",
+        "pendingCount": 1,
+        "replay": {
+          "kind": "ajax",
+          "raw": "/api/toc",
+          "code": 200,
+          "body": "{\"chapters\":[{\"title\":\"第一章\"},{\"title\":\"第二章\"}]}"
+        }
+      }
+    },
+    {
+      "id": "web.context.page-pagination",
+      "group": "WebContext Tests",
+      "stage": "content",
+      "technologies": ["WebContext Prelude", "WebReplayPlanner"],
+      "capabilities": ["页面分页加载", "GET 响应对象", "正文追加"],
+      "sourceCategory": "人工构造本地页面及 Mock 响应",
+      "privacy": "无真实网络请求和用户信息",
+      "probe": "web-script",
+      "input": "webcontext/pagination-load.html",
+      "expected": {
+        "userRule": "script#page-script@html",
+        "documentTitle": "",
+        "value": "第二页正文",
+        "pendingCount": 1,
+        "replay": {
+          "kind": "get",
+          "raw": "/api/chapter?page=2",
+          "code": 200,
+          "body": "第二页正文"
+        }
+      }
+    },
+    {
+      "id": "web.context.timeout-failure",
+      "group": "WebContext Tests",
+      "stage": "content",
+      "technologies": ["WebBridgeDeadline", "WebPendingBridgeCalls", "WebReplayPlanner"],
+      "capabilities": ["超时场景", "失败场景", "轮数上限", "单次回调保证"],
+      "sourceCategory": "人工构造受控失败场景",
+      "privacy": "无真实网络请求和用户信息",
+      "probe": "web-script",
+      "input": "webcontext/timeout-failure.html",
+      "expected": {
+        "userRule": "script#page-script@html",
+        "documentTitle": "",
+        "value": "",
+        "pendingCount": 1,
+        "replay": {
+          "kind": "ajax",
+          "raw": "/api/slow",
+          "code": 504,
+          "body": ""
+        },
+        "timeout": {
+          "timeoutSeconds": 10,
+          "elapsedSeconds": 11,
+          "expiredCount": 1,
+          "plannerExhausted": true
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,96 @@
+{
+  "category": "regression",
+  "cases": [
+    {
+      "id": "regression.xpath-union",
+      "group": "Regression Tests",
+      "stage": "search",
+      "technologies": ["XPath", "Rule Engine"],
+      "capabilities": ["XPath 多规则合并", "顺序保持", "节点去重"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "regression/xpath-union.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": "//li[@data-tag='new']&&//li[@data-tag='pick']",
+        "itemCount": 2,
+        "itemFields": [
+          {"name": "name", "rule": "a@text", "values": ["新项", "精选"]},
+          {"name": "url", "rule": "a@href", "values": ["/new", "/pick"]}
+        ]
+      }
+    },
+    {
+      "id": "regression.entity-single-pass",
+      "group": "Regression Tests",
+      "stage": "content",
+      "technologies": ["HTML Entity"],
+      "capabilities": ["单遍实体解码", "不二次展开", "特殊字符"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "regression/entities.html",
+      "expected": {
+        "baseURL": "https://fixture.example/",
+        "itemRule": ".line",
+        "itemCount": 2,
+        "itemFields": [
+          {"name": "line", "rule": "@text", "values": ["A&B&emsp;中文", "<标签> \"引号\""]}
+        ]
+      }
+    },
+    {
+      "id": "regression.relative-url",
+      "group": "Regression Tests",
+      "stage": "search",
+      "technologies": ["Legado Rule Engine", "URL Resolution"],
+      "capabilities": ["相对 URL", "不同页面基准地址", "书籍详情 URL 补全"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "html-rule",
+      "input": "regression/relative-url.html",
+      "expected": {
+        "baseURL": "https://fixture.example/catalog/list/",
+        "itemRule": ".book-link",
+        "itemCount": 1,
+        "itemFields": [
+          {"name": "name", "rule": "@text", "values": ["相对地址书籍"]},
+          {"name": "rawURL", "rule": "@href", "values": ["../book/2.html"]}
+        ],
+        "resolveFields": [
+          {
+            "name": "absoluteURL",
+            "rule": ".book-link@href",
+            "value": "https://fixture.example/catalog/book/2.html"
+          }
+        ]
+      }
+    },
+    {
+      "id": "regression.toc-merge",
+      "group": "Regression Tests",
+      "stage": "toc",
+      "technologies": ["TocMerger", "URL Normalization"],
+      "capabilities": ["目录分页合并", "章节去重", "章节顺序", "URL 归一化"],
+      "sourceCategory": "人工构造历史缺陷等价样本",
+      "privacy": "无真实站点内容、Cookie、Token 或账号信息",
+      "probe": "toc-merge",
+      "input": "regression/toc-pages.json",
+      "expected": {
+        "names": ["第一章", "第二章", "第三章"],
+        "urls": [
+          "https://FIXTURE.example:443/read/1#",
+          "https://fixture.example/read/2",
+          "https://fixture.example/read/3"
+        ],
+        "normalizedURLs": [
+          "https://fixture.example/read/1",
+          "https://fixture.example/read/2",
+          "https://fixture.example/read/3"
+        ],
+        "addedCounts": [2, 1]
+      }
+    }
+  ]
+}

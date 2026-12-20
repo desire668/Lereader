@@ -1,0 +1,12 @@
+{
+  "pages": [
+    [
+      {"name": "第一章", "url": "https://FIXTURE.example:443/read/1#"},
+      {"name": "第二章", "url": "https://fixture.example/read/2"}
+    ],
+    [
+      {"name": "第二章", "url": "https://fixture.example/read/2"},
+      {"name": "第三章", "url": "https://fixture.example/read/3"}
+    ]
+  ]
+}

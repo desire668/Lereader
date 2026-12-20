@@ -1,0 +1,21 @@
+{
+  "bookSourceName": "离线 JSON 样本源",
+  "bookSourceUrl": "https://json.fixture.example",
+  "bookSourceType": 0,
+  "enabled": true,
+  "ruleSearch": {
+    "bookList": "$[*]",
+    "name": "$.name",
+    "author": "$.author",
+    "bookUrl": "$.url"
+  },
+  "ruleToc": {
+    "chapterList": "$.volumes[*].chapters[*]",
+    "chapterName": "$.title",
+    "chapterUrl": "$.url"
+  },
+  "ruleContent": {
+    "content": "$.content",
+    "imageList": "$.images[*]"
+  }
+}
