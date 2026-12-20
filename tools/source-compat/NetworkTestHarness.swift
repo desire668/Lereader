@@ -216,6 +216,22 @@ struct NetworkTestHarness {
         }
 
         do {
+            _ = try await network.fetch(urlString: base + "/status403", retry: 0)
+            check("普通 403 应抛错", "success", "error")
+        } catch let error as BookSourceNetworkError {
+            if case .httpResponse(let failure) = error {
+                check("普通 403 不冒充 WAF 挑战",
+                      failure.category.rawValue, "forbidden")
+                check("普通 403 保留验证码正文",
+                      failure.bodyExcerpt.contains("captcha") ? "yes" : "no", "yes")
+            } else {
+                check("普通 403 错误类型", "\(error)", "httpResponse")
+            }
+        } catch {
+            check("普通 403 unexpected error", "\(error)", "httpResponse")
+        }
+
+        do {
             let response = try await network.fetch(
                 urlString: base + "/flaky?case=get", retry: 1)
             check("GET 503 有限重试成功", "\(response.statusCode)", "200")

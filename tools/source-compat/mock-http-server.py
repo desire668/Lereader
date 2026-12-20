@@ -91,7 +91,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/redirect403":
             self.send_response(302)
-            self.send_header("Location", "/status403")
+            self.send_header("Location", "/status403-challenge")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -100,6 +100,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     + b"TAIL-MARKER</html>")
             self.send_response(403)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/status403-challenge":
+            body = (b"<html><title>Just a moment...</title><body>"
+                    b"captcha challenge SECRET-BODY"
+                    b"/cdn-cgi/challenge-platform" + b"x" * 600
+                    + b"TAIL-MARKER</body></html>")
+            self.send_response(403)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("cf-mitigated", "challenge")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
