@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// 远程阅读链路校验（真实网络，排查/验收用，不参与 App 构建）。
 ///
@@ -13,9 +14,7 @@ struct ReadVerify {
             exit(1)
         }
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: args[1])) else { exit(1) }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let sources = try? decoder.decode([BookSource].self, from: data) else { exit(1) }
+        guard let sources = loadSources(data: data) else { exit(1) }
         let keyword = args.count >= 3 ? args[2] : ""
         let bookKeyword = args.count >= 4 ? args[3] : ""
 
@@ -73,6 +72,7 @@ struct ReadVerify {
         let cache = RemoteChapterCache(provider: provider, directory: cacheDir)
 
         let started = Date()
+        let memoryBefore = currentMemoryBytes()
         let detail: RemoteBookDetail
         do {
             detail = try await cache.tableOfContents(link: link)
@@ -82,7 +82,17 @@ struct ReadVerify {
         }
         let chapters = detail.chapters
         let ms = Int(Date().timeIntervalSince(started) * 1000)
-        print("  书: \(book.name) → \(chapters.count) 章 / 目录 \(ms)ms")
+        print("  书: \(book.name) → \(chapters.count) 章 / 目录 \(ms)ms / RSS \(memoryBefore / 1_048_576)→\(currentMemoryBytes() / 1_048_576)MB")
+        let repeatCount = Int(ProcessInfo.processInfo.environment["READVERIFY_REPEAT"] ?? "0") ?? 0
+        if repeatCount > 0 {
+            for index in 1...repeatCount {
+                let before = currentMemoryBytes()
+                let t0 = Date()
+                let repeated = try? await cache.tableOfContents(link: link)
+                let cost = Int(Date().timeIntervalSince(t0) * 1000)
+                print("  重复打开 \(index): \(repeated?.chapters.count ?? 0) 章 · \(cost)ms · RSS \(before / 1_048_576)→\(currentMemoryBytes() / 1_048_576)MB")
+            }
+        }
         guard let first = chapters.first, let last = chapters.last else {
             print("  ✗ 目录为空（\(detail.tocIssue?.label ?? "未知")）")
             return
@@ -103,6 +113,14 @@ struct ReadVerify {
                 checkQuality(quality, label: label)
             } catch {
                 print("  \(label)正文: ✗ \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
+                print("    请求地址：\(chapter.url)")
+                await MainActor.run {
+                    let entries = LegadoExecutionLog.shared.entries
+                    if !entries.isEmpty {
+                        for entry in entries.suffix(6) { print("    JS：\(entry)") }
+                        LegadoExecutionLog.shared.clear()
+                    }
+                }
             }
         }
 
@@ -117,6 +135,16 @@ struct ReadVerify {
             let again = (try? await cache.text(for: middle, link: link)) ?? ""
             let cost = Int(Date().timeIntervalSince(t0) * 1000)
             print("  缓存命中: \(again == text ? "是" : "否") · \(cost)ms")
+        }
+        let events = BookSourcePerformanceMonitor.shared.recentEvents(sourceID: source.id.uuidString)
+        if !events.isEmpty {
+            let grouped = Dictionary(grouping: events, by: \.stage)
+            let summary = BookSourcePerformanceStage.allCases.compactMap { stage -> String? in
+                guard let values = grouped[stage], !values.isEmpty else { return nil }
+                let total = values.reduce(0.0) { $0 + $1.durationMilliseconds }
+                return "\(stage.rawValue)=\(values.count)/\(Int(total))ms"
+            }.joined(separator: " ")
+            print("  性能阶段: \(summary)")
         }
 
         // 进度恢复：目录刷新后按章节 ID 找回原位置。
@@ -137,6 +165,56 @@ struct ReadVerify {
         }
 
         try? FileManager.default.removeItem(at: cacheDir)
+    }
+
+    static func loadSources(data: Data) -> [BookSource]? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let stored = try? decoder.decode([BookSource].self, from: data) {
+            return stored
+        }
+        guard let preview = try? BookSourceParser.parse(data: data, origin: "readverify") else {
+            return nil
+        }
+        let sources = preview.sources.filter(\.isUsable).map { parsed in
+            let raw = parsed.rawJSON
+            func field(_ key: String) -> String {
+                guard let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+                    return ""
+                }
+                return object[key] as? String ?? ""
+            }
+            return BookSource(
+                id: UUID(),
+                name: parsed.name,
+                group: parsed.group,
+                sourceURL: parsed.sourceURL,
+                type: parsed.type,
+                enabled: parsed.enabled,
+                enabledExplore: parsed.enabled,
+                exploreURL: field("exploreUrl"),
+                searchURL: field("searchUrl"),
+                header: field("header"),
+                comment: field("bookSourceComment"),
+                weight: 0,
+                lastUpdateTime: 0,
+                importedAt: Date(timeIntervalSince1970: 0),
+                collectionName: nil,
+                rawJSON: raw)
+        }
+        return sources.isEmpty ? nil : sources
+    }
+
+    static func currentMemoryBytes() -> Int {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? Int(info.resident_size) : 0
     }
 
     static func checkQuality(_ quality: ContentQuality, label: String) {

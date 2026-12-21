@@ -24,6 +24,8 @@ final class WebContextPool {
     let idleInterval: TimeInterval
 
     private var sessions: [String: WebContextSession] = [:]
+    private(set) var createdSessionCount = 0
+    private(set) var releasedSessionCount = 0
     /// 每个书源当前正在执行的工作数。新建会话尚未进入 `withExclusive` 的瞬间也在租约内，
     /// 不允许被容量淘汰误删。
     private var leases: [String: Int] = [:]
@@ -59,10 +61,12 @@ final class WebContextPool {
             // 只有「同一个实例」才移除：期间可能已经被重建过。
             if current === created {
                 self.sessions.removeValue(forKey: key)
+                self.releasedSessionCount += 1
                 InferenceStore.shared.invalidateWebContextSession(sourceKey: key)
             }
         }
         sessions[key] = created
+        createdSessionCount += 1
         return created
     }
 
@@ -120,6 +124,7 @@ final class WebContextPool {
         guard let session = sessions.removeValue(forKey: key) else { return }
         session.onIdleRelease = nil
         session.tearDown()
+        releasedSessionCount += 1
         InferenceStore.shared.invalidateWebContextSession(sourceKey: key)
     }
 
@@ -130,6 +135,7 @@ final class WebContextPool {
         for (key, session) in all {
             session.onIdleRelease = nil
             session.tearDown()
+            releasedSessionCount += 1
             InferenceStore.shared.invalidateWebContextSession(sourceKey: key)
         }
     }
@@ -146,6 +152,7 @@ final class WebContextPool {
             sessions.removeValue(forKey: key)
             session.onIdleRelease = nil
             session.tearDown()
+            releasedSessionCount += 1
             InferenceStore.shared.invalidateWebContextSession(sourceKey: key)
         }
     }
@@ -166,6 +173,7 @@ final class WebContextPool {
             sessions.removeValue(forKey: candidate.key)
             candidate.value.onIdleRelease = nil
             candidate.value.tearDown()
+            releasedSessionCount += 1
             InferenceStore.shared.invalidateWebContextSession(sourceKey: candidate.key)
         }
     }

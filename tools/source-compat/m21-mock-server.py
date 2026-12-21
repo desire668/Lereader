@@ -32,6 +32,131 @@ class FixtureHandler(BaseHTTPRequestHandler):
         raw_body = self.rfile.read(length) if length else b""
         body = raw_body.decode("utf-8", errors="replace")
 
+        if parsed.path == "/source-fixture/cover.jpg":
+            self._send(200, b"\xff\xd8\xff\xe0" + b"fixture-cover" * 8,
+                       "image/jpeg")
+            return
+
+        if parsed.path in ("/source-fixture/search", "/source-fixture/list"):
+            page = (query.get("page") or ["1"])[0]
+            book_id = "1" if page == "1" else "2"
+            self._send(
+                200,
+                (
+                    '<html><body><div class="result-list">'
+                    '<article class="book">'
+                    f'<a class="cover" href="/source-fixture/book/{book_id}">'
+                    '<img src="/source-fixture/cover.jpg" alt="离线测试书"></a>'
+                    f'<h2><a href="/source-fixture/book/{book_id}">离线测试书</a></h2>'
+                    '<span class="author">测试作者</span>'
+                    '<p class="intro">用于单书源快速验证的离线样本。</p>'
+                    "</article></div></body></html>"
+                ),
+                "text/html; charset=utf-8",
+            )
+            return
+
+        if parsed.path.startswith("/source-fixture/book/"):
+            self._send(
+                200,
+                (
+                    '<html><body>'
+                    '<h1 class="book-name">离线测试书</h1>'
+                    '<span class="author">测试作者</span>'
+                    '<div class="intro">用于单书源快速验证的离线样本。</div>'
+                    '<img class="cover" src="/source-fixture/cover.jpg">'
+                    "</body></html>"
+                ),
+                "text/html; charset=utf-8",
+            )
+            return
+
+        if parsed.path == "/source-fixture/toc":
+            page = (query.get("page") or ["1"])[0]
+            if page == "1":
+                items = (
+                    '<li><a href="/source-fixture/content/1">第1章 起点</a></li>'
+                    '<li><a href="/source-fixture/content/2">第2章 继续</a></li>'
+                )
+                next_link = '<a class="next" href="/source-fixture/toc?page=2">下一页</a>'
+            else:
+                items = '<li><a href="/source-fixture/content/3">第3章 终点</a></li>'
+                next_link = ""
+            self._send(
+                200,
+                f'<html><body><ul class="chapter-list">{items}</ul>{next_link}</body></html>',
+                "text/html; charset=utf-8",
+            )
+            return
+
+        if parsed.path == "/source-fixture/content/1":
+            page = (query.get("page") or ["1"])[0]
+            if page == "1":
+                content = "第一页正文。" * 40
+                next_link = '<a class="next" href="/source-fixture/content/1?page=2">下一页</a>'
+            else:
+                content = "第二页正文。" * 40
+                next_link = ""
+            self._send(
+                200,
+                f'<html><body><div id="content">{content}</div>{next_link}</body></html>',
+                "text/html; charset=utf-8",
+            )
+            return
+
+        if parsed.path.startswith("/source-fixture/content/"):
+            self._send(
+                200,
+                f'<html><body><div id="content">{"章节正文。" * 40}</div></body></html>',
+                "text/html; charset=utf-8",
+            )
+            return
+
+        if parsed.path == "/source-fixture/comic-toc":
+            page = (query.get("page") or ["1"])[0]
+            if page == "1":
+                items = (
+                    '<li><a href="/source-fixture/comic/1">第1话 起点</a></li>'
+                    '<li><a href="/source-fixture/comic/2">第2话 继续</a></li>'
+                )
+                next_link = '<a class="next" href="/source-fixture/comic-toc?page=2">下一页</a>'
+            else:
+                items = '<li><a href="/source-fixture/comic/3">第3话 终点</a></li>'
+                next_link = ""
+            self._send(
+                200,
+                f'<html><body><ul class="chapter-list">{items}</ul>{next_link}</body></html>',
+                "text/html; charset=utf-8",
+            )
+            return
+
+        if parsed.path.startswith("/source-fixture/comic/"):
+            chapter = parsed.path.rsplit("/", 1)[-1]
+            self._send(
+                200,
+                (
+                    '<html><body><div id="pics">'
+                    f'<img src="/source-fixture/cover.jpg?chapter={chapter}&amp;index=1">'
+                    f'<img data-src="/source-fixture/cover.jpg?chapter={chapter}&amp;index=2">'
+                    "</div></body></html>"
+                ),
+                "text/html; charset=utf-8",
+            )
+            return
+
+        if parsed.path == "/source-fixture/comic":
+            self._send(
+                200,
+                (
+                    '<html><body><div id="pics">'
+                    '<img src="/source-fixture/cover.jpg">'
+                    '<img src="/source-fixture/cover.jpg?page=2">'
+                    "</div></body></html>"
+                ),
+                "text/html; charset=utf-8",
+            )
+            return
+
         if parsed.path == "/gbk":
             payload = "中文编码测试|fixture".encode("gbk")
             self._send(200, payload, "text/plain; charset=gbk")

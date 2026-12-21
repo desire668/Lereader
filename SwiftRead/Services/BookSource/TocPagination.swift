@@ -13,6 +13,17 @@ struct TocFetchedPage {
     let statusCode: Int
     /// 响应体是 JSON 时的解析结果；HTML 页为 nil。
     let json: Any?
+
+    /// 响应体是否是「可用页面」：空串、纯空白、仅脚本/样式的空壳都不算。
+    ///
+    /// 部分站点会间歇性返回 HTTP 200 + 空页面（目录、正文都会遇到），
+    /// 这种响应在业务层表现为「规则命中 0 个节点」，不能和真正的空目录混为一谈。
+    var hasRenderableBody: Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if json != nil { return true }
+        return trimmed.contains("<") && trimmed.contains(">")
+    }
 }
 
 /// 分页终止原因。
@@ -127,4 +138,9 @@ enum TocPaginationLimits {
     static let emptyPageTolerance = 2
     /// 单页失败后的重试次数（只对瞬时失败生效）。
     static let pageRetries = 1
+    /// 页面成功返回但解析不出章节时的额外重试次数。
+    ///
+    /// 只对「独立目录页」生效：站点偶发返回空壳 / 半截 HTML 时，
+    /// 立即重试一次通常就能拿到完整目录；连续为空仍按空目录处理。
+    static let emptyPageRetries = 1
 }

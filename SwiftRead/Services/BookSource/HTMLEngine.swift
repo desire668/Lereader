@@ -33,6 +33,15 @@ final class HTMLNode {
     }
 
     var isText: Bool { tag == "#text" }
+    var nodeCount: Int {
+        var count = 0
+        var pending: [HTMLNode] = [self]
+        while let node = pending.popLast() {
+            count += 1
+            pending.append(contentsOf: node.children)
+        }
+        return count
+    }
 
     var classList: [String] {
         (attributes["class"] ?? "").split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" }).map(String.init)

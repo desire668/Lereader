@@ -1,0 +1,165 @@
+{
+  "kind" : "source-compat-fixture",
+  "privacy" : "仅保存脱敏地址与解析结果；不保存 Cookie、Token、请求头原文或正文全文",
+  "schemaVersion" : 1,
+  "source" : {
+    "capabilities" : {
+      "comicImageRules" : false,
+      "contentKind" : "comic",
+      "contentKindEvidence" : "declaredImage",
+      "contentPagination" : false,
+      "searchPagination" : true,
+      "tocPagination" : true,
+      "webContextRequired" : false,
+      "webContextStages" : [
+
+      ]
+    },
+    "capturedAt" : "2026-12-20T13:50:39Z",
+    "declarationRevision" : "decl-ed8e9c099561bab6",
+    "exploreKind" : "行文本",
+    "jsLibBytes" : 0,
+    "kind" : "source-compat-report",
+    "name" : "离线快速验证漫画源",
+    "schemaVersion" : 1,
+    "sourceID" : "09DDEC6A-131F-43F5-BFD8-CD1783999F04",
+    "sourceKey" : "离线快速验证漫画源",
+    "sourceURL" : "http://127.0.0.1:0/comic",
+    "stages" : [
+      {
+        "count" : 5,
+        "detail" : "规则组 5/5",
+        "evidence" : {
+          "groups" : "5",
+          "jsLibBytes" : "0"
+        },
+        "key" : "json",
+        "milliseconds" : 0,
+        "required" : true,
+        "status" : "pass",
+        "title" : "JSON 解析"
+      },
+      {
+        "count" : 1,
+        "detail" : "1 个分类，首个：全部",
+        "key" : "categories",
+        "milliseconds" : 4,
+        "required" : true,
+        "status" : "pass",
+        "title" : "分类获取"
+      },
+      {
+        "count" : 1,
+        "detail" : "1 本，首本：离线测试书",
+        "key" : "books",
+        "milliseconds" : 29,
+        "required" : true,
+        "status" : "pass",
+        "title" : "书籍列表"
+      },
+      {
+        "count" : 108,
+        "detail" : "http://127.0.0.1:0/source-fixture/cover.jpg · 0KB",
+        "key" : "cover",
+        "milliseconds" : 2,
+        "required" : true,
+        "status" : "pass",
+        "title" : "封面加载"
+      },
+      {
+        "count" : 1,
+        "detail" : "「离线测试书」→ 1 条，首条：离线测试书",
+        "key" : "search",
+        "milliseconds" : 5,
+        "required" : true,
+        "status" : "pass",
+        "title" : "搜索"
+      },
+      {
+        "count" : 1,
+        "detail" : "第 2 页 1 条，新增 1 条",
+        "key" : "searchPagination",
+        "milliseconds" : 4,
+        "required" : true,
+        "status" : "pass",
+        "title" : "搜索分页"
+      },
+      {
+        "count" : 15,
+        "detail" : "书名 离线测试书 · 作者 测试作者 · 简介 15 字",
+        "key" : "detail",
+        "milliseconds" : 10,
+        "required" : true,
+        "status" : "pass",
+        "title" : "详情"
+      },
+      {
+        "count" : 3,
+        "detail" : "3 章，首章：第1话 起点",
+        "key" : "toc",
+        "milliseconds" : 10,
+        "required" : true,
+        "status" : "pass",
+        "title" : "目录"
+      },
+      {
+        "count" : 2,
+        "detail" : "共 2 页，追加 1 页",
+        "evidence" : {
+          "failedPages" : "0",
+          "stop" : "toc_pages_exhausted"
+        },
+        "key" : "tocPagination",
+        "milliseconds" : 0,
+        "required" : true,
+        "status" : "pass",
+        "title" : "目录分页"
+      },
+      {
+        "count" : 0,
+        "detail" : "漫画源走图片链路，见 comic 检查",
+        "key" : "content",
+        "milliseconds" : 0,
+        "required" : false,
+        "status" : "skip",
+        "title" : "正文"
+      },
+      {
+        "count" : 0,
+        "detail" : "未声明 nextContentUrl",
+        "key" : "contentPagination",
+        "milliseconds" : 0,
+        "required" : false,
+        "status" : "skip",
+        "title" : "正文分页"
+      },
+      {
+        "count" : 0,
+        "detail" : "规则未声明 @webjs",
+        "key" : "webContext",
+        "milliseconds" : 0,
+        "required" : false,
+        "status" : "pass",
+        "title" : "WebContext"
+      },
+      {
+        "count" : 0,
+        "detail" : "本章没有取到任何图片，可能章节已失效。",
+        "evidence" : {
+          "locked" : "false"
+        },
+        "key" : "comic",
+        "milliseconds" : 0,
+        "reason" : "engine",
+        "required" : true,
+        "status" : "fail",
+        "title" : "漫画图片"
+      }
+    ]
+  },
+  "summary" : {
+    "fail" : 1,
+    "pass" : 10,
+    "skip" : 2
+  }
+}

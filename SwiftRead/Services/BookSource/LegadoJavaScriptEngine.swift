@@ -98,8 +98,15 @@ final class LegadoJavaScriptEngine {
         let semaphore = DispatchSemaphore(value: 0)
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        let performance = BookSourcePerformanceMonitor.shared.begin(
+            stage: .javaScript,
+            sourceID: context.source.id.uuidString,
+            bookName: context.book["name"] ?? "",
+            chapterName: context.chapter["title"] ?? "",
+            inputBytes: input.utf8.count)
 
         queue.async {
+            autoreleasepool {
             let js = JSContext()!
             var logs: [String] = []
             var hadException = false
@@ -229,13 +236,223 @@ final class LegadoJavaScriptEngine {
                 }
             }
             semaphore.signal()
+            }
         }
 
         if semaphore.wait(timeout: .now() + timeout) == .timedOut {
             Task { @MainActor in
                 LegadoExecutionLog.shared.append("JS 执行超时（>\(Int(timeout))s），已放弃本次规则")
             }
+            BookSourcePerformanceMonitor.shared.end(
+                performance,
+                error: WebJSError.timeout("脚本执行超时（\(Int(timeout))s）"))
             return []
+        }
+        BookSourcePerformanceMonitor.shared.end(
+            performance,
+            outputBytes: output.reduce(0) { $0 + $1.utf8.count },
+            nodeCount: output.count)
+        return output
+    }
+
+    /// 同一规则连续处理多个 JSON 项时复用同一个 JSContext。
+    ///
+    /// 大型目录常见写法是逐章执行 `$.chapterTitle@js:kbTocName(result)`。
+    /// 若每一项都新建 JSContext 并重新注入 jsLib，章节数会把编译与桥接成本线性放大。
+    /// 这里仍逐项执行原规则，只把上下文和 jsLib 初始化移到循环外；规则体通过直接 eval
+    /// 在函数作用域内运行，顶层 `var` / `function` 不会串到下一项。
+    func evaluateBatch(_ code: String,
+                       inputs: [(result: String, object: Any?)],
+                       context: LegadoRuleContext,
+                       preserveEmpty: Bool = false) -> [[String]] {
+        guard !inputs.isEmpty else { return [] }
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return Array(repeating: [], count: inputs.count) }
+
+        var outputs = Array(repeating: [String](), count: inputs.count)
+        let semaphore = DispatchSemaphore(value: 0)
+        let performance = BookSourcePerformanceMonitor.shared.begin(
+            stage: .javaScript,
+            sourceID: context.source.id.uuidString,
+            bookName: context.book["name"] ?? "",
+            chapterName: context.chapter["title"] ?? "",
+            inputBytes: inputs.reduce(0) { $0 + $1.result.utf8.count })
+        let worker = DispatchWorkItem {
+            autoreleasepool {
+                let js = JSContext()!
+                var logs: [String] = []
+                var hadException = false
+                js.exceptionHandler = { _, exception in
+                    hadException = true
+                    if let message = exception?.toString() {
+                        logs.append("JS 异常: " + message)
+                    }
+                }
+                let consoleLog: @convention(block) (String) -> Void = { message in
+                    logs.append(message)
+                }
+                if let console = js.objectForKeyedSubscript("console") {
+                    console.setObject(consoleLog, forKeyedSubscript: "log" as NSString)
+                } else {
+                    let console = JSValue(newObjectIn: js)
+                    console?.setObject(consoleLog, forKeyedSubscript: "log" as NSString)
+                    js.setObject(console, forKeyedSubscript: "console" as NSString)
+                }
+
+                js.setObject(context.baseURL?.absoluteString ?? "",
+                             forKeyedSubscript: "baseUrl" as NSString)
+                js.setObject(context.page, forKeyedSubscript: "page" as NSString)
+                js.setObject(context.source.name,
+                             forKeyedSubscript: "sourceName" as NSString)
+                js.setObject(context.variables, forKeyedSubscript: "vars" as NSString)
+                for (name, value) in context.variables {
+                    js.setObject(value, forKeyedSubscript: name as NSString)
+                }
+                self.installJavaBridge(in: js, source: context.source, context: context)
+                self.installPolyfills(in: js)
+                LegadoJavaRuntime.install(in: js, source: context.source)
+                JsoupBridge.install(in: js)
+                self.installExploreInfoMap(in: js, source: context.source)
+                self.installScriptLibrary(in: js, source: context.source, context: context)
+                js.setObject(trimmed, forKeyedSubscript: "__swiftreadRuleCode" as NSString)
+                js.evaluateScript("""
+                globalThis.__swiftreadBatchEvaluate = function () {
+                    var __swiftreadKeep = Object.create(null);
+                    var __swiftreadKeys = Object.getOwnPropertyNames(globalThis);
+                    for (var __swiftreadIndex = 0;
+                         __swiftreadIndex < __swiftreadKeys.length;
+                         __swiftreadIndex++) {
+                        __swiftreadKeep[__swiftreadKeys[__swiftreadIndex]] = true;
+                    }
+                    var __swiftreadValue = eval(__swiftreadRuleCode);
+                    var __swiftreadAfter = Object.getOwnPropertyNames(globalThis);
+                    for (var __swiftreadNext = 0;
+                         __swiftreadNext < __swiftreadAfter.length;
+                         __swiftreadNext++) {
+                        var __swiftreadName = __swiftreadAfter[__swiftreadNext];
+                        if (!__swiftreadKeep[__swiftreadName]) {
+                            try { delete globalThis[__swiftreadName]; } catch (e) {}
+                        }
+                    }
+                    return __swiftreadValue;
+                };
+                """)
+                for (index, input) in inputs.enumerated() {
+                    hadException = false
+                    js.setObject(input.result, forKeyedSubscript: "result" as NSString)
+                    if let object = input.object {
+                        js.setObject(object, forKeyedSubscript: "result" as NSString)
+                    }
+                    js.setObject(input.result, forKeyedSubscript: "src" as NSString)
+                    js.setObject(context.baseURL?.absoluteString ?? "",
+                                 forKeyedSubscript: "baseUrl" as NSString)
+                    js.setObject(context.page, forKeyedSubscript: "page" as NSString)
+                    js.setObject(context.source.name,
+                                 forKeyedSubscript: "sourceName" as NSString)
+                    js.setObject(context.variables, forKeyedSubscript: "vars" as NSString)
+                    self.installBookObject(in: js, context: context)
+                    for (name, value) in context.variables {
+                        js.setObject(value, forKeyedSubscript: name as NSString)
+                    }
+
+                    let value = js.evaluateScript("__swiftreadBatchEvaluate()")
+                    outputs[index] = Self.extractOutput(from: value,
+                                                        in: js,
+                                                        input: input.result,
+                                                        preserveEmpty: preserveEmpty,
+                                                        hadException: hadException)
+                }
+                self.persistExploreInfoMap(from: js, source: context.source)
+                if !logs.isEmpty {
+                    Task { @MainActor in
+                        logs.forEach { LegadoExecutionLog.shared.append($0) }
+                    }
+                }
+                semaphore.signal()
+            }
+        }
+        queue.async(execute: worker)
+
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            worker.cancel()
+            Task { @MainActor in
+                LegadoExecutionLog.shared.append(
+                    "JS 批量执行超时（>\(Int(timeout))s），已放弃本次规则")
+            }
+            BookSourcePerformanceMonitor.shared.end(
+                performance,
+                nodeCount: inputs.count,
+                error: WebJSError.timeout("脚本批量执行超时（\(Int(timeout))s）"))
+            return Array(repeating: [], count: inputs.count)
+        }
+        let outputBytes = outputs.reduce(0) { total, values in
+            total + values.reduce(0) { $0 + $1.utf8.count }
+        }
+        BookSourcePerformanceMonitor.shared.end(
+            performance,
+            outputBytes: outputBytes,
+            nodeCount: inputs.count)
+        return outputs
+    }
+
+    private static func extractOutput(from value: JSValue?,
+                                      in js: JSContext,
+                                      input: String,
+                                      preserveEmpty: Bool,
+                                      hadException: Bool) -> [String] {
+        var output: [String] = []
+        var explicitResult = false
+        if let value, !value.isUndefined, !value.isNull {
+            explicitResult = true
+            if value.isArray {
+                let length = Int(value.objectForKeyedSubscript("length")?.toInt32() ?? 0)
+                if length > 0 {
+                    var items: [String] = []
+                    for index in 0..<length {
+                        guard let element = value.objectAtIndexedSubscript(index),
+                              !element.isUndefined, !element.isNull else { continue }
+                        if element.isString {
+                            let text = element.toString() ?? ""
+                            if !text.isEmpty { items.append(normalizeJSON(text)) }
+                            continue
+                        }
+                        let stringified = element.toString() ?? ""
+                        if !stringified.isEmpty,
+                           stringified != "undefined",
+                           stringified != "[object Object]" {
+                            items.append(normalizeJSON(stringified))
+                            continue
+                        }
+                        if let array = value.toArray(),
+                           index < array.count,
+                           JSONSerialization.isValidJSONObject(array[index]),
+                           let data = try? JSONSerialization.data(withJSONObject: array[index]),
+                           let json = String(data: data, encoding: .utf8) {
+                            items.append(normalizeJSON(json))
+                        }
+                    }
+                    output = items.filter { !$0.isEmpty }
+                }
+            } else {
+                let string = value.toString() ?? ""
+                if string == "[object Object]" {
+                    js.setObject(value, forKeyedSubscript: "__value" as NSString)
+                    if let json = js.evaluateScript("JSON.stringify(__value)")?.toString(),
+                       json != "undefined", !json.isEmpty {
+                        output = [normalizeJSON(json)]
+                    }
+                } else if !string.isEmpty, string != "undefined" {
+                    output = [normalizeJSON(string)]
+                } else if preserveEmpty, !hadException {
+                    output = [""]
+                }
+            }
+        }
+        if output.isEmpty, !explicitResult,
+           let fallback = js.objectForKeyedSubscript("result"),
+           !fallback.isUndefined, !fallback.isNull {
+            let string = fallback.toString() ?? ""
+            if !string.isEmpty, string != input { output = [string] }
         }
         return output
     }
@@ -250,6 +467,12 @@ final class LegadoJavaScriptEngine {
         let sourceKey = context.source.sourceURL
         let bookKey = context.book["bookUrl"] ?? context.book["origin"] ?? ""
         let store = BookSourceVariableStore.shared
+        let stored = bookKey.isEmpty
+            ? store.all(for: sourceKey)
+            : store.allBookVariables(for: sourceKey, bookKey: bookKey)
+        for (key, value) in stored where context.book[key] == nil {
+            bookObject?.setObject(value, forKeyedSubscript: key as NSString)
+        }
         let getVariable: @convention(block) (String) -> String = { key in
             store.bookVariable(key, for: sourceKey, bookKey: bookKey) ?? ""
         }
@@ -277,6 +500,7 @@ final class LegadoJavaScriptEngine {
         guard !trimmed.isEmpty else { return nil }
 
         queue.async {
+            autoreleasepool {
             let js = JSContext()!
             var errors: [String] = []
             js.exceptionHandler = { _, exception in
@@ -331,6 +555,7 @@ final class LegadoJavaScriptEngine {
                 Task { @MainActor in errors.forEach { LegadoExecutionLog.shared.append($0) } }
             }
             semaphore.signal()
+            }
         }
         _ = semaphore.wait(timeout: .now() + timeout)
         return output
@@ -910,9 +1135,9 @@ final class LegadoJavaScriptEngine {
         // `java.getString(选择器[, 节点])`：阅读 3.0 允许把节点或 HTML 片段作为第二个参数
         //（分卷目录类书源写 `java.getString("text", voList[index])`），
         // 只支持单参数时这些规则会静默取到空串。
-        let getString: @convention(block) (String, JSValue) -> String = { selector, target in
+        let getString: @convention(block) (String, JSValue) -> String = { [weak js] selector, target in
             let html = (target.isUndefined || target.isNull)
-                ? self.inputProxy(js)
+                ? (js.map { self.inputProxy($0) } ?? "")
                 : (target.toString() ?? "")
             return LegadoJavaScriptEngine.selectorText(selector,
                                                        in: HTMLDocument.parse(html),

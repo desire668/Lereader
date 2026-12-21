@@ -840,7 +840,7 @@ struct LibraryView: View {
 
 }
 
-private struct BookDetailRoute: Identifiable {
+struct BookDetailRoute: Identifiable {
     let id = UUID()
     let bookID: UUID
 }
@@ -849,7 +849,7 @@ private struct BookDetailRoute: Identifiable {
 ///
 /// 不把 SwiftData 模型直接交给 `sheet(item:)`：展示层只保存不可变路由，
 /// 每次展示再用书籍 ID 读取当前记录，防止系统复用上次 Sheet 内容。
-private struct BookDetailSheet: View {
+struct BookDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Query private var matches: [Book]
 

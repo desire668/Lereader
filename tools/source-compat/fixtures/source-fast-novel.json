@@ -1,0 +1,41 @@
+{
+  "bookSourceName": "离线快速验证小说源",
+  "bookSourceUrl": "http://127.0.0.1:0",
+  "bookSourceType": 0,
+  "enabled": true,
+  "exploreUrl": "全部::http://127.0.0.1:0/source-fixture/list",
+  "searchUrl": "/source-fixture/search?key={{key}}&page={{page}}",
+  "ruleExplore": {
+    "bookList": "class.result-list > article.book",
+    "name": "tag.h2@tag.a@text",
+    "author": "class.author@text",
+    "coverUrl": "tag.img@src",
+    "bookUrl": "tag.h2@tag.a@href",
+    "intro": "class.intro@text"
+  },
+  "ruleSearch": {
+    "bookList": "class.result-list > article.book",
+    "name": "tag.h2@tag.a@text",
+    "author": "class.author@text",
+    "coverUrl": "tag.img@src",
+    "bookUrl": "tag.h2@tag.a@href",
+    "intro": "class.intro@text"
+  },
+  "ruleBookInfo": {
+    "name": "class.book-name@text",
+    "author": "class.author@text",
+    "intro": "class.intro@text",
+    "coverUrl": "class.cover@src",
+    "tocUrl": "http://127.0.0.1:0/source-fixture/toc"
+  },
+  "ruleToc": {
+    "chapterList": "class.chapter-list@tag.li",
+    "chapterName": "tag.a@text",
+    "chapterUrl": "tag.a@href",
+    "nextTocUrl": "class.next@href"
+  },
+  "ruleContent": {
+    "content": "id.content@text",
+    "nextContentUrl": "class.next@href"
+  }
+}

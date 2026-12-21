@@ -58,15 +58,28 @@ enum LegadoRuleEngine {
                        context: LegadoRuleContext,
                        text: String? = nil,
                        item: Any? = nil) -> [String] {
+        let started = Date()
         let parsed = splitJSRegexSuffix(rule)
         let segments = splitSourceRule(parsed.rule)
+        let output: [String]
         if segments.contains(where: { if case .js = $0 { return true }; return false }) {
-            let output = evaluatePipeline(segments, in: document, context: context,
-                                          text: text, item: item)
-            return applyRuleRegex(output, pattern: parsed.regex,
-                                  replacement: parsed.replacement)
+            let evaluated = evaluatePipeline(segments, in: document, context: context,
+                                             text: text, item: item)
+            output = applyRuleRegex(evaluated, pattern: parsed.regex,
+                                    replacement: parsed.replacement)
+        } else {
+            output = valuesDirect(rule, in: document, context: context, text: text, item: item)
         }
-        return valuesDirect(rule, in: document, context: context, text: text, item: item)
+        BookSourcePerformanceMonitor.shared.record(
+            stage: .ruleEvaluate,
+            sourceID: context.source.id.uuidString,
+            bookName: context.book["name"] ?? "",
+            chapterName: context.chapter["title"] ?? "",
+            startedAt: started,
+            inputBytes: text?.utf8.count ?? rule.utf8.count,
+            outputBytes: output.reduce(0) { $0 + $1.utf8.count },
+            nodeCount: output.count)
+        return output
     }
 
     private static func valuesDirect(_ rule: String,
@@ -227,14 +240,27 @@ enum LegadoRuleEngine {
     static func values(_ rule: String,
                        in nodes: [HTMLNode],
                        context: LegadoRuleContext) -> [String] {
+        let started = Date()
         let parsed = splitJSRegexSuffix(rule)
         let segments = splitSourceRule(parsed.rule)
+        let output: [String]
         if segments.contains(where: { if case .js = $0 { return true }; return false }) {
-            let output = evaluatePipeline(segments, in: nodes, context: context)
-            return applyRuleRegex(output, pattern: parsed.regex,
-                                  replacement: parsed.replacement)
+            let evaluated = evaluatePipeline(segments, in: nodes, context: context)
+            output = applyRuleRegex(evaluated, pattern: parsed.regex,
+                                    replacement: parsed.replacement)
+        } else {
+            output = valuesDirect(rule, in: nodes, context: context)
         }
-        return valuesDirect(rule, in: nodes, context: context)
+        BookSourcePerformanceMonitor.shared.record(
+            stage: .ruleEvaluate,
+            sourceID: context.source.id.uuidString,
+            bookName: context.book["name"] ?? "",
+            chapterName: context.chapter["title"] ?? "",
+            startedAt: started,
+            inputBytes: rule.utf8.count,
+            outputBytes: output.reduce(0) { $0 + $1.utf8.count },
+            nodeCount: nodes.count)
+        return output
     }
 
     static func value(_ rule: String,
@@ -1091,6 +1117,19 @@ enum LegadoRuleEngine {
                 }
                 return ""
             }
+        }
+        if expression.hasPrefix("book.") || expression.hasPrefix("chapter.") {
+            let parts = expression.split(separator: ".", maxSplits: 1)
+            guard parts.count == 2 else { return "" }
+            let key = String(parts[1])
+            if parts[0] == "book" {
+                if let value = context.book[key], !value.isEmpty { return value }
+                return BookSourceVariableStore.shared.scopedVariable(
+                    key,
+                    for: context.source.sourceURL,
+                    bookKey: context.bookScopeKey) ?? ""
+            }
+            return context.chapter[key] ?? ""
         }
         if expression.hasPrefix("java.") || expression.hasPrefix("(") {
             return evaluateTemplateExpression(expression, context: context, joined: joined)

@@ -1,0 +1,34 @@
+{
+  "bookSourceName": "离线快速验证漫画源",
+  "bookSourceUrl": "http://127.0.0.1:0/comic",
+  "bookSourceType": 2,
+  "enabled": true,
+  "exploreUrl": "全部::http://127.0.0.1:0/source-fixture/list",
+  "searchUrl": "/source-fixture/search?key={{key}}&page={{page}}",
+  "ruleExplore": {
+    "bookList": "class.result-list > article.book",
+    "name": "tag.h2@tag.a@text",
+    "author": "class.author@text",
+    "bookUrl": "tag.h2@tag.a@href"
+  },
+  "ruleSearch": {
+    "bookList": "class.result-list > article.book",
+    "name": "tag.h2@tag.a@text",
+    "author": "class.author@text",
+    "bookUrl": "tag.h2@tag.a@href"
+  },
+  "ruleBookInfo": {
+    "name": "class.book-name@text",
+    "author": "class.author@text",
+    "tocUrl": "http://127.0.0.1:0/source-fixture/comic-toc"
+  },
+  "ruleToc": {
+    "chapterList": "class.chapter-list@tag.li",
+    "chapterName": "tag.a@text",
+    "chapterUrl": "tag.a@href",
+    "nextTocUrl": "class.next@href"
+  },
+  "ruleContent": {
+    "content": "id.pics@html"
+  }
+}

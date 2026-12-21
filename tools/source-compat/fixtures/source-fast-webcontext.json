@@ -1,0 +1,26 @@
+{
+  "bookSourceName": "离线快速验证网页上下文源",
+  "bookSourceUrl": "http://127.0.0.1:0/webcontext",
+  "bookSourceType": 0,
+  "enabled": true,
+  "searchUrl": "/source-fixture/search?key={{key}}&page={{page}}",
+  "ruleSearch": {
+    "bookList": "class.result-list > article.book",
+    "name": "tag.h2@tag.a@text",
+    "author": "class.author@text",
+    "bookUrl": "tag.h2@tag.a@href"
+  },
+  "ruleBookInfo": {
+    "name": "class.book-name@text",
+    "author": "class.author@text",
+    "tocUrl": "http://127.0.0.1:0/source-fixture/toc"
+  },
+  "ruleToc": {
+    "chapterList": "class.chapter-list@tag.li",
+    "chapterName": "tag.a@text",
+    "chapterUrl": "tag.a@href"
+  },
+  "ruleContent": {
+    "content": "@webjs:document.querySelector('#content').innerText"
+  }
+}

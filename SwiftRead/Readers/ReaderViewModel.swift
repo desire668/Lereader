@@ -334,6 +334,9 @@ final class ReaderViewModel: ObservableObject {
         preserveStoredChapterKey = false
         searchHighlight = nil
         isLoading = true
+        // 换源后正文整体变了：递增内容版本，驱动分页视图与滚动视图重建，
+        // 否则版本串不变，页面宿主会继续显示旧书源的内容。
+        contentRevision &+= 1
 
         do {
             let document = try await BookDocumentFactory.makeDocument(for: book)
@@ -408,10 +411,14 @@ final class ReaderViewModel: ObservableObject {
         return CGSize(width: width, height: height)
     }
 
-    /// 分页缓存键：排版参数 + 屏幕尺寸 + 净化规则 + 索引版本。
+    /// 分页缓存键：排版参数 + 屏幕尺寸 + 净化规则 + 索引版本 + 远程来源。
     /// 任何一项变化都会命中新的缓存文件，不会把旧分页套用到新字体上。
+    ///
+    /// 远程来源必须进键：换源后 `book.id` 不变、排版参数也可能完全相同，
+    /// 但正文已换成新书源，旧书源的分页范围绝不能套到新正文上。
     private var layoutCacheSignature: String {
-        [
+        let sourceKey = book.remoteLink.map { "\($0.sourceURL)|\($0.bookURL)" } ?? "local"
+        return [
             settings.layoutSignature,
             "\(Int(pageSize.width))x\(Int(pageSize.height))",
             purificationVersion,
@@ -419,7 +426,8 @@ final class ReaderViewModel: ObservableObject {
             "idx\(TXTIndexer.indexVersion)",
             // 正文构建修订：远程章节标题去重会缩短正文，落盘分页范围
             // 只按长度校验、长度变短仍会通过，必须随内容规则整体失效。
-            "ct1"
+            "ct1",
+            sourceKey
         ].joined(separator: "|")
     }
 
@@ -539,6 +547,19 @@ final class ReaderViewModel: ObservableObject {
                 let content = try await document.content(of: index,
                                                          includeChapterTitle: self.settings.showChapterTitle)
                 self.contents[index] = content
+                let layoutPerformance = BookSourcePerformanceMonitor.shared.begin(
+                    stage: .textLayout,
+                    sourceID: self.book.remoteLink?.sourceURL ?? self.book.id.uuidString,
+                    bookName: self.book.title,
+                    chapterName: self.chapters[index].title,
+                    inputBytes: content.attributed.length)
+                defer {
+                    let pageCount = self.pageRanges[index]?.count ?? 0
+                    BookSourcePerformanceMonitor.shared.end(
+                        layoutPerformance,
+                        outputBytes: pageCount * MemoryLayout<NSRange>.size,
+                        nodeCount: pageCount)
+                }
                 let styled = TypographyRenderer(settings: self.settings,
                                                 contentWidth: self.pageSize.width,
                                                 contentHeight: self.pageSize.height).styled(content.attributed)
@@ -910,6 +931,19 @@ final class ReaderViewModel: ObservableObject {
             // 请求期间用户已经跳章：只让文档缓存拿到新正文，不改动当前阅读页。
             guard currentChapter == chapter else { return }
 
+            let layoutPerformance = BookSourcePerformanceMonitor.shared.begin(
+                stage: .textLayout,
+                sourceID: book.remoteLink?.sourceURL ?? book.id.uuidString,
+                bookName: book.title,
+                chapterName: chapters[chapter].title,
+                inputBytes: content.attributed.length)
+            defer {
+                let pageCount = pageRanges[chapter]?.count ?? 0
+                BookSourcePerformanceMonitor.shared.end(
+                    layoutPerformance,
+                    outputBytes: pageCount * MemoryLayout<NSRange>.size,
+                    nodeCount: pageCount)
+            }
             let styled = TypographyRenderer(settings: settings,
                                             contentWidth: pageSize.width,
                                             contentHeight: pageSize.height).styled(content.attributed)
@@ -1050,11 +1084,21 @@ final class ReaderViewModel: ObservableObject {
                 if cached {
                     self.cachedChapterIndexes.insert(index)
                 } else {
-                    let task = Task { [weak self] in
+                    let preloadStarted = Date()
+                    let task = Task {
                         _ = await document.preloadChapter(index)
                     }
                     self.preloadTasks[index] = task
                     await task.value
+                    let loaded = await document.hasChapterCache(index)
+                    BookSourcePerformanceMonitor.shared.record(
+                        stage: .chapterPreload,
+                        sourceID: self.book.remoteLink?.sourceURL ?? self.book.id.uuidString,
+                        bookName: self.book.title,
+                        chapterName: self.chapters[index].title,
+                        startedAt: preloadStarted,
+                        outputBytes: loaded ? 1 : 0,
+                        nodeCount: 1)
                     self.preloadTasks[index] = nil
                     guard generation == self.preloadGeneration else { return }
                     self.cachedChapterIndexes.insert(index)
@@ -1097,6 +1141,7 @@ final class ReaderViewModel: ObservableObject {
                                                       title: title,
                                                       text: preview,
                                                       includeChapterTitle: self?.settings.showChapterTitle ?? true)
+            let layoutStarted = Date()
             let styled = TypographyRenderer(settings: settings,
                                             contentWidth: pageSize.width,
                                             contentHeight: pageSize.height).styled(content.attributed)
@@ -1104,6 +1149,15 @@ final class ReaderViewModel: ObservableObject {
             let ranges = Paginator.pageRanges(for: styled,
                                               pageSize: pageSize,
                                               firstPageTopInset: inset)
+            BookSourcePerformanceMonitor.shared.record(
+                stage: .textLayout,
+                sourceID: self?.book.remoteLink?.sourceURL ?? self?.book.id.uuidString ?? "",
+                bookName: self?.book.title ?? "",
+                chapterName: title,
+                startedAt: layoutStarted,
+                inputBytes: content.attributed.length,
+                outputBytes: ranges.count * MemoryLayout<NSRange>.size,
+                nodeCount: ranges.count)
             guard !ranges.isEmpty else { return }
             _ = ChapterLayoutStore.save(bookID: self?.book.id ?? UUID(),
                                         signature: signature,

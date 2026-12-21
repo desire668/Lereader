@@ -602,7 +602,7 @@ final class BookSourceService {
             throw error
         }
         var detailText = response.text
-        var document = HTMLDocument.parse(detailText)
+        var document = parseDocument(detailText, source: source, bookName: book.name)
         let detailBase = resolutionBase(for: response, source: source)
         let context = LegadoRuleContext(source: source, baseURL: detailBase,
                                         book: ["name": book.name, "author": book.author,
@@ -729,10 +729,13 @@ final class BookSourceService {
         }
 
         if !includeCatalog {
-            return RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
-                                    coverURL: resolve(coverRaw, base: detailBase),
-                                    lastChapter: lastChapter,
-                                    chapters: [])
+            let modelStarted = Date()
+            let detail = RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
+                                          coverURL: resolve(coverRaw, base: detailBase),
+                                          lastChapter: lastChapter,
+                                          chapters: [])
+            recordDetailModel(detail, source: source, book: book, startedAt: modelStarted)
+            return detail
         }
 
         // 目录可能在本页，也可能在单独一页（ruleBookInfo.tocUrl 给出跳转地址）。
@@ -771,10 +774,19 @@ final class BookSourceService {
                                                               referer: spec.url,
                                                               timeout: BookSourceRuntime.shared.catalogTimeout,
                                                               context: tocContext)
-                        tocDocument = HTMLDocument.parse(tocResponse.text)
-                        tocBase = tocResponse.finalURL
-                        tocJSON = Self.jsonValue(from: tocResponse.text)
-                        tocText = tocResponse.text
+                        var accepted = tocResponse
+                        if !Self.isUsableTOCPage(tocResponse.text) {
+                            accepted = try await retryEmptyTOCPage(
+                                spec: tocSpec,
+                                source: source,
+                                referer: spec.url,
+                                context: tocContext,
+                                previous: tocResponse)
+                        }
+                        tocDocument = parseDocument(accepted.text, source: source, bookName: book.name)
+                        tocBase = accepted.finalURL
+                        tocJSON = Self.jsonValue(from: accepted.text)
+                        tocText = accepted.text
                         tocInitialSpec = tocSpec
                     } catch {
                         // 目录页失败时退回本页解析，避免整条详情链断掉；
@@ -800,6 +812,7 @@ final class BookSourceService {
         // 因此先按页序解析、抓完所有页后统一 reverse 一次。
         let descendingTOC = tocListRule.hasPrefix("-")
 
+        let tocParseStarted = Date()
         var parsed = try await parseChaptersUsingRules(document: tocDocument,
                                                        json: tocJSON,
                                                        base: tocBase,
@@ -838,9 +851,18 @@ final class BookSourceService {
                         referer: tocBase.absoluteString,
                         timeout: BookSourceRuntime.shared.catalogTimeout,
                         context: catalogContext)
-                    let catalogDocument = HTMLDocument.parse(catalogResponse.text)
-                    let catalogBase = catalogResponse.finalURL
-                    let catalogJSON = Self.jsonValue(from: catalogResponse.text)
+                    var accepted = catalogResponse
+                    if !Self.isUsableTOCPage(catalogResponse.text) {
+                        accepted = try await retryEmptyTOCPage(
+                            spec: entrySpec,
+                            source: source,
+                            referer: tocBase.absoluteString,
+                            context: catalogContext,
+                            previous: catalogResponse)
+                    }
+                    let catalogDocument = parseDocument(accepted.text, source: source, bookName: book.name)
+                    let catalogBase = accepted.finalURL
+                    let catalogJSON = Self.jsonValue(from: accepted.text)
                     let catalogParsed = try await parseChapters(
                         document: catalogDocument,
                         json: catalogJSON,
@@ -848,13 +870,13 @@ final class BookSourceService {
                         source: source,
                         book: book,
                         applyOrder: !descendingTOC,
-                        responseText: catalogResponse.text,
+                        responseText: accepted.text,
                         tocRule: tocRule)
                     if catalogParsed.chapters.count > parsed.chapters.count {
                         tocDocument = catalogDocument
                         tocBase = catalogBase
                         tocJSON = catalogJSON
-                        tocText = catalogResponse.text
+                        tocText = accepted.text
                         tocInitialSpec = entrySpec
                         parsed = catalogParsed
                         tocIssue = nil
@@ -873,6 +895,14 @@ final class BookSourceService {
         if chapters.isEmpty, let issue = parsed.issue {
             tocIssue = issue
         }
+        BookSourcePerformanceMonitor.shared.record(
+            stage: .tocParse,
+            sourceID: source.id.uuidString,
+            bookName: book.name,
+            startedAt: tocParseStarted,
+            inputBytes: (tocText ?? detailText).utf8.count,
+            outputBytes: chapters.reduce(0) { $0 + $1.name.utf8.count + $1.url.utf8.count },
+            nodeCount: chapters.count)
 
         // 多页目录：规则形态可能是地址、地址数组、对象数组、JSON 路径或 JS，
         // 统一交给 `paginateTableOfContents`（队列 + 已访问去重 + 终止原因记录）。
@@ -894,7 +924,15 @@ final class BookSourceService {
             pagination = outcome.report
         }
         // 倒序目录在「全部页合并完之后」一次性倒转，保证跨页顺序正确。
+        let mergeStarted = Date()
         chapters = TocMerger.finalOrder(chapters, descending: descendingTOC)
+        BookSourcePerformanceMonitor.shared.record(
+            stage: .tocMerge,
+            sourceID: source.id.uuidString,
+            bookName: book.name,
+            startedAt: mergeStarted,
+            outputBytes: chapters.reduce(0) { $0 + $1.name.utf8.count + $1.url.utf8.count },
+            nodeCount: chapters.count)
 
         let tocLatency = healthLatency(since: tocStarted)
         if !chapters.isEmpty {
@@ -933,13 +971,36 @@ final class BookSourceService {
             }
         }
 
-        return RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
-                                coverURL: resolve(coverRaw, base: detailBase),
-                                lastChapter: lastChapter,
-                                chapters: chapters,
-                                tocIssue: chapters.isEmpty ? tocIssue : nil,
-                                tocFailure: chapters.isEmpty ? tocFailure : nil,
-                                tocPagination: pagination)
+        let modelStarted = Date()
+        let detail = RemoteBookDetail(name: name, author: author, kind: kind, intro: intro,
+                                      coverURL: resolve(coverRaw, base: detailBase),
+                                      lastChapter: lastChapter,
+                                      chapters: chapters,
+                                      tocIssue: chapters.isEmpty ? tocIssue : nil,
+                                      tocFailure: chapters.isEmpty ? tocFailure : nil,
+                                      tocPagination: pagination)
+        BookSourcePerformanceMonitor.shared.record(
+            stage: .detailModel,
+            sourceID: source.id.uuidString,
+            bookName: book.name,
+            startedAt: modelStarted,
+            outputBytes: [name, author, kind, intro, lastChapter].reduce(0) { $0 + $1.utf8.count }
+                + chapters.reduce(0) { $0 + $1.name.utf8.count + $1.url.utf8.count },
+            nodeCount: chapters.count)
+        return detail
+    }
+
+    private func recordDetailModel(_ detail: RemoteBookDetail,
+                                   source: BookSource,
+                                   book: RemoteBook,
+                                   startedAt: Date) {
+        BookSourcePerformanceMonitor.shared.record(
+            stage: .detailModel,
+            sourceID: source.id.uuidString,
+            bookName: book.name,
+            startedAt: startedAt,
+            outputBytes: [detail.name, detail.author, detail.kind, detail.intro, detail.lastChapter]
+                .reduce(0) { $0 + $1.utf8.count })
     }
 
     func chapters(for book: RemoteBook, source: BookSource) async throws -> [RemoteChapter] {
@@ -1512,12 +1573,20 @@ final class BookSourceService {
                 return [value]
             }
             guard !items.isEmpty else { return ([], .emptyList) }
+            let batchedNames = batchedJSONFieldValues(nameRule, items: items, context: context)
+            let batchedURLs = batchedJSONFieldValues(urlRule, items: items, context: context)
+            let batchedVolumes = volumeRule.isEmpty
+                ? nil
+                : batchedJSONFieldValues(volumeRule, items: items, context: context)
             var chapters: [RemoteChapter] = []
-            for item in items {
+            for (index, item) in items.enumerated() {
                 if let chapter = makeChapter(fromJSON: item, nameRule: nameRule, urlRule: urlRule,
                                              context: context, base: base,
                                              fallbackURL: book.bookURL,
-                                             volumeRule: volumeRule) {
+                                             volumeRule: volumeRule,
+                                             precomputedName: batchedNames?[index],
+                                             precomputedURL: batchedURLs?[index],
+                                             precomputedVolume: batchedVolumes?[index]) {
                     chapters.append(chapter)
                 }
             }
@@ -1721,18 +1790,21 @@ final class BookSourceService {
                      context: LegadoRuleContext,
                      base: URL,
                      fallbackURL: String = "",
-                     volumeRule: String? = nil) -> RemoteChapter? {
-        let name = jsonFieldValue(nameRule, item: item, context: context)
+                     volumeRule: String? = nil,
+                     precomputedName: String? = nil,
+                     precomputedURL: String? = nil,
+                     precomputedVolume: String? = nil) -> RemoteChapter? {
+        let name = (precomputedName ?? jsonFieldValue(nameRule, item: item, context: context))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
-        var rawURL = jsonFieldValue(urlRule, item: item, context: context)
+        var rawURL = (precomputedURL ?? jsonFieldValue(urlRule, item: item, context: context))
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 卷标题（分卷目录里的「第一卷：xxx」）不是章节：书源用 isVolume 标记，
         // 这类条目没有自己的正文地址。必须整条跳过，不能回退成书页地址——
         // 否则阅读页会拿详情页去套正文规则，显示「没有获取到内容」。
         if let volumeRule, !volumeRule.isEmpty,
-           isTruthy(jsonFieldValue(volumeRule, item: item, context: context)) {
+           isTruthy(precomputedVolume ?? jsonFieldValue(volumeRule, item: item, context: context)) {
             return nil
         }
         if rawURL.isEmpty, isVolumeLikeItem(item, name: name) { return nil }
@@ -1992,6 +2064,47 @@ final class BookSourceService {
         }
     }
 
+    /// 目录响应是否「可解析」：空串、纯空白、空壳脚本页都视为无效。
+    ///
+    /// 这类响应 HTTP 状态正常，网络层不会重试，但业务层一定拿不到章节。
+    static func isUsableTOCPage(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") { return true }
+        guard trimmed.contains("<") else { return false }
+        let document = HTMLDocument.parse(trimmed)
+        // 空壳页常见形态是只有 script/style，解析后「有节点」但没有任何可读内容。
+        if !document.select("a").isEmpty { return true }
+        return !document.root.jsoupText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 独立目录页返回空壳时做一次有界重试。
+    ///
+    /// 只用于 `tocUrl` / 语义目录入口这类「明确是目录页」的请求；
+    /// 详情页本身不重试，避免正常详情页（正文在别处）被重复请求。
+    func retryEmptyTOCPage(spec: LegadoRequestSpec,
+                           source: BookSource,
+                           referer: String?,
+                           context: LegadoRuleContext,
+                           previous: BookSourceResponse) async throws -> BookSourceResponse {
+        guard TocPaginationLimits.emptyPageRetries > 0 else { return previous }
+        var last = previous
+        for _ in 0..<TocPaginationLimits.emptyPageRetries {
+            try Task.checkCancellation()
+            guard let retried = try? await fetchPage(
+                spec: spec,
+                source: source,
+                referer: referer,
+                timeout: BookSourceRuntime.shared.catalogTimeout,
+                context: context) else {
+                continue
+            }
+            last = retried
+            if Self.isUsableTOCPage(retried.text) { return retried }
+        }
+        return last
+    }
+
     private static func isCancellationError(_ error: Error) -> Bool {
         if error is CancellationError { return true }
         if let network = error as? BookSourceNetworkError,
@@ -2155,7 +2268,8 @@ final class BookSourceService {
                                            referer: book.bookURL.isEmpty ? source.sourceURL : book.bookURL,
                                            timeout: BookSourceRuntime.shared.contentTimeout,
                                            context: contentContext)
-        let document = HTMLDocument.parse(response.text)
+        let document = parseDocument(response.text, source: source,
+                                     bookName: book.name, chapterName: chapter.name)
         var context = LegadoRuleContext(source: source, baseURL: response.finalURL,
                                         book: ["name": book.name, "author": book.author,
                                                "bookUrl": book.bookURL, "origin": book.bookURL],
@@ -2166,6 +2280,7 @@ final class BookSourceService {
 
         // 正文响应也可能是 JSON（松鹤阅读的章节接口），模板 `{{$.data...}}` 需要对象根。
         let contentJSON = Self.jsonValue(from: response.text)
+        let extractStarted = Date()
         var text = extractContentText(contentRule, document: document, rawText: response.text,
                                       json: contentJSON, context: context)
         // 声明规则没命中（站点改版 / 容器 ID 拼写变化）时，按页面结构找一次正文容器。
@@ -2174,6 +2289,15 @@ final class BookSourceService {
            let fallback = LegadoContentFallback.text(in: document) {
             text = fallback
         }
+        BookSourcePerformanceMonitor.shared.record(
+            stage: .contentExtract,
+            sourceID: source.id.uuidString,
+            bookName: book.name,
+            chapterName: chapter.name,
+            startedAt: extractStarted,
+            inputBytes: response.text.utf8.count,
+            outputBytes: text.utf8.count,
+            nodeCount: document.root.nodeCount)
         // 有些站点在「限流 / 需登录 / 正在补章」时仍返回 200，并把提示文案塞进正文字段
         //（墨阁阅读的 `$.text` 就是这样）。这类文案不是正文：必须在落缓存前拦掉，
         // 否则用户看到的是「阅读速度过快」而不是小说内容，且会被当成正常正文缓存下来。
@@ -2226,14 +2350,27 @@ final class BookSourceService {
                 } catch {
                     continue
                 }
-                let nextDocument = HTMLDocument.parse(nextResponse.text)
+                let nextDocument = parseDocument(nextResponse.text,
+                                                 source: source,
+                                                 bookName: book.name,
+                                                 chapterName: chapter.name)
                 context.baseURL = nextResponse.finalURL
                 context.page = pages + 2
+                let extraStarted = Date()
                 let extra = extractContentText(contentRule, document: nextDocument,
                                                rawText: nextResponse.text,
                                                json: Self.jsonValue(from: nextResponse.text),
                                                context: context)
                 if extra.isEmpty { continue }
+                BookSourcePerformanceMonitor.shared.record(
+                    stage: .contentExtract,
+                    sourceID: source.id.uuidString,
+                    bookName: book.name,
+                    chapterName: chapter.name,
+                    startedAt: extraStarted,
+                    inputBytes: nextResponse.text.utf8.count,
+                    outputBytes: extra.utf8.count,
+                    nodeCount: nextDocument.root.nodeCount)
                 text += "\n" + extra
                 document = nextDocument
                 baseURL = nextResponse.finalURL
@@ -2257,8 +2394,20 @@ final class BookSourceService {
             let value = LegadoRuleEngine.value(titleRule, in: document, context: context)
             if !value.isEmpty { title = value }
         }
+        let cleanStarted = Date()
+        let cleanInputBytes = text.utf8.count
         text = Self.applyReplaceRegex(text, rule: rule["replaceRegex"], context: context)
-        return RemoteChapterContent(title: title, text: normalizeContent(text))
+        let normalized = normalizeContent(text)
+        BookSourcePerformanceMonitor.shared.record(
+            stage: .contentClean,
+            sourceID: source.id.uuidString,
+            bookName: book.name,
+            chapterName: title,
+            startedAt: cleanStarted,
+            inputBytes: cleanInputBytes,
+            outputBytes: normalized.utf8.count,
+            nodeCount: normalized.split(separator: "\n").count)
+        return RemoteChapterContent(title: title, text: normalized)
     }
 
     // MARK: - 网页上下文正文（@webjs）
@@ -2485,21 +2634,23 @@ final class BookSourceService {
         return output
     }
 
-    private func extractContentText(_ rule: String,
-                                    document: HTMLDocument,
-                                    rawText: String,
-                                    json: Any?,
-                                    context: LegadoRuleContext) -> String {
+    func extractContentText(_ rule: String,
+                            document: HTMLDocument,
+                            rawText: String,
+                            json: Any?,
+                            context: LegadoRuleContext) -> String {
         // 正文规则常常命中多个段落（`.content p@html`），阅读 3.0 会把整组结果拼成一段；
         // 只取第一条会让 118 段的章节只剩一句，长度与质量检测都会误判。
         // `$` 开头的正文规则（含 `$..field` 递归下降）直接在响应 JSON 上求值，
         // 简易 token 解析不支持 `..`，必须走完整 JSONPath 实现。
+        let trimmedRule = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasRulePipeline = LegadoRuleEngine.splitSourceRule(trimmedRule).count > 1
         let values: [String]
-        if rule.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("$"), let json {
+        if trimmedRule.hasPrefix("$"), !hasRulePipeline, let json {
             values = LegadoJSONPath.stringValues(rule, in: json)
         } else {
-            let trimmedRule = rule.trimmingCharacters(in: .whitespacesAndNewlines)
             let needsRawResponse = LegadoRuleEngine.jsBody(trimmedRule) != nil
+                || hasRulePipeline
                 || trimmedRule.lowercased().hasPrefix("@json:")
             values = LegadoRuleEngine.values(rule, in: document, context: context,
                                              text: needsRawResponse ? rawText : nil,
@@ -2614,16 +2765,29 @@ final class BookSourceService {
                 if let array = value as? [Any] { return array }
                 return [value]
             }
-            let books = items.compactMap { item -> RemoteBook? in
-                makeBook(fromJSON: item, rule: rule, context: context, source: source,
-                         base: base)
+            let batchedKeys = ["name", "author", "kind", "intro", "coverUrl", "bookUrl", "lastChapter"]
+            var batched: [String: [String]] = [:]
+            for key in batchedKeys {
+                guard let fieldRule = rule[key], !fieldRule.isEmpty,
+                      let values = batchedJSONFieldValues(fieldRule, items: items, context: context) else {
+                    continue
+                }
+                batched[key] = values
+            }
+            let books = items.enumerated().compactMap { index, item -> RemoteBook? in
+                var precomputed: [String: String] = [:]
+                for key in batchedKeys {
+                    if let value = batched[key]?[index] { precomputed[key] = value }
+                }
+                return makeBook(fromJSON: item, rule: rule, context: context, source: source,
+                                base: base, precomputed: precomputed)
             }
             if !books.isEmpty { return books }
         }
 
         // 2) JS 列表流水线：`选择器\n<js>...</js>` / `<js>...</js>选择器` / `@js:`。
         //    先按分段执行，再把脚本产出的 HTML / JSON 片段交给统一建书流程。
-        let document = HTMLDocument.parse(response.text)
+        let document = parseDocument(response.text, source: source)
         if let pipeline = evaluateListRulePipeline(bookListRule,
                                                    document: document,
                                                    context: context,
@@ -2713,8 +2877,10 @@ final class BookSourceService {
                           rule: [String: String],
                           context: LegadoRuleContext,
                           source: BookSource,
-                          base: URL) -> RemoteBook? {
+                          base: URL,
+                          precomputed: [String: String]? = nil) -> RemoteBook? {
         func value(_ key: String) -> String {
+            if let precomputed, let value = precomputed[key] { return value }
             guard let ruleText = rule[key], !ruleText.isEmpty else { return "" }
             return jsonFieldValue(ruleText, item: item, context: context)
         }
@@ -2749,6 +2915,49 @@ final class BookSourceService {
     }
 
     /// JSON 书籍对象上的字段求值：兼容 `$.name`、`name` 与 `@js:` 三种写法。
+    ///
+    /// 批量入口只接管可由同一段 JS 逐项求值的简单规则；模板、变量读写、正则后缀
+    /// 仍走原来的单项链路，避免改变规则语义。
+    private func batchedJSONFieldValues(_ rule: String,
+                                        items: [Any],
+                                        context: LegadoRuleContext) -> [String]? {
+        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !items.isEmpty,
+              !trimmed.contains("{{"), !trimmed.contains("@put:"), !trimmed.contains("@get:"),
+              !trimmed.contains("##") else {
+            return nil
+        }
+        let segments = LegadoRuleEngine.splitSourceRule(trimmed)
+        let inputs: [(result: String, object: Any?)]
+        let code: String
+        switch segments.count {
+        case 1:
+            guard case .js(let js) = segments[0] else { return nil }
+            code = js
+            inputs = items.map { item in
+                (LegadoJSONPath.stringify(item) ?? "", item)
+            }
+        case 2:
+            guard case .rule(let selector) = segments[0],
+                  case .js(let js) = segments[1] else {
+                return nil
+            }
+            code = js
+            inputs = items.map { item in
+                let value = evaluateJSONFieldRule(selector, item: item, context: context)
+                return (value, nil)
+            }
+        default:
+            return nil
+        }
+
+        let outputs = LegadoJavaScriptEngine.shared.evaluateBatch(code,
+                                                                  inputs: inputs,
+                                                                  context: context)
+        guard outputs.contains(where: { !$0.isEmpty }) else { return nil }
+        return outputs.map { ($0.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
     private func jsonFieldValue(_ rule: String, item: Any, context: LegadoRuleContext) -> String {
         var trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
         // `@get:{key}`：整规则为变量取值（优质粉鲍等短剧集书源的章节名写法）。
@@ -2832,6 +3041,24 @@ final class BookSourceService {
     }
 
     // MARK: - 通用：网络
+
+    private func parseDocument(_ text: String,
+                               source: BookSource,
+                               bookName: String = "",
+                               chapterName: String = "") -> HTMLDocument {
+        let started = Date()
+        let document = HTMLDocument.parse(text)
+        BookSourcePerformanceMonitor.shared.record(
+            stage: .domBuild,
+            sourceID: source.id.uuidString,
+            bookName: bookName,
+            chapterName: chapterName,
+            startedAt: started,
+            inputBytes: text.utf8.count,
+            outputBytes: text.utf8.count,
+            nodeCount: document.root.nodeCount)
+        return document
+    }
 
     func resolvedRuleConfiguration(family: String,
                                    source: BookSource,
@@ -2962,6 +3189,21 @@ final class BookSourceService {
         let canRender = spec.method.uppercased() == "GET"
             && spec.body == nil
             && (spec.type?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let fetchStarted = Date()
+        let inputBytes = spec.body?.utf8.count ?? 0
+        let sourceID = source.id.uuidString
+        let bookName = headerContext.book["name"] ?? ""
+        let chapterName = headerContext.chapter["title"] ?? ""
+        func recordFetch(_ response: BookSourceResponse) {
+            BookSourcePerformanceMonitor.shared.record(
+                stage: .sourceRequest, sourceID: sourceID, bookName: bookName,
+                chapterName: chapterName, startedAt: fetchStarted,
+                inputBytes: inputBytes, outputBytes: response.data.count)
+            BookSourcePerformanceMonitor.shared.record(
+                stage: .htmlFetch, sourceID: sourceID, bookName: bookName,
+                chapterName: chapterName, startedAt: fetchStarted,
+                inputBytes: inputBytes, outputBytes: response.text.utf8.count)
+        }
 
         if spec.webView == true, canRender {
             do {
@@ -2972,6 +3214,7 @@ final class BookSourceService {
                                                            timeout: timeout)
                 let response = applyBodyJs(spec.bodyJs, to: rendered,
                                            source: source, context: context)
+                recordFetch(response)
                 return recordResponseInference(response,
                                                spec: spec,
                                                source: source,
@@ -3021,6 +3264,7 @@ final class BookSourceService {
                                                                timeout: timeout)
                     let renderedResponse = applyBodyJs(spec.bodyJs, to: rendered,
                                                        source: source, context: context)
+                    recordFetch(renderedResponse)
                     return recordResponseInference(renderedResponse,
                                                    spec: spec,
                                                    source: source,
@@ -3037,6 +3281,7 @@ final class BookSourceService {
             }
             let processed = applyBodyJs(spec.bodyJs, to: response,
                                         source: source, context: context)
+            recordFetch(processed)
             return recordResponseInference(processed,
                                            spec: spec,
                                            source: source,
@@ -3051,6 +3296,7 @@ final class BookSourceService {
                                                                timeout: timeout)
                     let renderedResponse = applyBodyJs(spec.bodyJs, to: rendered,
                                                        source: source, context: context)
+                    recordFetch(renderedResponse)
                     return recordResponseInference(renderedResponse,
                                                    spec: spec,
                                                    source: source,
@@ -3062,6 +3308,10 @@ final class BookSourceService {
                     throw error
                 }
             }
+            BookSourcePerformanceMonitor.shared.record(
+                stage: .sourceRequest, sourceID: sourceID, bookName: bookName,
+                chapterName: chapterName, startedAt: fetchStarted,
+                inputBytes: inputBytes, error: error)
             throw error
         }
     }

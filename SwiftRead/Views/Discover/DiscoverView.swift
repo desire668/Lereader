@@ -111,17 +111,25 @@ struct DiscoverView: View {
     // MARK: - 列表
 
     private var sourceList: some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(visibleSources) { source in
+        List {
+            ForEach(visibleSources) { source in
+                VStack(spacing: 0) {
                     sourceRow(source)
                     Divider()
                         .opacity(0.45)
                         .padding(.leading, 60)
                 }
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    sourceSwipeActions(source)
+                }
             }
-            .padding(.bottom, 96)
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.bottom, 96, for: .scrollContent)
         .scrollDismissesKeyboard(.immediately)
     }
 
@@ -169,7 +177,7 @@ struct DiscoverView: View {
         .contextMenu { sourceContextMenu(source) }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
-        .accessibilityHint("轻点浏览该书源的分类，长按更多操作")
+        .accessibilityHint("轻点浏览该书源的分类，长按或左滑更多操作")
     }
 
     private func initial(of name: String) -> String {
@@ -189,13 +197,13 @@ struct DiscoverView: View {
     private func sourceContextMenu(_ source: BookSource) -> some View {
         let pinned = DiscoverSourceCatalog.isPinned(source, pinnedKeys: pinnedKeys)
         Button {
-            togglePin(source)
+            pinAction(source)
         } label: {
             Label(pinned ? "取消置顶" : "置顶",
                   systemImage: pinned ? "pin.slash" : "pin")
         }
         Button {
-            searchSource = source
+            searchAction(source)
         } label: {
             Label("使用此源搜索", systemImage: "magnifyingglass")
         }
@@ -205,11 +213,50 @@ struct DiscoverView: View {
             Label("打开源网址", systemImage: "globe")
         }
         Button {
-            // 真实落盘禁用：书源管理页同步显示禁用，发现页随即移除，全局搜索不再使用。
-            store.setEnabled(false, for: source.id)
+            disableAction(source)
         } label: {
             Label("禁用", systemImage: "power")
         }
+    }
+
+    /// 左滑动作：置顶 / 使用此源搜索 / 禁用，与长按菜单共用同一套动作。
+    @ViewBuilder
+    private func sourceSwipeActions(_ source: BookSource) -> some View {
+        let pinned = DiscoverSourceCatalog.isPinned(source, pinnedKeys: pinnedKeys)
+        Button {
+            pinAction(source)
+        } label: {
+            Label(pinned ? "取消置顶" : "置顶",
+                  systemImage: pinned ? "pin.slash" : "pin")
+        }
+        .tint(accent)
+        Button {
+            searchAction(source)
+        } label: {
+            Label("搜索", systemImage: "magnifyingglass")
+        }
+        .tint(.blue)
+        Button {
+            disableAction(source)
+        } label: {
+            Label("禁用", systemImage: "power")
+        }
+        .tint(.orange)
+    }
+
+    // MARK: - 书源动作
+
+    private func pinAction(_ source: BookSource) {
+        togglePin(source)
+    }
+
+    private func searchAction(_ source: BookSource) {
+        searchSource = source
+    }
+
+    private func disableAction(_ source: BookSource) {
+        // 真实落盘禁用：书源管理页同步显示禁用，发现页随即移除，全局搜索不再使用。
+        store.setEnabled(false, for: source.id)
     }
 
     // MARK: - 置顶

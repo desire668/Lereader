@@ -26,6 +26,8 @@ struct ReaderContainerView: View {
     @State private var showSettings = false
     @State private var showAnnotations = false
     @State private var showStatistics = false
+    /// 阅读器内的「书籍详情」：复用书架的详情 Sheet。
+    @State private var detailRoute: BookDetailRoute?
     @State private var noteDraft: ReaderNoteDraft?
     @State private var purifyRequest: ReaderPurifyRequest?
     @State private var selectionMenu: ReaderSelectionMenuState?
@@ -187,6 +189,11 @@ struct ReaderContainerView: View {
             .presentationDetents([.medium, .large])
             .presentationBackground(vm.theme.background)
             .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $detailRoute) { route in
+            BookDetailSheet(bookID: route.bookID)
+                .id(route.id)
+                .environmentObject(appSettings)
         }
         .sheet(isPresented: $showSourceSwitch, onDismiss: {
             vm.showChrome = false
@@ -534,7 +541,11 @@ struct ReaderContainerView: View {
                 vm.addBookmark()
             }
             Menu {
-                Button { showAnnotations = true } label: { Label("书签与笔记", systemImage: "text.book.closed") }
+                Button {
+                    detailRoute = BookDetailRoute(bookID: book.id)
+                } label: {
+                    Label("书籍详情", systemImage: "info.circle")
+                }
                 Button { showStatistics = true } label: { Label("阅读统计", systemImage: "chart.bar") }
                 // 只有远程书籍有「来源」可换，本地 TXT / EPUB 不显示这一项。
                 if book.isRemote {

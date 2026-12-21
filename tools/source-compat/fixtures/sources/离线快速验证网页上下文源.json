@@ -1,0 +1,162 @@
+{
+  "kind" : "source-compat-fixture",
+  "privacy" : "仅保存脱敏地址与解析结果；不保存 Cookie、Token、请求头原文或正文全文",
+  "schemaVersion" : 1,
+  "source" : {
+    "capabilities" : {
+      "comicImageRules" : false,
+      "contentKind" : "novel",
+      "contentKindEvidence" : "ruleNovel",
+      "contentPagination" : false,
+      "searchPagination" : true,
+      "tocPagination" : false,
+      "webContextRequired" : true,
+      "webContextStages" : [
+        "ruleContent"
+      ]
+    },
+    "capturedAt" : "2026-12-20T13:45:56Z",
+    "declarationRevision" : "decl-9cd04a2d1f81be98",
+    "exploreKind" : "无",
+    "jsLibBytes" : 0,
+    "kind" : "source-compat-report",
+    "name" : "离线快速验证网页上下文源",
+    "schemaVersion" : 1,
+    "sourceID" : "6BC70040-1D70-4A90-A1E4-FE260DC7DFCD",
+    "sourceKey" : "离线快速验证网页上下文源",
+    "sourceURL" : "http://127.0.0.1:0/webcontext",
+    "stages" : [
+      {
+        "count" : 4,
+        "detail" : "规则组 4/5",
+        "evidence" : {
+          "groups" : "4",
+          "jsLibBytes" : "0"
+        },
+        "key" : "json",
+        "milliseconds" : 0,
+        "required" : true,
+        "status" : "pass",
+        "title" : "JSON 解析"
+      },
+      {
+        "count" : 0,
+        "detail" : "未配置 exploreUrl",
+        "key" : "categories",
+        "milliseconds" : 0,
+        "required" : false,
+        "status" : "skip",
+        "title" : "分类获取"
+      },
+      {
+        "count" : 0,
+        "detail" : "没有可用分类",
+        "key" : "books",
+        "milliseconds" : 0,
+        "required" : false,
+        "status" : "skip",
+        "title" : "书籍列表"
+      },
+      {
+        "count" : 108,
+        "detail" : "http://127.0.0.1:0/source-fixture/cover.jpg · 0KB",
+        "key" : "cover",
+        "milliseconds" : 4,
+        "required" : true,
+        "status" : "pass",
+        "title" : "封面加载"
+      },
+      {
+        "count" : 1,
+        "detail" : "「小说」→ 1 条，首条：离线测试书",
+        "key" : "search",
+        "milliseconds" : 31,
+        "required" : true,
+        "status" : "pass",
+        "title" : "搜索"
+      },
+      {
+        "count" : 1,
+        "detail" : "第 2 页 1 条，新增 1 条",
+        "key" : "searchPagination",
+        "milliseconds" : 4,
+        "required" : true,
+        "status" : "pass",
+        "title" : "搜索分页"
+      },
+      {
+        "count" : 15,
+        "detail" : "书名 离线测试书 · 作者 测试作者 · 简介 15 字",
+        "key" : "detail",
+        "milliseconds" : 7,
+        "required" : true,
+        "status" : "pass",
+        "title" : "详情"
+      },
+      {
+        "count" : 2,
+        "detail" : "2 章，首章：第1章 起点",
+        "key" : "toc",
+        "milliseconds" : 7,
+        "required" : true,
+        "status" : "pass",
+        "title" : "目录"
+      },
+      {
+        "count" : 0,
+        "detail" : "未声明 nextTocUrl",
+        "key" : "tocPagination",
+        "milliseconds" : 0,
+        "required" : false,
+        "status" : "skip",
+        "title" : "目录分页"
+      },
+      {
+        "count" : 0,
+        "detail" : "正文规则是 @webjs:；CLI 无 WKWebView，需模拟器/真机验证",
+        "key" : "content",
+        "milliseconds" : 0,
+        "reason" : "environment",
+        "required" : false,
+        "status" : "skip",
+        "title" : "正文"
+      },
+      {
+        "count" : 0,
+        "detail" : "未声明 nextContentUrl",
+        "key" : "contentPagination",
+        "milliseconds" : 0,
+        "required" : false,
+        "status" : "skip",
+        "title" : "正文分页"
+      },
+      {
+        "count" : 1,
+        "detail" : "规则声明需要网页上下文；CLI 无 WKWebView，需模拟器/真机验证",
+        "evidence" : {
+          "stages" : "ruleContent"
+        },
+        "key" : "webContext",
+        "milliseconds" : 0,
+        "reason" : "environment",
+        "required" : true,
+        "status" : "skip",
+        "title" : "WebContext"
+      },
+      {
+        "count" : 0,
+        "detail" : "未识别到漫画图片规则",
+        "key" : "comic",
+        "milliseconds" : 0,
+        "required" : false,
+        "status" : "skip",
+        "title" : "漫画图片"
+      }
+    ]
+  },
+  "summary" : {
+    "fail" : 0,
+    "pass" : 6,
+    "skip" : 7
+  }
+}
