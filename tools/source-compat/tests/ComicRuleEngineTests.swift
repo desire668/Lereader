@@ -752,5 +752,203 @@ extension UnitTests {
             check("章节名来自列表脚本 text 字段",
                   "\(antbywChapters.contains { $0.name == "第113卷" })", "true")
         }
+
+        print("开心看漫画规则回归")
+        let kxRaw: [String: Any] = [
+            "bookSourceName": "开心看漫画",
+            "bookSourceGroup": "漫画",
+            "bookSourceType": 2,
+            "bookSourceUrl": "https://kxmanhua.com",
+            "enabled": true,
+            "enabledExplore": true,
+            "exploreUrl": """
+            全部漫画::https://kxmanhua.com/manga/library?type=0&complete=1&page={{page}}&orderby=1
+            排行::https://kxmanhua.com/manga/rank
+            """,
+            "searchUrl": "https://kxmanhua.com/manga/search?keyword={{key}}&page={{page}}",
+            "header": """
+            @js:
+            JSON.stringify({
+            "User-Agent": "Mozilla/5.0 (Linux; Android 10)",
+            "Referer": "https://kxmanhua.com/"
+            })
+            """,
+            "ruleExplore": [
+                "bookList": "class.product__item||class.product__sidebar__view__item",
+                "bookUrl": "@tag.p@tag.a@href||class.product__item__text@tag.h6@tag.a@href",
+                "coverUrl": "class.product__item__pic@data-setbg||@data-setbg",
+                "kind": "class.epgreen@text||class.ep@text",
+                "name": "class.product__item__text@tag.h6@tag.a@text||@tag.p@tag.a@text"
+            ],
+            "ruleSearch": [
+                "bookList": "class.product__item",
+                "bookUrl": "class.product__item__text@tag.h6@tag.a@href##^##https://kxmanhua.com",
+                "coverUrl": "class.product__item__pic@data-setbg",
+                "kind": "class.epgreen@text||class.ep@text",
+                "name": "class.product__item__text@tag.h6@tag.a@text"
+            ],
+            "ruleBookInfo": [
+                "author": #"class.anime__details__title@tag.span.0@text##作者：\s*##"#,
+                "coverUrl": "class.anime__details__pic@data-setbg",
+                "intro": "class.anime__details__text@tag.p.1@text",
+                "kind": "class.anime__details__widget@tag.li.0@tag.a@text",
+                "name": "class.anime__details__title@tag.h3@text"
+            ],
+            "ruleToc": [
+                "chapterList": "-class.chapter_list@tag.a",
+                "chapterName": "@text",
+                "chapterUrl": "@href##^##https://kxmanhua.com"
+            ],
+            "ruleContent": [
+                "content": "class.blog__details__content@tag.img@html\n"
+            ]
+        ]
+        let kxRawData = try! JSONSerialization.data(withJSONObject: kxRaw)
+        let kxSource = BookSource(
+            id: UUID(), name: "开心看漫画", group: "漫画",
+            sourceURL: "https://kxmanhua.com", type: 2, enabled: true,
+            enabledExplore: true,
+            exploreURL: kxRaw["exploreUrl"] as? String ?? "",
+            searchURL: kxRaw["searchUrl"] as? String ?? "",
+            header: kxRaw["header"] as? String ?? "",
+            comment: "", weight: 0, lastUpdateTime: 0, importedAt: Date(),
+            collectionName: nil, rawJSON: kxRawData)
+        let kxExploreRule = kxSource.ruleDictionary("ruleExplore")
+        let kxBookList = kxExploreRule["bookList"] ?? ""
+
+        let kxLibraryHTML = """
+        <div class="product__item">
+          <div class="product__item__pic set-bg" data-setbg="https://img.example/library.jpg"></div>
+          <div class="epgreen">完结</div>
+          <div class="product__item__text">
+            <h6><a href="/manga/100">文库漫画</a></h6>
+          </div>
+        </div>
+        """
+        let kxLibraryDoc = HTMLDocument.parse(kxLibraryHTML)
+        check("开心看漫画普通列表选择器",
+              "\(kxLibraryDoc.selectMerged(kxBookList).count)", "1")
+
+        let kxRankHTML = """
+        <div class="product__sidebar__view__item set-bg"
+             data-setbg="https://img.example/rank.jpg">
+          <div class="ep">连载</div>
+          <p><a href="/manga/200">排行漫画</a></p>
+        </div>
+        """
+        let kxRankDoc = HTMLDocument.parse(kxRankHTML)
+        let kxRankNodes = kxRankDoc.selectMerged(kxBookList)
+        check("开心看漫画列表回退选择器", "\(kxRankNodes.count)", "1")
+        let kxRankCtx = LegadoRuleContext(
+            source: kxSource, baseURL: URL(string: "https://kxmanhua.com/manga/rank"))
+        check("开心看漫画排行书名",
+              LegadoRuleEngine.value(kxExploreRule["name"] ?? "", in: kxRankNodes,
+                                     context: kxRankCtx),
+              "排行漫画")
+        check("开心看漫画排行地址",
+              LegadoRuleEngine.value(kxExploreRule["bookUrl"] ?? "", in: kxRankNodes,
+                                     context: kxRankCtx),
+              "/manga/200")
+        check("开心看漫画排行封面",
+              LegadoRuleEngine.value(kxExploreRule["coverUrl"] ?? "", in: kxRankNodes,
+                                     context: kxRankCtx),
+              "https://img.example/rank.jpg")
+        check("开心看漫画排行状态",
+              LegadoRuleEngine.value(kxExploreRule["kind"] ?? "", in: kxRankNodes,
+                                     context: kxRankCtx),
+              "连载")
+
+        let kxSearchNode = kxLibraryDoc.select("class.product__item").first
+        let kxSearchNodes = kxSearchNode.map { [$0] } ?? []
+        let kxSearchRule = kxSource.ruleDictionary("ruleSearch")
+        check("开心看漫画搜索地址前缀",
+              LegadoRuleEngine.firstValue(kxSearchRule["bookUrl"] ?? "", in: kxSearchNodes,
+                                          context: kxRankCtx),
+              "https://kxmanhua.com/manga/100")
+
+        let kxDetailHTML = """
+        <html><body>
+          <div class="anime__details__pic set-bg"
+               data-setbg="https://img.example/detail.webp"></div>
+          <div class="anime__details__text">
+            <div class="anime__details__title">
+              <h3>详情漫画</h3>
+              <span>作者：作者乙</span>
+            </div>
+            <p></p>
+            <p>完整作品简介</p>
+          </div>
+          <div class="anime__details__widget">
+            <ul><li><a href="/manga/library?type=1">3D漫画</a></li></ul>
+          </div>
+          <div class="chapter_list">
+            <a href="/manga/100/detail/300">第3话</a>
+            <a href="/manga/100/detail/200">第2话</a>
+            <a href="/manga/100/detail/100">第1话</a>
+          </div>
+        </body></html>
+        """
+        let kxDetailDoc = HTMLDocument.parse(kxDetailHTML)
+        let kxInfoRule = kxSource.ruleDictionary("ruleBookInfo")
+        let kxDetailCtx = LegadoRuleContext(
+            source: kxSource, baseURL: URL(string: "https://kxmanhua.com/manga/100"))
+        check("开心看漫画详情书名",
+              LegadoRuleEngine.value(kxInfoRule["name"] ?? "", in: kxDetailDoc,
+                                     context: kxDetailCtx),
+              "详情漫画")
+        check("开心看漫画详情作者",
+              LegadoRuleEngine.value(kxInfoRule["author"] ?? "", in: kxDetailDoc,
+                                     context: kxDetailCtx),
+              "作者乙")
+        check("开心看漫画详情封面",
+              LegadoRuleEngine.value(kxInfoRule["coverUrl"] ?? "", in: kxDetailDoc,
+                                     context: kxDetailCtx),
+              "https://img.example/detail.webp")
+        check("开心看漫画详情简介",
+              LegadoRuleEngine.value(kxInfoRule["intro"] ?? "", in: kxDetailDoc,
+                                     context: kxDetailCtx),
+              "完整作品简介")
+        check("开心看漫画详情分类",
+              LegadoRuleEngine.value(kxInfoRule["kind"] ?? "", in: kxDetailDoc,
+                                     context: kxDetailCtx),
+              "3D漫画")
+
+        let kxBase = URL(string: "https://kxmanhua.com/manga/100")!
+        let kxBook = gBook("详情漫画", "", source: kxSource, path: kxBase.absoluteString)
+        let kxParsed = try? await BookSourceService.shared.chapters(inHTML: kxDetailHTML,
+                                                                   source: kxSource,
+                                                                   book: kxBook,
+                                                                   base: kxBase)
+        let kxChapters = kxParsed?.chapters ?? []
+        check("开心看漫画倒序目录还原", kxChapters.map(\.name).joined(separator: ","),
+              "第1话,第2话,第3话")
+        check("开心看漫画目录地址前缀",
+              kxChapters.first?.url ?? "",
+              "https://kxmanhua.com/manga/100/detail/100")
+
+        let kxContentDoc = HTMLDocument.parse("""
+        <div class="blog__details__content">
+          <img src="https://img.example/chapter/0.webp" loading="lazy">
+          <img src="https://img.example/chapter/1.webp" loading="lazy">
+        </div>
+        """)
+        let kxContentRule = kxSource.ruleDictionary("ruleContent")["content"] ?? ""
+        let kxContentCtx = LegadoRuleContext(
+            source: kxSource,
+            baseURL: URL(string: "https://kxmanhua.com/manga/100/detail/100"))
+        let kxContentOutput = LegadoRuleEngine.value(kxContentRule, in: kxContentDoc,
+                                                     context: kxContentCtx)
+        check("开心看漫画 img@html 保留标签",
+              kxContentOutput,
+              "<img src=\"https://img.example/chapter/0.webp\" loading=\"lazy\"><img src=\"https://img.example/chapter/1.webp\" loading=\"lazy\">")
+        let kxChapter = RemoteChapter(name: "第1话",
+                                      url: "https://kxmanhua.com/manga/100/detail/100")
+        let kxContent = ComicContentService.parse(
+            raw: kxContentOutput, chapter: kxChapter, comicID: "100", chapterID: "100",
+            siteURL: kxSource.sourceURL, pageURL: kxChapter.url)
+        check("开心看漫画图片数量", "\(kxContent.content?.imageURLs.count ?? -1)", "2")
+        check("开心看漫画图片顺序",
+              kxContent.content?.imageURLs.joined(separator: "|") ?? "",
+              "https://img.example/chapter/0.webp|https://img.example/chapter/1.webp")
     }
 }

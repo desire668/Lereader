@@ -277,40 +277,6 @@ struct BookSourceManagementView: View {
             }
         } else {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Picker("排序方式", selection: $sortModeRaw) {
-                        ForEach(BookSourceSortMode.allCases) { mode in
-                            Text(mode.title).tag(mode.rawValue)
-                        }
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                }
-                .accessibilityLabel("排序方式")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        export(sources: store.sources)
-                    } label: {
-                        Label("导出全部（\(store.sources.count)）", systemImage: "square.and.arrow.up")
-                    }
-                    .disabled(store.sources.isEmpty)
-
-                    if !searchText.isEmpty {
-                        Button {
-                            export(sources: filtered)
-                        } label: {
-                            Label("导出当前筛选（\(filtered.count)）", systemImage: "line.3.horizontal.decrease.circle")
-                        }
-                        .disabled(filtered.isEmpty)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .accessibilityLabel("书源导出")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     enterSelectionMode()
                 } label: {
@@ -320,41 +286,53 @@ struct BookSourceManagementView: View {
                 .accessibilityLabel("批量管理")
             }
             ToolbarItem(placement: .topBarTrailing) {
-                plusMenu
+                moreMenu
             }
         }
     }
 
-    /// 右上角「+」：唯一的新增书源入口，原有全部导入方式都收在这里。
-    private var plusMenu: some View {
+    /// 右上角「更多」：排序、导入与导出统一收在这里。
+    private var moreMenu: some View {
         Menu {
-            Section {
-                Button {
-                    showFileImporter = true
-                } label: {
-                    Label("从文件导入", systemImage: "doc.badge.plus")
+            Menu {
+                Picker("排序方式", selection: $sortModeRaw) {
+                    ForEach(BookSourceSortMode.allCases) { mode in
+                        Text(mode.title).tag(mode.rawValue)
+                    }
                 }
+            } label: {
+                Label("排序", systemImage: "arrow.up.arrow.down")
+            }
+            Button {
+                showFileImporter = true
+            } label: {
+                Label("从文件导入", systemImage: "doc.badge.plus")
+            }
+            Button {
+                urlText = ""
+                showURLInput = true
+            } label: {
+                Label("从网络地址导入", systemImage: "link")
+            }
+            Divider()
+            Button {
+                export(sources: store.sources)
+            } label: {
+                Label("导出全部（\(store.sources.count)）", systemImage: "square.and.arrow.up")
+            }
+            .disabled(store.sources.isEmpty)
+            if !searchText.isEmpty {
                 Button {
-                    urlText = ""
-                    showURLInput = true
+                    export(sources: filtered)
                 } label: {
-                    Label("从网络地址导入", systemImage: "link")
+                    Label("导出当前筛选（\(filtered.count)）", systemImage: "line.3.horizontal.decrease.circle")
                 }
-                Button {
-                    urlText = ""
-                    showURLInput = true
-                } label: {
-                    Label("yuedu:// 一键导入", systemImage: "bolt.horizontal.circle")
-                }
-            } header: {
-                Text("添加书源")
-            } footer: {
-                Text("支持阅读 3.0 单条书源与书源合集。在微信 / Safari / 文件 App 中点「用闲阅打开」JSON，会自动进入同一套导入流程。")
+                .disabled(filtered.isEmpty)
             }
         } label: {
-            Image(systemName: "plus")
+            Image(systemName: "ellipsis.circle")
         }
-        .accessibilityLabel("添加书源")
+        .accessibilityLabel("更多")
     }
 
     // MARK: - 多选
@@ -687,7 +665,7 @@ struct BookSourceManagementView: View {
                 .foregroundStyle(accent)
             Text("还没有书源")
                 .font(.system(size: 15, weight: .medium))
-            Text("点击右上角 +，从文件、网络地址或 yuedu:// 一键导入链接添加阅读 3.0 书源")
+            Text("点击右上角「更多」，从文件或网络地址导入阅读 3.0 书源")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

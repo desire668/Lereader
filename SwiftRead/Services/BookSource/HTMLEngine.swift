@@ -394,16 +394,70 @@ final class HTMLDocument {
     }
 
     /// 选择节点，支持 `A&&B` 这种多选择器合并（阅读 3.0 的目录规则常用）。
+    /// `||` 是回退语义：前一个选择器没有结果时才尝试后一个。
     func selectMerged(_ selector: String) -> [HTMLNode] {
-        guard selector.contains("&&") else { return select(selector) }
+        let alternatives = Self.splitTopLevel(selector, separator: "||")
+        if alternatives.count > 1 {
+            for alternative in alternatives {
+                let selected = selectMerged(alternative)
+                if !selected.isEmpty { return selected }
+            }
+            return []
+        }
+        let intersections = Self.splitTopLevel(selector, separator: "&&")
+        guard intersections.count > 1 else { return select(selector) }
         var merged: [HTMLNode] = []
-        for part in selector.components(separatedBy: "&&") {
+        for part in intersections {
             let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             merged.append(contentsOf: select(trimmed))
         }
         var seen = Set<ObjectIdentifier>()
         return merged.filter { seen.insert(ObjectIdentifier($0)).inserted }
+    }
+
+    /// 按顶层 `||` / `&&` 切分选择器，保留属性值和伪类括号内的内容。
+    private static func splitTopLevel(_ selector: String,
+                                      separator: String) -> [String] {
+        guard separator.count == 2 else { return [selector] }
+        let chars = Array(selector)
+        let first = Array(separator)[0]
+        var parts: [String] = []
+        var buffer = ""
+        var depth = 0
+        var quote: Character?
+        var index = 0
+        while index < chars.count {
+            let ch = chars[index]
+            if let activeQuote = quote {
+                buffer.append(ch)
+                if ch == activeQuote { quote = nil }
+                index += 1
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                quote = ch
+                buffer.append(ch)
+                index += 1
+                continue
+            }
+            if ch == "[" || ch == "(" {
+                depth += 1
+            } else if ch == "]" || ch == ")" {
+                depth = max(0, depth - 1)
+            }
+            if depth == 0, ch == first, index + 1 < chars.count,
+               chars[index + 1] == first {
+                parts.append(buffer)
+                buffer = ""
+                index += 2
+                continue
+            }
+            buffer.append(ch)
+            index += 1
+        }
+        parts.append(buffer)
+        return parts
     }
 
     /// - Parameter includeSelf: 逐项规则（目录项 / 列表项）求值时，首个步骤允许命中节点自身。
@@ -579,7 +633,16 @@ final class HTMLDocument {
                     return HTMLNode.textNode(HTMLDocument.resolveURL(value, base: node))
                 }
             case "html":
-                let html = nodes.map { $0.innerHTML }.joined()
+                // `<img>` 等空元素没有 innerHTML；书源写 `img@html` 是为了保留
+                // 完整标签及 src / data-* 属性，不能因为内部为空就返回空结果。
+                let html = nodes.map { node -> String in
+                    let inner = node.innerHTML
+                    if inner.isEmpty, !node.isText,
+                       HTMLDocument.voidTags.contains(node.tag.lowercased()) {
+                        return node.outerHTML
+                    }
+                    return inner
+                }.joined()
                 return html.isEmpty ? [] : [HTMLNode.textNode(html)]
             case "outerhtml":
                 return nodes.map { HTMLNode.textNode($0.outerHTML) }

@@ -43,13 +43,14 @@ enum LegadoRuleEngine {
 
     /// 与 Legado `AnalyzeRule.getString(rule, isUrl = true)` 对齐：
     /// 普通选择器/属性规则命中多个节点时取首个非空结果（对应 `getString0`），
-    /// 而不是像文本字段那样把多值用换行拼成一个 URL。
+    /// 而不是像文本字段那样把多值用换行拼成一个 URL。经过 `@js:` / `<js>`
+    /// 流水线时，每一步同样只把首个非空结果交给下游，避免脚本把多个链接拼成非法地址。
     static func firstValue(_ rule: String,
                            in document: HTMLDocument,
                            context: LegadoRuleContext,
                            text: String? = nil,
                            item: Any? = nil) -> String {
-        values(rule, in: document, context: context, text: text, item: item)
+        values(rule, in: document, context: context, text: text, item: item, firstOnly: true)
             .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
     }
 
@@ -57,19 +58,21 @@ enum LegadoRuleEngine {
                        in document: HTMLDocument,
                        context: LegadoRuleContext,
                        text: String? = nil,
-                       item: Any? = nil) -> [String] {
+                       item: Any? = nil,
+                       firstOnly: Bool = false) -> [String] {
         let started = Date()
         let parsed = splitJSRegexSuffix(rule)
         let segments = splitSourceRule(parsed.rule)
-        let output: [String]
+        var output: [String]
         if segments.contains(where: { if case .js = $0 { return true }; return false }) {
             let evaluated = evaluatePipeline(segments, in: document, context: context,
-                                             text: text, item: item)
+                                             text: text, item: item, firstOnly: firstOnly)
             output = applyRuleRegex(evaluated, pattern: parsed.regex,
                                     replacement: parsed.replacement)
         } else {
             output = valuesDirect(rule, in: document, context: context, text: text, item: item)
         }
+        if firstOnly { output = firstNonEmpty(output) }
         BookSourcePerformanceMonitor.shared.record(
             stage: .ruleEvaluate,
             sourceID: context.source.id.uuidString,
@@ -210,7 +213,7 @@ enum LegadoRuleEngine {
         if selector.hasPrefix("$") {
             result = jsonPathValues(selector, text: text ?? document.root.textContent)
         } else if let (nodeSelector, attribute) = splitAttributeStep(selector),
-                  attributeSteps.contains(attribute.lowercased()) {
+                  isAttributeStep(attribute) {
             // 选择器末尾是属性名（`img@src`、`class.content@tag.img@data-original`）：
             // 图片规则普遍这么写，只取 textContent 会得到一堆空串。
             let nodes = document.select(nodeSelector)
@@ -239,18 +242,21 @@ enum LegadoRuleEngine {
     /// 在指定节点集合上求值（目录项、书籍列表项内部字段）。
     static func values(_ rule: String,
                        in nodes: [HTMLNode],
-                       context: LegadoRuleContext) -> [String] {
+                       context: LegadoRuleContext,
+                       firstOnly: Bool = false) -> [String] {
         let started = Date()
         let parsed = splitJSRegexSuffix(rule)
         let segments = splitSourceRule(parsed.rule)
-        let output: [String]
+        var output: [String]
         if segments.contains(where: { if case .js = $0 { return true }; return false }) {
-            let evaluated = evaluatePipeline(segments, in: nodes, context: context)
+            let evaluated = evaluatePipeline(segments, in: nodes, context: context,
+                                             firstOnly: firstOnly)
             output = applyRuleRegex(evaluated, pattern: parsed.regex,
                                     replacement: parsed.replacement)
         } else {
             output = valuesDirect(rule, in: nodes, context: context)
         }
+        if firstOnly { output = firstNonEmpty(output) }
         BookSourcePerformanceMonitor.shared.record(
             stage: .ruleEvaluate,
             sourceID: context.source.id.uuidString,
@@ -272,7 +278,7 @@ enum LegadoRuleEngine {
     static func firstValue(_ rule: String,
                            in nodes: [HTMLNode],
                            context: LegadoRuleContext) -> String {
-        values(rule, in: nodes, context: context)
+        values(rule, in: nodes, context: context, firstOnly: true)
             .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
     }
 
@@ -758,7 +764,8 @@ enum LegadoRuleEngine {
                                          in document: HTMLDocument,
                                          context: LegadoRuleContext,
                                          text: String?,
-                                         item: Any?) -> [String] {
+                                         item: Any?,
+                                         firstOnly: Bool) -> [String] {
         var currentDocument = document
         var currentText = text
         var currentItem = item
@@ -798,13 +805,15 @@ enum LegadoRuleEngine {
                     )
                 }
             }
+            if firstOnly { output = firstNonEmpty(output) }
         }
         return output
     }
 
     private static func evaluatePipeline(_ segments: [RuleSegment],
                                          in nodes: [HTMLNode],
-                                         context: LegadoRuleContext) -> [String] {
+                                         context: LegadoRuleContext,
+                                         firstOnly: Bool) -> [String] {
         var output: [String] = []
         for (index, segment) in segments.enumerated() {
             switch segment {
@@ -831,8 +840,14 @@ enum LegadoRuleEngine {
                     )
                 }
             }
+            if firstOnly { output = firstNonEmpty(output) }
         }
         return output
+    }
+
+    private static func firstNonEmpty(_ values: [String]) -> [String] {
+        values.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { [$0] } ?? []
     }
 
     // MARK: - 模板
@@ -1214,11 +1229,22 @@ enum LegadoRuleEngine {
 
     /// 选择器末尾可能是一个属性名（`img@src`），这里把它拆出来。
     ///
-    /// 只在尾部命中白名单属性时生效：`text` / `html` / `all` 这类是取值终止符，不是属性。
+    /// 尾部是常见属性名或 `data-*` / `aria-*` 时按属性取值；
+    /// `text` / `html` / `all` 这类是取值终止符，不在这里处理。
     static let attributeSteps: Set<String> = ["src", "href", "content", "title", "alt", "value",
                                              "poster", "srcset", "action", "contenturl",
+                                             "style", "class", "id", "name", "type", "rel",
+                                             "target", "width", "height", "datetime", "loading",
+                                             "role", "lang",
                                              "data-src", "data-original", "data-url", "data-lazy-src",
-                                             "data-actualsrc", "data-echo", "data-real-src"]
+                                             "data-actualsrc", "data-echo", "data-real-src",
+                                             "data-srcset"]
+
+    static func isAttributeStep(_ attribute: String) -> Bool {
+        let lower = attribute.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return attributeSteps.contains(lower)
+            || lower.hasPrefix("data-") || lower.hasPrefix("aria-")
+    }
 
     static func splitAttributeStep(_ selector: String) -> (String, String)? {
         // 多规则（`&&` / `||`）不拆：属性步骤只出现在单条选择器链上。

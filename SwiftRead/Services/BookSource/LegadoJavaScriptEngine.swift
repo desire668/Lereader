@@ -150,6 +150,7 @@ final class LegadoJavaScriptEngine {
             js.setObject(context.page, forKeyedSubscript: "page" as NSString)
             js.setObject(context.source.name, forKeyedSubscript: "sourceName" as NSString)
             self.installBookObject(in: js, context: context)
+            self.installChapterObject(in: js, context: context)
             js.setObject(context.variables, forKeyedSubscript: "vars" as NSString)
             // 阅读 3.0 的脚本直接引用 `key` / `page`，不注入会抛 ReferenceError（不是 undefined）。
             for (name, value) in context.variables {
@@ -351,6 +352,7 @@ final class LegadoJavaScriptEngine {
                                  forKeyedSubscript: "sourceName" as NSString)
                     js.setObject(context.variables, forKeyedSubscript: "vars" as NSString)
                     self.installBookObject(in: js, context: context)
+                    self.installChapterObject(in: js, context: context)
                     for (name, value) in context.variables {
                         js.setObject(value, forKeyedSubscript: name as NSString)
                     }
@@ -489,6 +491,17 @@ final class LegadoJavaScriptEngine {
         bookObject?.setObject(getVariable, forKeyedSubscript: "get" as NSString)
         bookObject?.setObject(putVariable, forKeyedSubscript: "put" as NSString)
         js.setObject(bookObject, forKeyedSubscript: "book" as NSString)
+    }
+
+    /// `chapter` 是 Legado JS 规则里的当前章节对象。书籍字段规则阶段为空对象，
+    /// 正文与分页阶段至少包含 `title` / `url`；不注入会让规则里的 `chapter.title`
+    /// 直接抛 ReferenceError，依赖它做标题清理、请求参数的脚本会静默降级。
+    private func installChapterObject(in js: JSContext, context: LegadoRuleContext) {
+        let chapterObject = JSValue(newObjectIn: js)
+        for (key, value) in context.chapter {
+            chapterObject?.setObject(value, forKeyedSubscript: key as NSString)
+        }
+        js.setObject(chapterObject, forKeyedSubscript: "chapter" as NSString)
     }
 
     /// 执行返回结构化数据的脚本（exploreUrl 的分组数组）。

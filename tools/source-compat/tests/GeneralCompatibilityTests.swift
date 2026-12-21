@@ -196,6 +196,294 @@ extension UnitTests {
               LegadoJavaScriptEngine.shared.evaluate("book.name", result: "", context: m23BookCtxA)
                 .first ?? "",
               "变量书")
+        let m23ChapterCtx = LegadoRuleContext(
+            source: m23BookSrc,
+            baseURL: URL(string: "https://m23-book-var.example/chapter/1"),
+            book: ["bookUrl": "https://m23-book-var.example/book/1", "name": "变量书"],
+            chapter: ["title": "第一章 开始", "url": "https://m23-book-var.example/chapter/1"])
+        check("M23 chapter 对象字段可读",
+              LegadoJavaScriptEngine.shared.evaluate(
+                "chapter.title + '|' + chapter.url",
+                result: "", context: m23ChapterCtx).first ?? "",
+              "第一章 开始|https://m23-book-var.example/chapter/1")
+
+        let xqLibrary = """
+        var KB_IND = '\\u3000\\u3000';
+        var KB_STATUS = {};
+        var KB_T2S = {'仙俠': '仙侠', '網遊': '网游'};
+        function kbTrim(s) {
+            return String(s === null || s === undefined ? '' : s)
+                .replace(/^[\\s\\u00a0\\u3000]+|[\\s\\u00a0\\u3000]+$/g, '');
+        }
+        function kbUnescape(s) {
+            var t = String(s === null || s === undefined ? '' : s);
+            t = t.replace(/&nbsp;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>');
+            t = t.replace(/&quot;/gi, '"').replace(/&apos;/gi, "'").replace(/&amp;/gi, '&');
+            return t;
+        }
+        function kbT2S(s) {
+            var out = String(s === null || s === undefined ? '' : s), k;
+            for (k in KB_T2S) {
+                if (KB_T2S.hasOwnProperty(k)) out = out.split(k).join(KB_T2S[k]);
+            }
+            return out;
+        }
+        function kbCleanChip(v) {
+            var t = String(v === null || v === undefined ? '' : v);
+            t = t.replace(/<[^>]+>/g, ' ');
+            t = t.replace(/^[\\s#＃♯]+/g, '');
+            t = kbT2S(kbTrim(t.replace(/[\\s\\u00a0\\u3000]+/g, ' ')));
+            return /[0-9a-zA-Z\\u4e00-\\u9fa5]/.test(t) ? (KB_STATUS[t] || t) : '';
+        }
+        function kbChips(s) {
+            var parts = String(s === null || s === undefined ? '' : s)
+                .split(/[\\s\\u3000,，、#＃|｜\\/／]+/), out = [], seen = {}, i, t;
+            for (i = 0; i < parts.length; i++) {
+                t = kbCleanChip(parts[i]);
+                if (!t || seen[t]) continue;
+                seen[t] = 1;
+                out.push(t);
+            }
+            return out.join(',');
+        }
+        function kbAuthors(s) {
+            return kbTrim(s).replace(/^\\s*作\\s*者[：:]\\s*/, '').split(/[、／\\/]/).join('/');
+        }
+        function kbTocName(s) {
+            return kbTrim(s).replace(/^正文\\s*/, '');
+        }
+        function kbIndentParas(text) {
+            var t = String(text === null || text === undefined ? '' : text);
+            t = t.replace(/<br\\s*\\/?>/gi, '\\n').replace(/<\\/(p|div|h[1-6]|li|tr)>/gi, '\\n');
+            t = kbUnescape(t.replace(/<[^>]+>/g, '').replace(/\\r\\n?/g, '\\n'));
+            var lines = t.split('\\n'), out = [], i, l;
+            for (i = 0; i < lines.length; i++) {
+                l = kbTrim(lines[i]);
+                if (l && l.length >= 2) out.push(KB_IND + l);
+            }
+            return out.join('\\n');
+        }
+        function xqAbs(href) {
+            var h = kbTrim(href);
+            if (!h) return '';
+            if (/^https?:\\/\\//i.test(h)) return h;
+            if (/^\\/\\//.test(h)) return 'https:' + h;
+            if (h.charAt(0) !== '/') h = '/' + h;
+            return 'https://m.xbiqusa.net' + h;
+        }
+        function xqIntro(s) { return kbIndentParas(s); }
+        function xqListIntro(s) {
+            return kbT2S(kbTrim(s).replace(/^简介[：:]\\s*/, ''));
+        }
+        function xqContent(html) {
+            var t = String(html || '').replace(/<br\\s*\\/?>/gi, '\\n').replace(/<[^>]+>/g, '');
+            var lines = t.split(/\\n/), out = [];
+            for (var i = 0; i < lines.length; i++) {
+                var line = kbTrim(lines[i]);
+                if (!line || line === chapter.title || line.indexOf('章节错误') > -1) continue;
+                out.push('<p>' + line + '</p>');
+            }
+            return out.join('\\n');
+        }
+        function xqNextPage(href) {
+            var h = kbTrim(href);
+            return /\\/\\d+_\\d+_\\d+\\.html$/.test(h) ? xqAbs(h) : '';
+        }
+        """
+        let xqRaw: [String: Any] = [
+            "bookSourceName": "爱曲规则回归",
+            "bookSourceUrl": "https://m.xbiqusa.com",
+            "bookSourceType": 0,
+            "jsLib": xqLibrary,
+            "ruleExplore": [
+                "author": ".detail p.author a@text@js:kbAuthors(result)",
+                "bookList": ".hot_sale",
+                "bookUrl": ".bookinfo a@href@js:xqAbs(result)",
+                "coverUrl": "img@data-original@js:xqAbs(result)",
+                "intro": "p.review@html@js:xqListIntro(result)",
+                "name": ".detail p.title@text"
+            ],
+            "ruleSearch": [
+                "author": "a p.author a@text@js:kbAuthors(result)",
+                "bookList": ".hot_sale",
+                "bookUrl": "a[href^='/wapbook/']@href@js:xqAbs(result)",
+                "lastChapter": "a[href*='_']@text@js:kbTocName(result)",
+                "name": "a p.title@text"
+            ],
+            "ruleBookInfo": [
+                "author": "meta[property='og:novel:author']@content@js:kbAuthors(result)",
+                "coverUrl": "meta[property='og:image']@content@js:xqAbs(result)",
+                "intro": "meta[property='og:description']@content@js:xqIntro(result)",
+                "kind": "meta[property='og:novel:category']@content@js:kbChips(result)",
+                "lastChapter": "meta[property='og:novel:latest_chapter_name']@content@js:kbTocName(result)",
+                "name": "meta[property='og:novel:book_name']@content",
+                "tocUrl": "a[href$='all.html']@href@js:xqAbs(result)"
+            ],
+            "ruleToc": [
+                "chapterList": "#chapterlist a[href^='/wapbook/']",
+                "chapterName": "a@text@js:kbTocName(result)",
+                "chapterUrl": "a@href@js:xqAbs(result)"
+            ],
+            "ruleContent": [
+                "content": "#chaptercontent@html@js:xqContent(result)",
+                "nextContentUrl": "a.js_page_down@href@js:xqNextPage(result)"
+            ]
+        ]
+        let xqRawData = try! JSONSerialization.data(withJSONObject: xqRaw)
+        let xqSource = BookSource(
+            id: UUID(), name: "爱曲规则回归", group: "", sourceURL: "https://m.xbiqusa.com",
+            type: 0, enabled: true, enabledExplore: true, exploreURL: "",
+            searchURL: "/SearchBook.php?keyword={{key}}", header: "", comment: "",
+            weight: 0, lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+            rawJSON: xqRawData)
+        let xqExploreDoc = HTMLDocument.parse("""
+        <div class="hot_sale">
+          <div class="bookinfo"><a href="/wapbook/101.html"><img data-original="/cover/101.jpg"></a></div>
+          <div class="detail">
+            <p class="title">发现页书籍</p>
+            <p class="author"><a>作者甲、作者乙</a></p>
+          </div>
+          <p class="review">简介：一段简介</p>
+        </div>
+        """)
+        let xqExploreNode = xqExploreDoc.select(".hot_sale").first!
+        let xqExploreRule = xqSource.ruleDictionary("ruleExplore")
+        let xqExploreCtx = LegadoRuleContext(
+            source: xqSource, baseURL: URL(string: "https://m.xbiqusa.com/xclass/1/1.html"))
+        check("爱曲发现书名",
+              LegadoRuleEngine.value(xqExploreRule["name"] ?? "", in: [xqExploreNode],
+                                     context: xqExploreCtx),
+              "发现页书籍")
+        check("爱曲发现作者链",
+              LegadoRuleEngine.value(xqExploreRule["author"] ?? "", in: [xqExploreNode],
+                                     context: xqExploreCtx),
+              "作者甲/作者乙")
+        check("爱曲发现地址补全",
+              LegadoRuleEngine.value(xqExploreRule["bookUrl"] ?? "", in: [xqExploreNode],
+                                     context: xqExploreCtx),
+              "https://m.xbiqusa.net/wapbook/101.html")
+        check("爱曲发现封面补全",
+              LegadoRuleEngine.value(xqExploreRule["coverUrl"] ?? "", in: [xqExploreNode],
+                                     context: xqExploreCtx),
+              "https://m.xbiqusa.net/cover/101.jpg")
+        check("爱曲发现简介清理",
+              LegadoRuleEngine.value(xqExploreRule["intro"] ?? "", in: [xqExploreNode],
+                                     context: xqExploreCtx),
+              "一段简介")
+
+        let xqSearchDoc = HTMLDocument.parse("""
+        <div class="hot_sale">
+          <a href="/wapbook/202.html">
+            <p class="title">搜索页书籍</p>
+            <p class="author"><a>作者丁</a></p>
+          </a>
+          <a href="/wapbook/202_9.html">正文 第九章</a>
+        </div>
+        """)
+        let xqSearchNode = xqSearchDoc.select(".hot_sale").first!
+        let xqSearchRule = xqSource.ruleDictionary("ruleSearch")
+        let xqSearchCtx = LegadoRuleContext(
+            source: xqSource,
+            baseURL: URL(string: "https://m.xbiqusa.com/SearchBook.php?keyword=测试"))
+        check("爱曲搜索书名",
+              LegadoRuleEngine.value(xqSearchRule["name"] ?? "", in: [xqSearchNode],
+                                     context: xqSearchCtx),
+              "搜索页书籍")
+        check("爱曲搜索作者",
+              LegadoRuleEngine.value(xqSearchRule["author"] ?? "", in: [xqSearchNode],
+                                     context: xqSearchCtx),
+              "作者丁")
+        check("爱曲搜索地址取首个",
+              LegadoRuleEngine.firstValue(xqSearchRule["bookUrl"] ?? "", in: [xqSearchNode],
+                                          context: xqSearchCtx),
+              "https://m.xbiqusa.net/wapbook/202.html")
+        check("爱曲搜索最新章节",
+              LegadoRuleEngine.value(xqSearchRule["lastChapter"] ?? "", in: [xqSearchNode],
+                                     context: xqSearchCtx),
+              "第九章")
+
+        let xqInfoDoc = HTMLDocument.parse("""
+        <html><head>
+          <meta property="og:novel:book_name" content="详情页书籍">
+          <meta property="og:novel:author" content="作者：作者丙">
+          <meta property="og:image" content="//img.example/cover.jpg">
+          <meta property="og:description" content="详情简介">
+          <meta property="og:novel:category" content="仙俠">
+          <meta property="og:novel:latest_chapter_name" content="正文 第十二章">
+        </head><body><a href="/wapbook/101/all.html">全部目录</a></body></html>
+        """)
+        let xqInfoRule = xqSource.ruleDictionary("ruleBookInfo")
+        let xqInfoCtx = LegadoRuleContext(
+            source: xqSource, baseURL: URL(string: "https://m.xbiqusa.com/wapbook/101.html"))
+        check("爱曲详情书名",
+              LegadoRuleEngine.value(xqInfoRule["name"] ?? "", in: xqInfoDoc,
+                                     context: xqInfoCtx),
+              "详情页书籍")
+        check("爱曲详情作者",
+              LegadoRuleEngine.value(xqInfoRule["author"] ?? "", in: xqInfoDoc,
+                                     context: xqInfoCtx),
+              "作者丙")
+        check("爱曲详情封面",
+              LegadoRuleEngine.value(xqInfoRule["coverUrl"] ?? "", in: xqInfoDoc,
+                                     context: xqInfoCtx),
+              "https://img.example/cover.jpg")
+        check("爱曲详情最新章节",
+              LegadoRuleEngine.value(xqInfoRule["lastChapter"] ?? "", in: xqInfoDoc,
+                                     context: xqInfoCtx),
+              "第十二章")
+        check("爱曲详情简介",
+              LegadoRuleEngine.value(xqInfoRule["intro"] ?? "", in: xqInfoDoc,
+                                     context: xqInfoCtx),
+              "\u{3000}\u{3000}详情简介")
+        check("爱曲详情分类",
+              LegadoRuleEngine.value(xqInfoRule["kind"] ?? "", in: xqInfoDoc,
+                                     context: xqInfoCtx),
+              "仙侠")
+        check("爱曲详情目录地址",
+              LegadoRuleEngine.value(xqInfoRule["tocUrl"] ?? "", in: xqInfoDoc,
+                                     context: xqInfoCtx),
+              "https://m.xbiqusa.net/wapbook/101/all.html")
+
+        let xqTocDoc = HTMLDocument.parse("""
+        <div id="chapterlist">
+          <a href="/wapbook/101_1.html">正文 第一章</a>
+          <a href="/wapbook/101_2.html">第二章</a>
+        </div>
+        """)
+        let xqTocRule = xqSource.ruleDictionary("ruleToc")
+        let xqTocNodes = xqTocDoc.select(xqTocRule["chapterList"] ?? "")
+        let xqTocCtx = LegadoRuleContext(
+            source: xqSource, baseURL: URL(string: "https://m.xbiqusa.net/wapbook/all/101.html"))
+        check("爱曲目录章节数", "\(xqTocNodes.count)", "2")
+        check("爱曲目录章节名",
+              LegadoRuleEngine.value(xqTocRule["chapterName"] ?? "", in: [xqTocNodes[0]],
+                                     context: xqTocCtx),
+              "第一章")
+        check("爱曲目录章节地址",
+              LegadoRuleEngine.value(xqTocRule["chapterUrl"] ?? "", in: [xqTocNodes[0]],
+                                     context: xqTocCtx),
+              "https://m.xbiqusa.net/wapbook/101_1.html")
+
+        let xqContentDoc = HTMLDocument.parse("""
+        <div id="chaptercontent">
+          第一章 开始<br>正文第一段。<br>章节错误，点此举报<br>正文第二段。
+        </div>
+        <a class="js_page_down" href="/wapbook/101_1_2.html">下一页</a>
+        """)
+        let xqContentRule = xqSource.ruleDictionary("ruleContent")
+        let xqContentCtx = LegadoRuleContext(
+            source: xqSource,
+            baseURL: URL(string: "https://m.xbiqusa.net/wapbook/101_1.html"),
+            book: ["bookUrl": "https://m.xbiqusa.net/wapbook/101.html", "name": "详情页书籍"],
+            chapter: ["title": "第一章 开始", "url": "https://m.xbiqusa.net/wapbook/101_1.html"])
+        check("爱曲正文去标题与举报",
+              LegadoRuleEngine.value(xqContentRule["content"] ?? "", in: xqContentDoc,
+                                     context: xqContentCtx),
+              "<p>正文第一段。</p>\n<p>正文第二段。</p>")
+        check("爱曲正文下一页",
+              LegadoRuleEngine.value(xqContentRule["nextContentUrl"] ?? "", in: xqContentDoc,
+                                     context: xqContentCtx),
+              "https://m.xbiqusa.net/wapbook/101_1_2.html")
         check("M23 书籍变量按书隔离",
               LegadoJavaScriptEngine.shared.evaluate("book.getVariable('last')",
                                                      result: "", context: m23BookCtxB).first ?? "",
@@ -712,6 +1000,9 @@ extension UnitTests {
               "/book/1.html")
         check("M23 @CSS firstValue 只取首个 href",
               LegadoRuleEngine.firstValue("@CSS:.bookbox a@href", in: m23Links, context: m23Ctx),
+              "/book/1.html")
+        check("M23 firstValue 在 JS 链前只取首个 href",
+              LegadoRuleEngine.firstValue("a@href@js:result", in: m23Links, context: m23Ctx),
               "/book/1.html")
         check("M23 value 仍按换行保留全部 href",
               LegadoRuleEngine.value("a@href", in: m23Links, context: m23Ctx),
