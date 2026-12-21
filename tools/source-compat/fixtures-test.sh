@@ -50,6 +50,9 @@ cp "$ROOT/SwiftRead/TXTParser/"{TXTIndexer,EncodingDetector}.swift "$WORK/"
 cp "$ROOT/tools/source-compat/tests/TXTIndexerTestStubs.swift" "$WORK/"
 cp "$ROOT/SwiftRead/EPUBParser/"{HTMLTokenizer,OPFParser}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{LegadoCompat,XPathEngine,JsoupBridge,BookSourceVariableStore,BookSourceRuntime,ContentQuality,HTMLEngine,LegadoRuleEngine,LegadoJavaScriptEngine,LegadoJavaRuntime,BookSourceNetworkSupport,BookSourceNetwork,BookSourceService,BookSourceMaintenance,BookSourceParser,BookSourceStore,BookSourceDiagnosticReport,BookSourceBatchOperations,BookSourceImporter}.swift "$WORK/"
+if [ -f "$ROOT/SwiftRead/Services/BookSource/BookSourcePerformance.swift" ]; then
+  cp "$ROOT/SwiftRead/Services/BookSource/BookSourcePerformance.swift" "$WORK/"
+fi
 cp "$ROOT/SwiftRead/Services/IncomingFileStager.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{BookSourceWeights,BookSourceHealth,BookSourceScheduler,BookSourceHealthProbe}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/"{BookCoverSupport,BookCoverApplicationService,ReaderPerformanceSettings,ReaderPerformanceStore}.swift "$WORK/"
@@ -63,7 +66,7 @@ cp "$ROOT/SwiftRead/Models/BookContentKind.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{BookContentKindDetector,BookSourceContentKindStore}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/Cache/"{CachePolicy,CacheScanner}.swift "$WORK/"
 cp "$ROOT/tools/source-compat/tests/BookFileStoreTestStub.swift" "$WORK/"
-cp "$ROOT/tools/source-compat/tests/FixtureRegressionTests.swift" "$WORK/"
+cp "$ROOT/tools/source-compat/tests/"Fixture*.swift "$WORK/"
 
 swiftc -Onone -disable-sandbox -o "$WORK/fixture-tests" "$WORK"/*.swift
 export SWIFTREAD_STATE_DIR="$WORK/state"
