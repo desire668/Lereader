@@ -133,21 +133,28 @@ enum LegadoRuleEngine {
         let templateRegex = splitTemplateAwareRegex(trimmed)
         let templateBody = templateRegex.regex != nil ? templateRegex.body : trimmed
         let templateDriven = isTemplateDrivenRule(templateBody)
+        let resolvedPattern = expandTemplateFragment(templateRegex.regex, item: item,
+                                                     document: document, context: context)
+        let resolvedReplacement = expandTemplateFragment(templateRegex.replacement, item: item,
+                                                         document: document, context: context)
+        var templateBase = templateBody
         if let expanded = expandTemplates(templateBody, item: item, document: document, context: context) {
             if templateDriven {
                 var value = expanded
-                if let pattern = templateRegex.regex {
-                    value = applyRegex(value, pattern: pattern, replacement: templateRegex.replacement)
+                if let pattern = resolvedPattern {
+                    value = applyRegex(value, pattern: pattern, replacement: resolvedReplacement)
                 }
                 let final = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 return final.isEmpty ? [] : [final]
             }
-            trimmed = expanded
-            if let pattern = templateRegex.regex {
-                trimmed += "##" + pattern + "##" + (templateRegex.replacement ?? "")
-            }
+            templateBase = expanded
         } else if templateDriven {
             return []
+        }
+        if let pattern = resolvedPattern {
+            trimmed = templateBase + "##" + pattern + "##" + (resolvedReplacement ?? "")
+        } else {
+            trimmed = templateBase
         }
         // XPath 走独立引擎，不能丢给 CSS 解析器。
         if XPathEngine.isXPath(trimmed) {
@@ -318,29 +325,38 @@ enum LegadoRuleEngine {
         let templateRegex = splitTemplateAwareRegex(trimmed)
         let templateBody = templateRegex.regex != nil ? templateRegex.body : trimmed
         let templateDriven = isTemplateDrivenRule(templateBody)
+        let templateDocument = (templateBody.contains("{{@@")
+            || (templateRegex.regex ?? "").contains("{{@@")
+            || (templateRegex.replacement ?? "").contains("{{@@"))
+            ? HTMLDocument.parse(nodes.map(\.outerHTML).joined())
+            : nil
+        let resolvedPattern = expandTemplateFragment(templateRegex.regex, item: nil,
+                                                     document: templateDocument, context: context)
+        let resolvedReplacement = expandTemplateFragment(templateRegex.replacement, item: nil,
+                                                         document: templateDocument, context: context)
+        var templateBase = templateBody
         if templateBody.contains("{{") {
             // 逐项规则里的 `{{@@selector}}` 也要在当前节点上求值；把节点包成文档，
             // 不能传 nil，否则整段模板会被求值成空串。
-            let templateDocument = templateBody.contains("{{@@")
-                ? HTMLDocument.parse(nodes.map(\.outerHTML).joined())
-                : nil
             if let expanded = expandTemplates(templateBody, item: nil,
                                               document: templateDocument, context: context) {
                 if templateDriven {
                     var value = expanded
-                    if let pattern = templateRegex.regex {
-                        value = applyRegex(value, pattern: pattern, replacement: templateRegex.replacement)
+                    if let pattern = resolvedPattern {
+                        value = applyRegex(value, pattern: pattern, replacement: resolvedReplacement)
                     }
                     let final = value.trimmingCharacters(in: .whitespacesAndNewlines)
                     return final.isEmpty ? [] : [final]
                 }
-                trimmed = expanded
-                if let pattern = templateRegex.regex {
-                    trimmed += "##" + pattern + "##" + (templateRegex.replacement ?? "")
-                }
+                templateBase = expanded
             } else if templateDriven {
                 return []
             }
+        }
+        if let pattern = resolvedPattern {
+            trimmed = templateBase + "##" + pattern + "##" + (resolvedReplacement ?? "")
+        } else {
+            trimmed = templateBase
         }
         if XPathEngine.isXPath(trimmed) {
             let (selector, xpathRegex, xpathReplacement) = splitRegex(trimmed)
@@ -878,6 +894,15 @@ enum LegadoRuleEngine {
         }
         let pattern = String(rule[first.upperBound...])
         return (body, pattern, "")
+    }
+
+    private static func expandTemplateFragment(_ fragment: String?,
+                                               item: Any?,
+                                               document: HTMLDocument?,
+                                               context: LegadoRuleContext) -> String? {
+        guard let fragment, fragment.contains("{{") else { return fragment }
+        return expandTemplates(fragment, item: item, document: document,
+                               context: context) ?? fragment
     }
 
     /// 规则是否由模板直接产出值（而不是“模板拼进选择器后再选择”）。

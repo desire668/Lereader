@@ -520,6 +520,24 @@ final class HTMLDocument {
         let lower = selector.lowercased()
         let isLegacyPrefix = lower.hasPrefix("class.") || lower.hasPrefix("id.")
             || lower.hasPrefix("tag.") || lower.hasPrefix("text.")
+        // HTML5 / Jsoup 会为 `<table><tr>...` 补出隐式 `<tbody>`。轻量解析器
+        // 不展开这层节点，但 `table@tbody@tr!0` 这类规则依赖它；此处用 table
+        // 作为隐式 tbody 的承载节点，让下一步继续在行上选择。
+        if lower == "tbody" || lower == "tag.tbody" {
+            var output: [HTMLNode] = []
+            for node in nodes {
+                let explicit = node.descendants().filter {
+                    $0.tag.lowercased() == "tbody"
+                }
+                if !explicit.isEmpty {
+                    output.append(contentsOf: explicit)
+                } else if node.tag.lowercased() == "table" {
+                    output.append(node)
+                }
+            }
+            var seen = Set<ObjectIdentifier>()
+            return output.filter { seen.insert(ObjectIdentifier($0)).inserted }
+        }
         let looksLikeCSS = !isLegacyPrefix && (
             selector.hasPrefix(".") || selector.hasPrefix("#") || selector.contains(" ")
             || selector.contains("[") || selector.contains(":") || selector.contains("#")

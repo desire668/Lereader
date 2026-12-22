@@ -1058,5 +1058,35 @@ extension UnitTests {
         check("M23 搜索 bookUrl 取首个链接",
               m23SearchHits.first?.bookURL ?? "",
               "https://m23-search.example/book/1.html")
+
+        print("M23 隐式 tbody 与模板正则")
+        let m23ImplicitTbodyDoc = HTMLDocument.parse("""
+        <table id="rankinglist">
+          <tr><th>书名</th><th>作者</th></tr>
+          <tr><td>榜单书甲</td><td>作者甲</td></tr>
+          <tr><td>榜单书乙</td><td>作者乙</td></tr>
+        </table>
+        """)
+        let m23ImplicitRows = m23ImplicitTbodyDoc.selectMerged("table@tbody@tr!0")
+        check("M23 隐式 tbody 表格行", "\(m23ImplicitRows.count)", "2")
+        check("M23 隐式 tbody 首行书名",
+              LegadoRuleEngine.value("td.0@text", in: Array(m23ImplicitRows.prefix(1)),
+                                     context: m23Ctx),
+              "榜单书甲")
+        let m23CardFallbackDoc = HTMLDocument.parse("""
+        <div class="tt"><h3><a href="/1/1/">分类卡片书</a></h3></div>
+        """)
+        check("M23 表格规则回退卡片选择器",
+              "\(m23CardFallbackDoc.selectMerged("table@tbody@tr!0||.tt").count)", "1")
+
+        let m23RegexTemplateCtx = LegadoRuleContext(
+            source: m23Src,
+            baseURL: URL(string: "https://m23.example/"),
+            book: ["name": "测试书名"])
+        let m23RegexTemplateNode = HTMLDocument.parse("<a>测试书名 第一章</a>").select("a")
+        check("M23 正则段展开书模板",
+              LegadoRuleEngine.value("text##{{book.name}}", in: m23RegexTemplateNode,
+                                     context: m23RegexTemplateCtx),
+              "第一章")
     }
 }
