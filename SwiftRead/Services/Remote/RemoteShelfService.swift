@@ -31,6 +31,8 @@ enum RemoteShelfService {
     /// 不改的话，按 `sourceURL` 兜底解析会全部失效。
     static func migrateLinks(from old: BookSource, to new: BookSource, context: ModelContext) {
         guard old.sourceURL != new.sourceURL || old.name != new.name else { return }
+        let transform = BookSourceMaintenance.domainReplacer(from: old.sourceURL,
+                                                             to: new.sourceURL)
         let descriptor = FetchDescriptor<Book>(predicate: #Predicate { $0.originRaw == "remote" })
         let all = (try? context.fetch(descriptor)) ?? []
         var changed = false
@@ -39,15 +41,50 @@ enum RemoteShelfService {
             let previous = link
             link.sourceURL = new.sourceURL
             link.sourceName = new.name
+            // 书源换域名时，书籍地址 / 封面 / 请求规格里的旧域名一并迁走，
+            // 否则已有书架书籍仍会请求旧域名。
+            link.bookURL = transform(previous.bookURL)
+            link.coverURL = transform(previous.coverURL)
+            link.requestSpec = previous.requestSpec.map {
+                BookSourceMaintenance.migratedRequestSpec($0, using: transform)
+            }
             book.remoteLinkData = link.encoded()
+            if book.identifier == previous.bookURL {
+                book.identifier = link.bookURL
+            }
             // 缓存目录按「书源地址 + 书籍地址」哈希，地址一换旧目录就再也没人引用它，
             // 删书时也只能清到新目录。这里顺手把旧目录删掉，避免缓存越积越多。
-            if previous.sourceURL != link.sourceURL {
+            if previous.sourceURL != link.sourceURL || previous.bookURL != link.bookURL {
                 RemoteChapterCacheDisk.remove(link: previous)
             }
+            migrateCatalogSnapshot(bookID: book.id, from: previous, to: link, transform: transform)
             changed = true
         }
         if changed { try? context.save() }
+    }
+
+    /// 迁移目录基线里记录的旧域名，保留离线目录可用性与章节请求规格。
+    private static func migrateCatalogSnapshot(bookID: UUID,
+                                               from oldLink: RemoteBookLink,
+                                               to newLink: RemoteBookLink,
+                                               transform: (String) -> String) {
+        guard let snapshot = RemoteCatalogStore.load(bookID: bookID),
+              snapshot.matches(link: oldLink) else { return }
+        let entries = snapshot.entries.map { entry -> RemoteCatalogEntry in
+            var updated = entry
+            updated.url = transform(entry.url)
+            updated.requestBody = entry.requestBody.map(transform)
+            updated.requestSpec = entry.requestSpec.map {
+                BookSourceMaintenance.migratedRequestSpec($0, using: transform)
+            }
+            return updated
+        }
+        let migrated = RemoteCatalogSnapshot(sourceURL: newLink.sourceURL,
+                                             bookURL: newLink.bookURL,
+                                             savedAt: snapshot.savedAt,
+                                             entries: entries,
+                                             chapterRequestsPersisted: snapshot.chapterRequestsPersisted)
+        RemoteCatalogStore.save(migrated, bookID: bookID)
     }
 
     /// 书源类型变更后，同步书架里已有书籍的 `isComic` 标记。

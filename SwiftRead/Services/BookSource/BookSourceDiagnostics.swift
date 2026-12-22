@@ -56,6 +56,10 @@ final class BookSourceDiagnostics: ObservableObject {
         reports = []
         total = sources.count
         let keyword = keyword?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 类型判定统一走 BookSourceContentKindStore（手动覆盖 → 声明 → 规则）。
+        let kinds = Dictionary(uniqueKeysWithValues: sources.map {
+            ($0.id, BookSourceContentKindStore.shared.kind(of: $0))
+        })
 
         var index = 0
         while index < sources.count {
@@ -68,7 +72,9 @@ final class BookSourceDiagnostics: ObservableObject {
             let box = ReportBox()
             let tasks = slice.map { source in
                 Task.detached(priority: .userInitiated) {
-                    let report = await Self.diagnose(source: source, keyword: keyword)
+                    let report = await Self.diagnose(source: source,
+                                                     keyword: keyword,
+                                                     kind: kinds[source.id] ?? .novel)
                     box.store(report)
                 }
             }
@@ -81,7 +87,9 @@ final class BookSourceDiagnostics: ObservableObject {
             reports.append(contentsOf: done.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
             // 超时未返回的书源补一条说明，避免报告里凭空少一条。
             for source in slice where !done.contains(where: { $0.sourceID == source.id.uuidString }) {
-                reports.append(timeoutReport(for: source))
+                let report = timeoutReport(for: source)
+                reports.append(report)
+                BookSourceHealthProbe.record(report: report, for: source)
             }
             finished += slice.count
             index += sourceConcurrency
@@ -102,7 +110,8 @@ final class BookSourceDiagnostics: ObservableObject {
     private func timeoutReport(for source: BookSource) -> SourceDiagnosticReport {
         let stages = StageKey.allCases.map { key in
             DiagnosticStage(key: key.rawValue, title: key.title, status: .fail,
-                            detail: "整条链路超时未返回（>150s）", count: 0, milliseconds: 0)
+                            detail: "整条链路超时未返回（>150s）", count: 0, milliseconds: 0,
+                            reason: "timeout")
         }
         return SourceDiagnosticReport(sourceID: source.id.uuidString,
                                       name: source.name,
@@ -114,7 +123,16 @@ final class BookSourceDiagnostics: ObservableObject {
 
     // MARK: - 单源检测
 
-    nonisolated private static func diagnose(source: BookSource, keyword: String?) async -> SourceDiagnosticReport {
+    /// 单源全链路检测入口：详情页「重新检测」与批量检测共用。
+    nonisolated static func diagnoseSingle(source: BookSource,
+                                           kind: BookContentKind,
+                                           keyword: String? = nil) async -> SourceDiagnosticReport {
+        await diagnose(source: source, keyword: keyword, kind: kind)
+    }
+
+    nonisolated private static func diagnose(source: BookSource,
+                                             keyword: String?,
+                                             kind: BookContentKind) async -> SourceDiagnosticReport {
         var stages: [DiagnosticStage] = []
 
         // 1) JSON 解析
@@ -252,7 +270,7 @@ final class BookSourceDiagnostics: ObservableObject {
         // 6) 详情 / 7) 目录 / 8) 正文
         if let book = books.first {
             let detailOutcome = await Self.timed {
-                try await Self.service.detail(for: book, source: source)
+                try await Self.service.detail(for: book, source: source, contentKind: kind)
             }
             let detail = detailOutcome.value
             stages.append(Self.stage(key: .detail,
@@ -278,29 +296,55 @@ final class BookSourceDiagnostics: ObservableObject {
                                     : nil))
 
             if let chapter = chapters.first {
-                let contentOutcome = await Self.timed {
-                    try await Self.service.content(for: chapter, book: book, source: source)
-                }
-                let text = contentOutcome.value?.text ?? ""
-                let quality = ContentQuality.evaluate(text, chapterTitle: chapter.name, bookTitle: book.name)
-                // 只看字数的老标准会让「上一章 / 目录 / 下一页」这类导航块蒙混过关，
-                // 这里要求质量分至少达到 warning 下限，并把具体问题写进报告。
-                let ok = !text.isEmpty && quality.verdict != .fail
-                let detail: String
-                if text.isEmpty {
-                    detail = Self.errorText(contentOutcome.error, fallback: "正文为空")
+                if kind == .comic {
+                    // 漫画正文是图片列表，走漫画链路并记 comicContent，而不是小说 content。
+                    let started = Date()
+                    let result = await ComicContentService().content(for: chapter,
+                                                                     book: book,
+                                                                     source: source)
+                    let ms = Int(Date().timeIntervalSince(started) * 1000)
+                    let images = result.content?.imageURLs ?? []
+                    let locked = result.content?.isLocked == true
+                    let ok = !images.isEmpty || locked
+                    let detail: String
+                    if let error = result.error {
+                        detail = error.errorDescription ?? "未取到图片"
+                    } else if locked {
+                        detail = result.content?.lockedNotice ?? "受限章节"
+                    } else {
+                        detail = "\(images.count) 张图片，首张：\(images.first ?? "")"
+                    }
+                    stages.append(Self.stage(key: .content,
+                                             ok: ok,
+                                             detail: detail,
+                                             count: images.count,
+                                             ms: ms,
+                                             reason: ok ? nil : Self.comicContentReason(result.error)))
                 } else {
-                    detail = "\(quality.characters) 字 / \(quality.paragraphs) 段 · 质量 \(quality.score) 分"
-                        + (quality.issues.isEmpty ? "" : " · " + quality.summary)
-                        + " · 开头：\(text.prefix(18))…"
+                    let contentOutcome = await Self.timed {
+                        try await Self.service.content(for: chapter, book: book, source: source)
+                    }
+                    let text = contentOutcome.value?.text ?? ""
+                    let quality = ContentQuality.evaluate(text, chapterTitle: chapter.name, bookTitle: book.name)
+                    // 只看字数的老标准会让「上一章 / 目录 / 下一页」这类导航块蒙混过关，
+                    // 这里要求质量分至少达到 warning 下限，并把具体问题写进报告。
+                    let ok = !text.isEmpty && quality.verdict != .fail
+                    let detail: String
+                    if text.isEmpty {
+                        detail = Self.errorText(contentOutcome.error, fallback: "正文为空")
+                    } else {
+                        detail = "\(quality.characters) 字 / \(quality.paragraphs) 段 · 质量 \(quality.score) 分"
+                            + (quality.issues.isEmpty ? "" : " · " + quality.summary)
+                            + " · 开头：\(text.prefix(18))…"
+                    }
+                    stages.append(Self.stage(key: .content,
+                                             ok: ok,
+                                             detail: detail,
+                                             count: quality.characters,
+                                             ms: contentOutcome.ms,
+                                             reason: ok ? nil : (quality.verdict == .fail ? "engine" : nil),
+                                             quality: quality.score))
                 }
-                stages.append(Self.stage(key: .content,
-                                    ok: ok,
-                                    detail: detail,
-                                    count: quality.characters,
-                                    ms: contentOutcome.ms,
-                                    reason: ok ? nil : (quality.verdict == .fail ? "engine" : nil),
-                                    quality: quality.score))
             } else {
                 stages.append(.init(key: "content", title: StageKey.content.title, status: .skip,
                                     detail: "没有章节可测", count: 0, milliseconds: 0))
@@ -314,12 +358,16 @@ final class BookSourceDiagnostics: ObservableObject {
 
         // 保证八项顺序固定
         let ordered = StageKey.allCases.compactMap { key in stages.first { $0.key == key.rawValue } }
-        return SourceDiagnosticReport(sourceID: source.id.uuidString,
-                                      name: source.name,
-                                      sourceURL: source.sourceURL,
-                                      exploreKind: exploreKind,
-                                      jsLibBytes: jsLibBytes,
-                                      stages: ordered)
+        let report = SourceDiagnosticReport(sourceID: source.id.uuidString,
+                                            name: source.name,
+                                            sourceURL: source.sourceURL,
+                                            exploreKind: exploreKind,
+                                            jsLibBytes: jsLibBytes,
+                                            stages: ordered)
+        // 检测结果直接写入健康度：服务调用顺带记录的中性结果（如搜索无结果）
+        // 或单次失败不会让整体状态脱离「未检测」，检测完成必须立即体现结论。
+        BookSourceHealthProbe.record(report: report, for: source)
+        return report
     }
 
     // MARK: - 封面
@@ -344,6 +392,16 @@ final class BookSourceDiagnostics: ObservableObject {
         case .transport: return "network"
         case .decode: return "site"
         case .badURL, .emptyURL: return "engine"
+        case .none: return "engine"
+        }
+    }
+
+    nonisolated private static func comicContentReason(_ error: ComicContentError?) -> String {
+        switch error {
+        case .requestFailed: return "network"
+        case .missingComicId, .missingChapterId: return "engine"
+        case .invalidResponse, .emptyImageList, .chapterNotFound: return "site"
+        case .locked: return "auth"
         case .none: return "engine"
         }
     }

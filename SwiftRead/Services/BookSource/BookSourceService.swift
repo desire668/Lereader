@@ -542,21 +542,26 @@ final class BookSourceService {
 
     // MARK: - 详情与目录
 
-    func detail(for book: RemoteBook, source: BookSource) async throws -> RemoteBookDetail {
-        try await loadDetail(for: book, source: source, includeCatalog: true)
+    func detail(for book: RemoteBook,
+                source: BookSource,
+                contentKind: BookContentKind? = nil) async throws -> RemoteBookDetail {
+        try await loadDetail(for: book, source: source, includeCatalog: true, contentKind: contentKind)
     }
 
     /// 只取书籍详情页的元信息（书名、作者、类型、简介、封面、最新章），不解析目录。
     ///
     /// 书架详情页展示简介时使用：搜索列表里的 `intro` 往往只是站点标签，
     /// 完整简介在书籍详情页；为了它重抓整本目录没有必要。
-    func bookInfo(for book: RemoteBook, source: BookSource) async throws -> RemoteBookDetail {
-        try await loadDetail(for: book, source: source, includeCatalog: false)
+    func bookInfo(for book: RemoteBook,
+                  source: BookSource,
+                  contentKind: BookContentKind? = nil) async throws -> RemoteBookDetail {
+        try await loadDetail(for: book, source: source, includeCatalog: false, contentKind: contentKind)
     }
 
     private func loadDetail(for book: RemoteBook,
                             source: BookSource,
-                            includeCatalog: Bool) async throws -> RemoteBookDetail {
+                            includeCatalog: Bool,
+                            contentKind: BookContentKind? = nil) async throws -> RemoteBookDetail {
         guard !book.bookURL.isEmpty, let spec = prepareRequest(book.bookURL,
                                                                 source: source,
                                                                 base: book.requestSpec) else {
@@ -573,9 +578,9 @@ final class BookSourceService {
             taskID: detailTaskID,
             requestURL: spec.url,
             requestContextKey: detailRequestContextKey)
-        let contentKind = BookContentKindDetector.detectCached(source).kind
-        let detailFeature: BookSourceFeature = contentKind == .comic ? .comicDetail : .bookInfo
-        let tocFeature: BookSourceFeature = contentKind == .comic ? .comicToc : .toc
+        let resolvedKind = contentKind ?? BookContentKindDetector.detectCached(source).kind
+        let detailFeature: BookSourceFeature = resolvedKind == .comic ? .comicDetail : .bookInfo
+        let tocFeature: BookSourceFeature = resolvedKind == .comic ? .comicToc : .toc
         let detailStarted = Date()
         let detailContext = LegadoRuleContext(
             source: source,
@@ -3666,6 +3671,14 @@ final class BookSourceService {
         headerLock.lock()
         headerCache = headerCache.filter { $0.value.sourceID != sourceID }
         headerLock.unlock()
+    }
+
+    /// 书源定义（尤其是地址 / 规则）变更后让分类、列表与请求头缓存整体失效。
+    func invalidateCaches(for sourceID: UUID) {
+        categoryCache[sourceID] = nil
+        let prefix = "\(sourceID)-"
+        listCache = listCache.filter { !$0.key.hasPrefix(prefix) }
+        invalidateHeaderCache(for: sourceID)
     }
 
     /// 地址规则本身是脚本时（`<js>...</js>` / `@js:`）求值成真实地址。

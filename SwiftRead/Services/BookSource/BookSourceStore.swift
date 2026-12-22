@@ -149,7 +149,7 @@ final class BookSourceStore: ObservableObject {
         guard let index = sources.firstIndex(where: { $0.id == source.id }) else { return }
         sources[index] = source
         InferenceStore.shared.invalidate(sourceID: source.id)
-        BookSourceService.shared.invalidateHeaderCache(for: source.id)
+        BookSourceService.shared.invalidateCaches(for: source.id)
         persist()
     }
 
@@ -185,7 +185,7 @@ final class BookSourceStore: ObservableObject {
                 let merged = BookSourceMaintenance.merged(item, onto: sources[index])
                 sources[index] = merged
                 InferenceStore.shared.invalidate(sourceID: merged.id)
-                BookSourceService.shared.invalidateHeaderCache(for: merged.id)
+                BookSourceService.shared.invalidateCaches(for: merged.id)
                 outcome.replaced += 1
             }
         }
@@ -235,7 +235,7 @@ final class BookSourceStore: ObservableObject {
             BookSourceHealthManager.shared.remove(sourceID: $0.id)
             BookSourceWeightStore.shared.remove($0.id)
             InferenceStore.shared.invalidate(sourceID: $0.id)
-            BookSourceService.shared.invalidateHeaderCache(for: $0.id)
+            BookSourceService.shared.invalidateCaches(for: $0.id)
         }
         persist()
     }
@@ -248,7 +248,7 @@ final class BookSourceStore: ObservableObject {
             BookSourceHealthManager.shared.remove(sourceID: $0.id)
             BookSourceWeightStore.shared.remove($0.id)
             InferenceStore.shared.invalidate(sourceID: $0.id)
-            BookSourceService.shared.invalidateHeaderCache(for: $0.id)
+            BookSourceService.shared.invalidateCaches(for: $0.id)
         }
         persist()
     }

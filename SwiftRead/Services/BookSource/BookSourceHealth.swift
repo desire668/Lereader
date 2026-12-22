@@ -280,7 +280,9 @@ struct BookSourceFeatureHealth: Codable, Equatable, Sendable {
         if consecutiveFailures >= 2 || requiresRecovery {
             return .degraded
         }
-        return successes > 0 ? .healthy : .unknown
+        if successes > 0 { return .healthy }
+        // 失败过但从未成功：已经检测过且没通过，不能显示成「未检测」。
+        return failures > 0 ? .degraded : .unknown
     }
 }
 

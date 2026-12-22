@@ -291,13 +291,21 @@ struct BookSourceDetailView: View {
         isProbing = true
         probeMessage = nil
         let target = live
+        // 按书源实际类型检测对应链路的全部功能项（手动覆盖 → 声明 → 规则）。
+        let kind = BookSourceContentKindStore.shared.kind(of: target)
         Task { @MainActor in
-            let result = await BookSourceHealthProbe.probe(source: target)
+            let report = await BookSourceDiagnostics.diagnoseSingle(source: target, kind: kind)
             isProbing = false
-            probeMessage = result.success
-                ? "连接正常（\(result.latencyMs) ms）"
-                : "检测失败：\(result.message)"
+            probeMessage = Self.probeSummary(report)
         }
+    }
+
+    private static func probeSummary(_ report: SourceDiagnosticReport) -> String {
+        if report.scored == 0 { return "未配置可检测的规则" }
+        if report.failCount == 0 { return "全部通过（\(report.passCount)/\(report.scored)）" }
+        let failed = report.stages.filter { $0.status == .fail }
+        let first = failed.first?.title ?? "检测失败"
+        return "\(report.passCount)/\(report.scored) 项通过，\(failed.count) 项失败：\(first)"
     }
 
     private func capabilityRow(_ title: String, _ configured: Bool) -> some View {

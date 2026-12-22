@@ -56,6 +56,45 @@ enum BookSourceHealthProbe {
         return .search
     }
 
+    /// 把一次批量检测的结果写入健康度。
+    ///
+    /// 批量检测此前只依赖各阶段服务调用顺带上报，搜索无结果、单次失败等
+    /// 中性或不足两次的结果不会改变「未检测」状态。这里复用单源探测的
+    /// 功能归类和健康记录入口，让检测完成后健康度立即反映检测结论。
+    static func record(report: SourceDiagnosticReport, for source: BookSource) {
+        // 只有 JSON 解析这一项可测时没有实际请求，不据此判定书源健康。
+        let testedNetwork = report.stages.contains { $0.key != "json" && $0.status != .skip }
+        guard report.scored > 0, testedNetwork else { return }
+        let feature = probeFeature(for: source)
+        if report.failCount == 0 {
+            let latency = report.stages.reduce(0) { $0 + max(0, $1.milliseconds) }
+            BookSourceHealthManager.shared.recordSuccess(sourceID: source.id,
+                                                         feature: feature,
+                                                         latencyMs: latency)
+            return
+        }
+        let reason = report.stages.first { $0.status == .fail }?.reason
+        BookSourceHealthManager.shared.recordFailure(sourceID: source.id,
+                                                     feature: feature,
+                                                     category: category(forReason: reason))
+    }
+
+    static func category(forReason reason: String?) -> BookSourceHealthErrorCategory {
+        switch reason {
+        case "timeout": return .timeout
+        case "network": return .network
+        case "blocked": return .http403
+        case "certificate": return .certificate
+        case "auth", "login_required", "paid": return .authentication
+        case "rate_limited": return .http429
+        case "engine": return .ruleMismatch
+        case "unsupported": return .invalidConfiguration
+        case "cancelled": return .cancelled
+        case "site": return .emptyContent
+        default: return .unknown
+        }
+    }
+
     private static func record(source: BookSource,
                                outcome: BookSourceHealthOutcome,
                                latencyMs: Int) {

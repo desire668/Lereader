@@ -295,25 +295,46 @@ final class BookSourceVariableStore {
     ///
     /// 不迁的话，登录 token 与动态域名会留在旧作用域里，改完地址就像掉登录；
     /// 新地址已有变量时以新地址为准（正常情况下不会出现，地址在编辑时已做唯一校验）。
-    func migrateScope(from oldKey: String, to newKey: String) {
+    /// 把某个书源作用域下的变量整体迁到新作用域。
+    ///
+    /// `transformValue` 用于更换域名时同步替换变量值与书籍作用域键里的旧域名；
+    /// 默认原样迁移。新作用域已有同名键时保留新值，缺失的键由旧值补齐。
+    func migrateScope(from oldKey: String,
+                      to newKey: String,
+                      transformValue: ((String) -> String)? = nil) {
         guard !oldKey.isEmpty, !newKey.isEmpty, oldKey != newKey else { return }
         lock.lock()
-        if let values = storage[oldKey], !values.isEmpty, storage[newKey] == nil {
-            storage[newKey] = values
+        func migrated(_ values: [String: String]) -> [String: String] {
+            guard let transformValue else { return values }
+            return values.mapValues(transformValue)
+        }
+        if let values = storage[oldKey], !values.isEmpty {
+            var merged = storage[newKey] ?? [:]
+            for (key, value) in migrated(values) where merged[key] == nil {
+                merged[key] = value
+            }
+            storage[newKey] = merged.isEmpty ? nil : merged
         }
         storage[oldKey] = nil
-        if let values = exploreInfoStorage[oldKey],
-           !values.isEmpty,
-           exploreInfoStorage[newKey] == nil {
-            exploreInfoStorage[newKey] = values
+        if let values = exploreInfoStorage[oldKey], !values.isEmpty {
+            var merged = exploreInfoStorage[newKey] ?? [:]
+            for (key, value) in migrated(values) where merged[key] == nil {
+                merged[key] = value
+            }
+            exploreInfoStorage[newKey] = merged.isEmpty ? nil : merged
         }
         exploreInfoStorage[oldKey] = nil
         let oldPrefix = oldKey + Self.bookScopeSeparator
         for key in Array(bookStorage.keys) where key.hasPrefix(oldPrefix) {
             let suffix = String(key.dropFirst(oldPrefix.count))
-            let newKeyValue = newKey + Self.bookScopeSeparator + suffix
-            if bookStorage[newKeyValue] == nil, let values = bookStorage[key] {
-                bookStorage[newKeyValue] = values
+            let migratedSuffix = transformValue?(suffix) ?? suffix
+            let newKeyValue = newKey + Self.bookScopeSeparator + migratedSuffix
+            if let values = bookStorage[key], !values.isEmpty {
+                var merged = bookStorage[newKeyValue] ?? [:]
+                for (field, value) in migrated(values) where merged[field] == nil {
+                    merged[field] = value
+                }
+                bookStorage[newKeyValue] = merged.isEmpty ? nil : merged
             }
             bookStorage[key] = nil
         }

@@ -1088,5 +1088,34 @@ extension UnitTests {
               LegadoRuleEngine.value("text##{{book.name}}", in: m23RegexTemplateNode,
                                      context: m23RegexTemplateCtx),
               "第一章")
+
+        let m23CommaDoc = HTMLDocument.parse("""
+        <div id="class-list"><dl><dd><a href="/book_1/">甲书</a></dd></dl></div>
+        <div id="author_list"><dl><dt><a href="/book_2/">乙书</a></dt></dl></div>
+        <div class="index-hot"><dl><dd><a href="/book_3/">丙书</a></dd></dl></div>
+        """)
+        let m23CommaNodes = m23CommaDoc.select(
+            "#class-list dd a[href^='/book_'], #author_list dt a[href^='/book_'], .index-hot dd a[href^='/book_']")
+        check("M23 逗号选择器并集数量", "\(m23CommaNodes.count)", "3")
+        check("M23 逗号选择器按文档顺序",
+              m23CommaNodes.map(\.jsoupText).joined(separator: ","), "甲书,乙书,丙书")
+        let m23AttrCommaDoc = HTMLDocument.parse(#"<a title="a,b">属性逗号</a>"#)
+        check("M23 属性值中的逗号不拆选择器",
+              "\(m23AttrCommaDoc.select(#"a[title="a,b"]"#).count)", "1")
+
+        let m23ElementDoc = HTMLDocument.parse("""
+        <dl>
+          <dt><span class="list-author"><a>作者甲</a></span></dt>
+          <dd>
+            <span class="list-author"><a>作者甲</a></span>
+            <a href="/book_1/">书甲</a>
+          </dd>
+        </dl>
+        """)
+        let m23ElementNodes = m23ElementDoc.select("dd a[href^='/book_']")
+        let m23ElementRule = #"<js>(function(){var p=result.parent();var a=p.select('.list-author a');return a.size()>0?String(a.first().text()).trim():'';})()</js>"#
+        check("M23 节点 JS result 保留 parent/select",
+              LegadoRuleEngine.value(m23ElementRule, in: m23ElementNodes, context: m23Ctx),
+              "作者甲")
     }
 }

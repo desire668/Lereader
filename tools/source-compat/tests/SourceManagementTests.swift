@@ -92,6 +92,85 @@ extension UnitTests {
                                                                  originalID: originalID)
             check("合法编辑通过校验", legalEdit == nil ? "nil" : legalEdit!, "nil")
 
+            // 更换域名迁移：规则、地址、请求头与 rawJSON 中的旧域名一起替换，
+            // 相似域名与无关内容不受影响。
+            do {
+                let oldURL = "https://www.old.example"
+                let newURL = "https://www.new.example"
+                let object: [String: Any] = [
+                    "bookSourceName": "换域名源",
+                    "bookSourceUrl": oldURL,
+                    "bookSourceType": 0,
+                    "exploreUrl": "分类::https://www.old.example/list/{{page}}",
+                    "searchUrl": "https://old.example/search?q={{key}}",
+                    "header": "{\"Referer\":\"https://www.old.example/\"}",
+                    "loginUrl": "https://old.example/login",
+                    "ruleSearch": ["bookList": "https://img.old.example/list", "name": "tag.a@text"],
+                    "ruleContent": ["content": "tag.div@text"],
+                    "bookSourceComment": "旧域名 https://www.old.example 与 notold.example"
+                ]
+                let raw = try! JSONSerialization.data(withJSONObject: object)
+                let source = BookSource(id: UUID(), name: "换域名源", group: "", sourceURL: oldURL,
+                                        type: 0, enabled: true, enabledExplore: true,
+                                        exploreURL: object["exploreUrl"] as! String,
+                                        searchURL: object["searchUrl"] as! String,
+                                        header: object["header"] as! String, comment: "",
+                                        weight: 0, lastUpdateTime: 0, importedAt: Date(),
+                                        collectionName: nil, rawJSON: raw)
+                let migrated = BookSourceMaintenance.migratedSource(source, toURL: newURL)
+                check("换域名：地址更新", migrated.sourceURL, newURL)
+                check("换域名：发现地址替换",
+                      migrated.exploreURL, "分类::https://www.new.example/list/{{page}}")
+                check("换域名：搜索地址替换",
+                      migrated.searchURL, "https://new.example/search?q={{key}}")
+                check("换域名：请求头替换",
+                      migrated.header, "{\"Referer\":\"https://www.new.example/\"}")
+                let json = migrated.jsonObject
+                check("换域名：rawJSON 地址同步", json["bookSourceUrl"] as? String ?? "", newURL)
+                check("换域名：登录地址替换",
+                      json["loginUrl"] as? String ?? "", "https://new.example/login")
+                let searchRule = json["ruleSearch"] as? [String: Any]
+                check("换域名：规则里子域名替换",
+                      searchRule?["bookList"] as? String ?? "", "https://img.new.example/list")
+                checkContains("换域名：相似域名不误伤",
+                              json["bookSourceComment"] as? String ?? "", "notold.example")
+                check("换域名：注释旧域名也迁移",
+                      (json["bookSourceComment"] as? String ?? "").contains("https://www.new.example") ? "yes" : "no",
+                      "yes")
+
+                let transform = BookSourceMaintenance.domainReplacer(from: oldURL, to: newURL)
+                let variableDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("booksource-domain-vars-\(UUID().uuidString)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: variableDir, withIntermediateDirectories: true)
+                let variables = BookSourceVariableStore(directory: variableDir)
+                variables.setVariable("https://old.example/api", key: "api", for: oldURL)
+                variables.migrateScope(from: oldURL, to: newURL, transformValue: transform)
+                check("换域名：变量迁移并替换值",
+                      variables.variable("api", for: newURL) ?? "",
+                      "https://new.example/api")
+                check("换域名：旧变量作用域清空",
+                      variables.variable("api", for: oldURL) ?? "nil", "nil")
+                try? FileManager.default.removeItem(at: variableDir)
+
+                let cookieDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("booksource-domain-cookies-\(UUID().uuidString)", isDirectory: true)
+                let cookies = BookSourceCookieStore(directory: cookieDir)
+                let now = Date(timeIntervalSince1970: 1_800_000_000)
+                cookies.store([WebCookie(name: "sid", value: "token", domain: "old.example",
+                                         path: "/", expires: now.addingTimeInterval(3600),
+                                         hostOnly: false)],
+                              scope: oldURL, now: now)
+                cookies.migrateScope(from: oldURL, to: newURL,
+                                     rewritingDomain: transform, now: now)
+                let newCookieURL = URL(string: "https://www.new.example/book")!
+                check("换域名：Cookie 迁移到新作用域",
+                      cookies.cookieHeader(for: newCookieURL, scope: newURL, now: now), "sid=token")
+                check("换域名：旧 Cookie 作用域清空",
+                      cookies.cookieHeader(for: URL(string: "https://www.old.example/book")!,
+                                           scope: oldURL, now: now), "")
+                try? FileManager.default.removeItem(at: cookieDir)
+            }
+
             var edited = store.source(id: originalID)!
             let oldURL = edited.sourceURL
             edited.name = "编辑后的源"

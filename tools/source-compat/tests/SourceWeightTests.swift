@@ -148,6 +148,11 @@ extension UnitTests {
         check("M25 首次成功进入正常",
               health.status(sourceID: healthID, feature: .search).rawValue,
               "healthy")
+        let firstFailID = UUID()
+        health.record(sourceID: firstFailID, feature: .search, outcome: .failure(.timeout))
+        check("M25 首次失败显示降级而不是未检测",
+              health.status(sourceID: firstFailID, feature: .search).rawValue,
+              "degraded")
         check("M25 成功记录最近成功时间",
               health.featureHealth(sourceID: healthID, feature: .search)?.lastSuccessAt != nil ? "yes" : "no",
               "yes")

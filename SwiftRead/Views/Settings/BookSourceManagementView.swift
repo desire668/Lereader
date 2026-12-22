@@ -55,6 +55,35 @@ struct BookSourceManagementView: View {
 
     // MARK: 批量检测结果
     @State private var showDetectSummary = false
+    /// 书源健康状态筛选（仅多选管理时显示）。
+    @State private var healthFilter: HealthFilter = .all
+
+    private enum HealthFilter: String, CaseIterable, Identifiable {
+        case all
+        case healthy
+        case unknown
+        case degraded
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .all: return "全部"
+            case .healthy: return "正常"
+            case .unknown: return "未检测"
+            case .degraded: return "降级"
+            }
+        }
+
+        func matches(_ status: BookSourceHealthStatus) -> Bool {
+            switch self {
+            case .all: return true
+            case .healthy: return status == .healthy
+            case .unknown: return status == .unknown
+            case .degraded: return status == .degraded
+            }
+        }
+    }
 
     private var accent: Color { Color(hex: appSettings.appAccentHex) }
     private var sortMode: BookSourceSortMode {
@@ -73,11 +102,14 @@ struct BookSourceManagementView: View {
                     || $0.group.localizedCaseInsensitiveContains(searchText)
             }
         }
+        let scoped = healthFilter == .all
+            ? base
+            : base.filter { healthFilter.matches(overallHealth(for: $0)) }
         switch sortMode {
         case .smart:
-            return BookSourceScheduler.orderedForManagement(base, feature: nil)
+            return BookSourceScheduler.orderedForManagement(scoped, feature: nil)
         case .weight:
-            return base.sorted { lhs, rhs in
+            return scoped.sorted { lhs, rhs in
                 let lw = effectiveWeight(for: lhs)
                 let rw = effectiveWeight(for: rhs)
                 if lw != rw { return lw > rw }
@@ -87,9 +119,9 @@ struct BookSourceManagementView: View {
                 return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
         case .name:
-            return base.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            return scoped.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         case .health:
-            return base.sorted { lhs, rhs in
+            return scoped.sorted { lhs, rhs in
                 let lh = overallHealth(for: lhs).scheduleRank
                 let rh = overallHealth(for: rhs).scheduleRank
                 if lh != rh { return lh < rh }
@@ -154,12 +186,41 @@ struct BookSourceManagementView: View {
         HStack {
             if isSelectionMode {
                 Text("已选 \(selectedIDs.count) / \(store.sources.count)")
+                Spacer()
+                healthFilterMenu
             } else {
                 Text("已导入 \(store.sources.count) 个书源")
                 Spacer()
                 Text("已启用 \(store.enabledCount)")
             }
         }
+    }
+
+    private var healthFilterMenu: some View {
+        Menu {
+            ForEach(HealthFilter.allCases) { option in
+                Button {
+                    healthFilter = option
+                } label: {
+                    if healthFilter == option {
+                        Label(option.title, systemImage: "checkmark")
+                    } else {
+                        Text(option.title)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(healthFilter == .all ? "筛选" : healthFilter.title)
+                    .font(.system(size: 13, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(healthFilter == .all ? Color.secondary : accent)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("筛选书源状态")
     }
 
     var body: some View {
@@ -340,11 +401,13 @@ struct BookSourceManagementView: View {
     private func enterSelectionMode() {
         isSelectionMode = true
         selectedIDs = []
+        healthFilter = .all
     }
 
     private func exitSelectionMode() {
         isSelectionMode = false
         selectedIDs = []
+        healthFilter = .all
     }
 
     private func toggleSelection(_ id: UUID) {
@@ -979,21 +1042,30 @@ struct BookSourceEditView: View {
             errorMessage = problem
             return
         }
-        var updated = source
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 更换域名时同步迁移规则里的旧域名、分类 / 搜索地址与请求头。
+        var updated = BookSourceMaintenance.migratedSource(source, toURL: trimmedURL)
         updated.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.group = group.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.sourceURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         store.update(updated)
         // 地址或名称变了，书架里的 RemoteBookLink 要跟着改，否则按 URL 兜底会失效。
         RemoteShelfService.migrateLinks(from: source, to: updated, context: context)
         if source.sourceURL != updated.sourceURL {
-            // 变量按地址归档：不迁的话改完地址等于把登录 token / 动态域名丢了。
+            let transform = BookSourceMaintenance.domainReplacer(from: source.sourceURL,
+                                                                 to: updated.sourceURL)
+            // 变量按地址归档：连键带值一起迁，值里的旧域名也替换掉。
             BookSourceVariableStore.shared.migrateScope(from: source.sourceURL,
-                                                        to: updated.sourceURL)
+                                                        to: updated.sourceURL,
+                                                        transformValue: transform)
+            // Cookie 同样按地址归档，域名跟着一起迁移，登录态不会因换域名丢失。
+            BookSourceCookieStore.shared.migrateScope(from: source.cookieScope,
+                                                      to: updated.cookieScope,
+                                                      rewritingDomain: transform)
         }
         // 类型覆盖按「新地址」落库：地址变了以后识别记录也要跟着搬，
         // 否则用户的手动选择会留在旧键上，等于白设。
         kindStore.setOverride(kindOverride, for: updated)
+        kindStore.prune(keeping: store.sources)
         // 类型变了要同步书架里已有的书籍，否则旧书还按旧类型进阅读器。
         RemoteShelfService.syncComicFlag(for: updated, kind: kindStore.kind(of: updated), context: context)
         dismiss()

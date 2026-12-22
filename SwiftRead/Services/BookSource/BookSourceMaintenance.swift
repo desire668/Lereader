@@ -187,6 +187,122 @@ enum BookSourceMaintenance {
         return nil
     }
 
+    // MARK: - 更换域名迁移
+
+    /// 编辑书源地址时迁移域名：规则、原始 JSON、分类 / 搜索地址与请求头里
+    /// 指向旧域名的绝对地址都会替换成新域名，并同步 rawJSON 的 bookSourceUrl。
+    ///
+    /// 只替换主机名，不改变协议、路径、端口等其余部分；旧域名没有变化时
+    /// 仅同步地址。替换按域名边界匹配，不会误伤包含旧域名的其他域名。
+    static func migratedSource(_ source: BookSource, toURL newURL: String) -> BookSource {
+        let oldURL = source.sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNew = newURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard oldURL != trimmedNew else { return source }
+        let transform = domainReplacer(from: oldURL, to: trimmedNew)
+
+        var updated = source
+        updated.sourceURL = trimmedNew
+        updated.exploreURL = transform(source.exploreURL)
+        updated.searchURL = transform(source.searchURL)
+        updated.header = transform(source.header)
+        updated.comment = transform(source.comment)
+
+        let object = source.jsonObject
+        if !object.isEmpty,
+           let migrated = transformJSONValue(object, using: transform) as? [String: Any] {
+            var merged = migrated
+            merged["bookSourceUrl"] = trimmedNew
+            if let data = try? JSONSerialization.data(withJSONObject: merged, options: []) {
+                updated.rawJSON = data
+            }
+        }
+        return updated
+    }
+
+    /// 生成「旧主机名 → 新主机名」的文本替换函数。
+    ///
+    /// `www.old.com` / `old.com` 这类省略写法、以及子域名（`img.old.com`）
+    /// 都会按新主机名的对应形式替换；主机相同则返回恒等变换。
+    static func domainReplacer(from oldURL: String, to newURL: String) -> (String) -> String {
+        let oldHost = URL(string: oldURL.trimmingCharacters(in: .whitespacesAndNewlines))?
+            .host?.lowercased() ?? ""
+        let newHost = URL(string: newURL.trimmingCharacters(in: .whitespacesAndNewlines))?
+            .host?.lowercased() ?? ""
+        guard !oldHost.isEmpty, !newHost.isEmpty, oldHost != newHost else { return { $0 } }
+
+        var pairs: [(String, String)] = [(oldHost, newHost)]
+        if oldHost.hasPrefix("www.") {
+            let oldBare = String(oldHost.dropFirst(4))
+            let newBare = newHost.hasPrefix("www.") ? String(newHost.dropFirst(4)) : newHost
+            if oldBare != newBare { pairs.append((oldBare, newBare)) }
+        }
+        if newHost.hasPrefix("www.") {
+            let oldWithWWW = "www." + (oldHost.hasPrefix("www.") ? String(oldHost.dropFirst(4)) : oldHost)
+            if oldWithWWW != oldHost { pairs.append((oldWithWWW, newHost)) }
+        }
+
+        let map = Dictionary(uniqueKeysWithValues: pairs.map { ($0.0.lowercased(), $0.1) })
+        let pattern = "(?<![A-Za-z0-9-])(?:"
+            + pairs.map { NSRegularExpression.escapedPattern(for: $0.0) }.joined(separator: "|")
+            + ")(?![A-Za-z0-9.-])"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return { $0 }
+        }
+
+        return { text in
+            guard !text.isEmpty else { return text }
+            let ns = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            guard !matches.isEmpty else { return text }
+            var result = ""
+            var cursor = 0
+            for match in matches {
+                let range = match.range
+                if range.location > cursor {
+                    result += ns.substring(with: NSRange(location: cursor,
+                                                         length: range.location - cursor))
+                }
+                let token = ns.substring(with: range)
+                result += map[token.lowercased()] ?? token
+                cursor = range.location + range.length
+            }
+            if cursor < ns.length {
+                result += ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
+            }
+            return result
+        }
+    }
+
+    /// 把请求规格里所有可能含地址的文本字段按替换函数迁移。
+    static func migratedRequestSpec(_ spec: LegadoRequestSpec,
+                                    using transform: (String) -> String) -> LegadoRequestSpec {
+        var result = spec
+        result.url = transform(spec.url)
+        result.body = spec.body.map(transform)
+        result.headers = spec.headers.mapValues(transform)
+        result.bodyJs = spec.bodyJs.map(transform)
+        result.js = spec.js.map(transform)
+        result.webJs = spec.webJs.map(transform)
+        return result
+    }
+
+    private static func transformJSONValue(_ value: Any,
+                                           using transform: (String) -> String) -> Any {
+        if let text = value as? String { return transform(text) }
+        if let array = value as? [Any] {
+            return array.map { transformJSONValue($0, using: transform) }
+        }
+        if let dictionary = value as? [String: Any] {
+            var result: [String: Any] = [:]
+            result.reserveCapacity(dictionary.count)
+            for (key, item) in dictionary {
+                result[key] = transformJSONValue(item, using: transform)
+            }
+            return result
+        }
+        return value
+    }
+
     // MARK: - 能力概览
 
     /// capabilities 的进程内缓存：键包含 rawJSON 指纹，书源定义一变自动失效。

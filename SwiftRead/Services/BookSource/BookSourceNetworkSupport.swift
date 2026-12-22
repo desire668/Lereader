@@ -1015,6 +1015,45 @@ final class BookSourceCookieStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 书源地址变更时迁移 Cookie：旧作用域的 Cookie 搬到新作用域，
+    /// 并按 `rewritingDomain`（更换域名时传入）同步改写 Cookie 域名。
+    func migrateScope(from oldScope: String?,
+                      to newScope: String?,
+                      rewritingDomain transform: ((String) -> String)? = nil,
+                      now: Date = Date()) {
+        guard let oldKey = Self.normalizedScope(oldScope),
+              let newKey = Self.normalizedScope(newScope),
+              oldKey != newKey else { return }
+        lock.lock()
+        let oldCookies = storage[oldKey] ?? []
+        if !oldCookies.isEmpty {
+            let migrated = oldCookies.map { cookie -> WebCookie in
+                guard let transform else { return cookie }
+                let domain = WebCookieJar.normalizeDomain(transform(cookie.domain))
+                return WebCookie(name: cookie.name,
+                                 value: cookie.value,
+                                 domain: domain,
+                                 path: cookie.path,
+                                 secure: cookie.secure,
+                                 httpOnly: cookie.httpOnly,
+                                 expires: cookie.expires,
+                                 sameSite: cookie.sameSite,
+                                 hostOnly: cookie.hostOnly)
+            }
+            let merged = WebCookieJar.merge(storage[newKey] ?? [], migrated, now: now)
+            if merged.isEmpty {
+                storage.removeValue(forKey: newKey)
+            } else {
+                storage[newKey] = merged
+            }
+        }
+        storage.removeValue(forKey: oldKey)
+        cookieRevision += 1
+        let snapshot = storage
+        persist(snapshot)
+        lock.unlock()
+    }
+
     func all(scope: String?, now: Date = Date()) -> [WebCookie] {
         guard let key = Self.normalizedScope(scope) else { return [] }
         lock.lock()

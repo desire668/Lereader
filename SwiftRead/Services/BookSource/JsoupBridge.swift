@@ -31,7 +31,8 @@ final class DOMRegistry {
 /// 底层复用项目已有的 HTMLEngine，不引入第二套 HTML 解析器。
 enum JsoupBridge {
 
-    static func install(in js: JSContext) {
+    @discardableResult
+    static func install(in js: JSContext) -> DOMRegistry {
         let registry = DOMRegistry()
 
         let parse: @convention(block) (String) -> Int = { html in
@@ -112,6 +113,7 @@ enum JsoupBridge {
         }
 
         js.evaluateScript(facade)
+        return registry
     }
 
     /// 纯 JS 外壳：把原生句柄包装成 jsoup 风格的链式 API。
@@ -171,7 +173,8 @@ enum JsoupBridge {
         org.jsoup.Jsoup = {
             parse: function (html) { return element(__dom.__parse(String(html))); },
             parseBodyFragment: function (html) { return element(__dom.__parse(String(html))); },
-            parseBodyFragmentRelaxed: function (html) { return element(__dom.__parse(String(html))); }
+            parseBodyFragmentRelaxed: function (html) { return element(__dom.__parse(String(html))); },
+            __elementFromHandle: function (handle) { return element(Number(handle)); }
         };
     })();
     """

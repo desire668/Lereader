@@ -53,7 +53,12 @@ final class LegadoJavaScriptEngine {
                       text: String?,
                       context: LegadoRuleContext) -> [String] {
         let html = nodes.map(\.outerHTML).joined()
-        return evaluate(code, result: html.isEmpty ? (text ?? "") : html, context: context)
+        let resultNode = nodes.count == 1 && Self.prefersElementResult(code) ? nodes[0] : nil
+        return evaluate(code,
+                        result: html.isEmpty ? (text ?? "") : html,
+                        resultObject: nil,
+                        resultNode: resultNode,
+                        context: context)
     }
 
     /// 逐项 JSON 规则：`result` 绑成对象（`result.id` / `result.name` 这类写法要求它是对象）。
@@ -92,6 +97,7 @@ final class LegadoJavaScriptEngine {
                   result input: String,
                   resultObject: Any?,
                   resultItems: [String]? = nil,
+                  resultNode: HTMLNode? = nil,
                   context: LegadoRuleContext,
                   preserveEmpty: Bool = false) -> [String] {
         var output: [String] = []
@@ -159,7 +165,14 @@ final class LegadoJavaScriptEngine {
             self.installJavaBridge(in: js, source: context.source, context: context)
             self.installPolyfills(in: js)
             LegadoJavaRuntime.install(in: js, source: context.source)
-            JsoupBridge.install(in: js)
+            let domRegistry = JsoupBridge.install(in: js)
+            if let resultNode {
+                let handle = domRegistry.handle(for: resultNode)
+                if let element = js.evaluateScript(
+                    "org.jsoup.Jsoup.__elementFromHandle(\(handle))") {
+                    js.setObject(element, forKeyedSubscript: "result" as NSString)
+                }
+            }
             self.installExploreInfoMap(in: js, source: context.source)
             self.installScriptLibrary(in: js, source: context.source, context: context)
 
@@ -254,6 +267,22 @@ final class LegadoJavaScriptEngine {
             outputBytes: output.reduce(0) { $0 + $1.utf8.count },
             nodeCount: output.count)
         return output
+    }
+
+    /// 纯节点规则里，书源常用 `result.parent()` / `result.select(...)` 等 Jsoup Element API。
+    /// 这类脚本不能只收到 HTML 字符串；普通字符串脚本仍保持原有 result 语义。
+    private static func prefersElementResult(_ code: String) -> Bool {
+        let lower = code.lowercased()
+        let markers = [
+            "result.parent(", "result.select(", "result.selectfirst(",
+            "result.tagname(", "result.previouselementsibling(",
+            "result.nextelementsibling(", "result.attr(", "result.hasattr(",
+            "result.hasclass(", "result.children(", "result.child(",
+            "result.first(", "result.last(", "result.size(", "result.get(",
+            "result.text(", "result.owntext(", "result.html(",
+            "result.outerhtml(", "result.id(", "result.val("
+        ]
+        return markers.contains { lower.contains($0) }
     }
 
     /// 同一规则连续处理多个 JSON 项时复用同一个 JSContext。

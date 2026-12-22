@@ -377,6 +377,16 @@ final class HTMLDocument {
         if XPathEngine.isXPath(normalized) {
             return XPathEngine.evaluate(normalized, in: root)
         }
+        // Jsoup / CSS 的逗号选择器是并集（`A, B, C`），不是单个复合选择器。
+        // 结果按文档顺序去重；同一元素被多个分支命中只保留一次。
+        let groups = Self.splitTopLevel(normalized, separator: ",")
+        if groups.count > 1 {
+            let collected = groups.flatMap { group -> [HTMLNode] in
+                let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? [] : select(trimmed)
+            }
+            return Self.uniqueInDocumentOrder(collected, root: root)
+        }
         let steps = normalized.split(separator: "@", omittingEmptySubsequences: false).map(String.init)
         for rawStep in steps {
             let step = rawStep.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -419,9 +429,9 @@ final class HTMLDocument {
     /// 按顶层 `||` / `&&` 切分选择器，保留属性值和伪类括号内的内容。
     private static func splitTopLevel(_ selector: String,
                                       separator: String) -> [String] {
-        guard separator.count == 2 else { return [selector] }
+        let separatorChars = Array(separator)
+        guard !separatorChars.isEmpty else { return [selector] }
         let chars = Array(selector)
-        let first = Array(separator)[0]
         var parts: [String] = []
         var buffer = ""
         var depth = 0
@@ -446,18 +456,45 @@ final class HTMLDocument {
             } else if ch == "]" || ch == ")" {
                 depth = max(0, depth - 1)
             }
-            if depth == 0, ch == first, index + 1 < chars.count,
-               chars[index + 1] == first {
-                parts.append(buffer)
-                buffer = ""
-                index += 2
-                continue
+            if depth == 0, index + separatorChars.count <= chars.count {
+                var matched = true
+                for offset in 0..<separatorChars.count
+                where chars[index + offset] != separatorChars[offset] {
+                    matched = false
+                    break
+                }
+                if matched {
+                    parts.append(buffer)
+                    buffer = ""
+                    index += separatorChars.count
+                    continue
+                }
             }
             buffer.append(ch)
             index += 1
         }
         parts.append(buffer)
         return parts
+    }
+
+    private static func uniqueInDocumentOrder(_ nodes: [HTMLNode],
+                                              root: HTMLNode) -> [HTMLNode] {
+        let wanted = Set(nodes.map(ObjectIdentifier.init))
+        var seen = Set<ObjectIdentifier>()
+        var output: [HTMLNode] = []
+        for node in [root] + root.descendants() {
+            let id = ObjectIdentifier(node)
+            if wanted.contains(id), seen.insert(id).inserted {
+                output.append(node)
+            }
+        }
+        // 选择器链末端的合成文本节点不在 DOM 树里（例如 `a@href, img@src`），
+        // 按原选择器命中顺序补回。
+        for node in nodes {
+            let id = ObjectIdentifier(node)
+            if seen.insert(id).inserted { output.append(node) }
+        }
+        return output
     }
 
     /// - Parameter includeSelf: 逐项规则（目录项 / 列表项）求值时，首个步骤允许命中节点自身。
