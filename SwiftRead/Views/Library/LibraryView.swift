@@ -601,7 +601,7 @@ struct LibraryView: View {
 
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Section("书架排序") {
+                    Menu {
                         ForEach(BookSortOrder.allCases) { order in
                             Button {
                                 vm.sortOrder = order
@@ -613,7 +613,16 @@ struct LibraryView: View {
                                 }
                             }
                         }
+                    } label: {
+                        Label("书架排序", systemImage: "arrow.up.arrow.down")
                     }
+
+                    Button {
+                        enterManagement()
+                    } label: {
+                        Label("书籍管理", systemImage: "checkmark.circle")
+                    }
+                    .disabled(books.isEmpty)
 
                     Section {
                         Button {
@@ -627,12 +636,6 @@ struct LibraryView: View {
                         } label: {
                             Label("导入书籍", systemImage: "square.and.arrow.down")
                         }
-                        Button {
-                            enterManagement()
-                        } label: {
-                            Label("书籍管理", systemImage: "checkmark.circle")
-                        }
-                        .disabled(books.isEmpty)
                     }
                 } label: {
                     Image(systemName: "ellipsis")
