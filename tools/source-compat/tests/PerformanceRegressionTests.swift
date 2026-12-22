@@ -4,6 +4,42 @@ import CryptoKit
 import JavaScriptCore
 import CoreFoundation
 
+private final class CancellationProbeProvider: RemoteChapterProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var startedCount = 0
+    private var cancelledCount = 0
+
+    var started: Int {
+        lock.lock(); defer { lock.unlock() }
+        return startedCount
+    }
+
+    var cancelled: Int {
+        lock.lock(); defer { lock.unlock() }
+        return cancelledCount
+    }
+
+    func tableOfContents(link: RemoteBookLink) async throws -> RemoteBookDetail {
+        RemoteBookDetail(name: "", author: "", kind: "", intro: "", coverURL: "",
+                         lastChapter: "", chapters: [])
+    }
+
+    func chapterText(_ chapter: RemoteChapter, link: RemoteBookLink) async throws -> String {
+        lock.lock()
+        startedCount += 1
+        lock.unlock()
+        do {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            return String(repeating: "正文", count: 200)
+        } catch {
+            lock.lock()
+            cancelledCount += 1
+            lock.unlock()
+            throw error
+        }
+    }
+}
+
 extension UnitTests {
     static func runPerformanceRegressionTests() async {
         print("性能与 JSContext 回归")
@@ -71,5 +107,37 @@ extension UnitTests {
             pool.releaseAll()
             check("WebContext 全部释放计数", "\(pool.releasedSessionCount)", "2")
         }
+
+        let cancellationProvider = CancellationProbeProvider()
+        let cancellationDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-cancel-\(UUID().uuidString)", isDirectory: true)
+        let cancellationCache = RemoteChapterCache(provider: cancellationProvider,
+                                                   directory: cancellationDirectory)
+        let cancellationChapter = RemoteChapter(name: "取消测试",
+                                                url: "https://perf.example/read/cancel")
+        let cancellationLink = RemoteBookLink(sourceID: UUID(),
+                                              sourceURL: "https://perf.example",
+                                              sourceName: "性能源",
+                                              bookURL: "https://perf.example/book/cancel",
+                                              bookName: "性能书")
+        let firstWaiter = Task {
+            try await cancellationCache.text(for: cancellationChapter, link: cancellationLink)
+        }
+        let secondWaiter = Task {
+            try await cancellationCache.text(for: cancellationChapter, link: cancellationLink)
+        }
+        for _ in 0..<100 where cancellationProvider.started == 0 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        firstWaiter.cancel()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        check("取消一个等待者不会中止其他等待者", "\(cancellationProvider.cancelled)", "0")
+        secondWaiter.cancel()
+        _ = await firstWaiter.result
+        _ = await secondWaiter.result
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        check("最后一个等待者取消会中止底层正文请求",
+              "\(cancellationProvider.cancelled)", "1")
     }
 }

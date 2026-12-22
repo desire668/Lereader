@@ -117,6 +117,7 @@ final class ReaderViewModel: ObservableObject {
     private var saveTask: Task<Void, Never>?
     /// 章节预缓存任务：换源/关书/设置变化时整批取消；generation 防止旧书籍任务回写。
     private var preloadTasks: [Int: Task<Void, Never>] = [:]
+    private var preloadSchedulerTask: Task<Void, Never>?
     private var preloadGeneration = 0
     /// 已确认正文缓存的章节集合（目录灰显用）。预缓存/当前章加载成功后增量更新。
     @Published private(set) var cachedChapterIndexes: Set<Int> = []
@@ -673,8 +674,8 @@ final class ReaderViewModel: ObservableObject {
     /// 手势翻页完成后的轻量提交（同步、原子）。
     ///
     /// 与 `jumpTo` 的区别：翻页控制器只会在页面**已就绪**时把它交给系统，
-    /// 所以这里不需要 prepareChapter、不需要递增 layoutGeneration、也不裁剪
-    /// 缓存——只移动页码并刷新当前页。同步执行意味着没有 await 挂起点，
+    /// 所以这里不需要 prepareChapter、不需要递增 layoutGeneration。只移动页码、
+    /// 刷新当前页并裁剪章节缓存；同步执行意味着没有 await 挂起点，
     /// 不会与显示状态竞争，也不需要串行队列。
     ///
     /// 这是「手势翻上一页后状态错乱」的根治点：之前复用 async jumpTo，
@@ -691,6 +692,7 @@ final class ReaderViewModel: ObservableObject {
         chapterErrorText = nil
         contentUnavailable = false
         refreshCurrentPage()
+        trimCaches(around: targetChapter)
         saveProgress(immediate: false)
         prefetchNeighbors()
     }
@@ -1072,7 +1074,7 @@ final class ReaderViewModel: ObservableObject {
         let endIndex = min(currentChapter + count, chapters.count - 1)
         guard startIndex <= endIndex, let document else { return }
 
-        Task { [weak self] in
+        preloadSchedulerTask = Task { [weak self] in
             guard let self else { return }
             for index in startIndex...endIndex {
                 guard generation == self.preloadGeneration,
@@ -1090,6 +1092,8 @@ final class ReaderViewModel: ObservableObject {
                     }
                     self.preloadTasks[index] = task
                     await task.value
+                    guard generation == self.preloadGeneration else { return }
+                    self.preloadTasks[index] = nil
                     let loaded = await document.hasChapterCache(index)
                     BookSourcePerformanceMonitor.shared.record(
                         stage: .chapterPreload,
@@ -1099,7 +1103,6 @@ final class ReaderViewModel: ObservableObject {
                         startedAt: preloadStarted,
                         outputBytes: loaded ? 1 : 0,
                         nodeCount: 1)
-                    self.preloadTasks[index] = nil
                     guard generation == self.preloadGeneration else { return }
                     self.cachedChapterIndexes.insert(index)
                 }
@@ -1174,6 +1177,8 @@ final class ReaderViewModel: ObservableObject {
     /// 取消全部在途预缓存任务。换章、换源、关书、设置关闭时调用。
     private func cancelChapterPreload() {
         preloadGeneration &+= 1
+        preloadSchedulerTask?.cancel()
+        preloadSchedulerTask = nil
         for task in preloadTasks.values { task.cancel() }
         preloadTasks.removeAll()
         warmedLayouts.removeAll()

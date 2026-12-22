@@ -71,6 +71,7 @@ actor RemoteChapterCache {
     private struct InflightRequest {
         let id: UUID
         let task: Task<String, Error>
+        var waiters: Set<UUID>
     }
     private var inflight: [String: InflightRequest] = [:]
     private let memoryLimit = 40
@@ -95,8 +96,8 @@ actor RemoteChapterCache {
     func text(for chapter: RemoteChapter, link: RemoteBookLink) async throws -> String {
         let key = Self.cacheKey(chapter: chapter, link: link)
         // 正在刷新当前章时，所有读取都等待这次新请求，不能先返回内存里的旧正文。
-        if let running = inflight[key] {
-            return try await running.task.value
+        if inflight[key] != nil {
+            return try await fetchAndStore(chapter: chapter, link: link, key: key)
         }
         // 旧缓存可能存着「限流 / 需登录」提示文案（修复前这类响应会被当成正文落盘）。
         // 命中这类内容时视为未缓存，丢掉并重新请求，避免用户一直被旧提示挡住。
@@ -124,39 +125,93 @@ actor RemoteChapterCache {
     /// - 只作用于 `sourceURL + bookURL + chapterID` 这一条键，不影响其他章节或书籍。
     func refreshText(for chapter: RemoteChapter, link: RemoteBookLink) async throws -> String {
         let key = Self.cacheKey(chapter: chapter, link: link)
-        if let running = inflight[key] {
-            return try await running.task.value
-        }
         return try await fetchAndStore(chapter: chapter, link: link, key: key)
     }
 
     private func fetchAndStore(chapter: RemoteChapter,
                                link: RemoteBookLink,
                                key: String) async throws -> String {
-        let token = UUID()
-        let task = Task<String, Error> { [provider] in
-            let raw = try await provider.chapterText(chapter, link: link)
-            let text = RemoteChapterMapper.normalize(raw)
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw RemoteReadError.emptyChapter
+        let waiter = UUID()
+        let request: InflightRequest
+        if var running = inflight[key] {
+            running.waiters.insert(waiter)
+            inflight[key] = running
+            request = running
+        } else {
+            let requestID = waiter
+            let task = Task<String, Error> { [provider] in
+                let raw = try await provider.chapterText(chapter, link: link)
+                let text = RemoteChapterMapper.normalize(raw)
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw RemoteReadError.emptyChapter
+                }
+                // 书源接口可能以 HTTP 200 返回「服务器未返回正文 / 验签失败」等提示；
+                // 新结果同样要过质量闸门，不能只靠旧缓存清理。
+                try BookSourceService.throwIfNotChapterBody(text, json: nil)
+                return text
             }
-            // 书源接口可能以 HTTP 200 返回「服务器未返回正文 / 验签失败」等提示；
-            // 新结果同样要过质量闸门，不能只靠旧缓存清理。
-            try BookSourceService.throwIfNotChapterBody(text, json: nil)
-            return text
+            request = InflightRequest(id: requestID,
+                                      task: task,
+                                      waiters: [waiter])
+            inflight[key] = request
         }
-        inflight[key] = InflightRequest(id: token, task: task)
-        defer {
-            if inflight[key]?.id == token {
+
+        let ownsRequest = request.id == waiter
+        do {
+            let text = try await waitFor(request, key: key, waiter: waiter)
+            if ownsRequest, inflight[key]?.id == request.id {
+                inflight[key] = nil
+                // 只在成功且非空时写缓存；失败/空正文不落盘。
+                store(text, for: key)
+                let file = Self.fileURL(key: key, link: link, root: directory)
+                Self.writeCache(text, to: file)
+            }
+            return text
+        } catch {
+            if ownsRequest, inflight[key]?.id == request.id {
                 inflight[key] = nil
             }
+            throw error
         }
-        let text = try await task.value
-        // 只在成功且非空时写缓存；失败/空正文不落盘。
-        store(text, for: key)
-        let file = Self.fileURL(key: key, link: link, root: directory)
-        Self.writeCache(text, to: file)
-        return text
+    }
+
+    private func waitFor(_ request: InflightRequest,
+                         key: String,
+                         waiter: UUID) async throws -> String {
+        do {
+            let text = try await withTaskCancellationHandler {
+                try await request.task.value
+            } onCancel: {
+                Task {
+                    await self.cancelWaiter(key: key,
+                                            requestID: request.id,
+                                            waiter: waiter)
+                }
+            }
+            removeWaiter(key: key, requestID: request.id, waiter: waiter)
+            if Task.isCancelled { throw CancellationError() }
+            return text
+        } catch {
+            removeWaiter(key: key, requestID: request.id, waiter: waiter)
+            throw error
+        }
+    }
+
+    private func cancelWaiter(key: String, requestID: UUID, waiter: UUID) {
+        guard var request = inflight[key], request.id == requestID else { return }
+        request.waiters.remove(waiter)
+        guard request.waiters.isEmpty else {
+            inflight[key] = request
+            return
+        }
+        inflight[key] = nil
+        request.task.cancel()
+    }
+
+    private func removeWaiter(key: String, requestID: UUID, waiter: UUID) {
+        guard var request = inflight[key], request.id == requestID else { return }
+        request.waiters.remove(waiter)
+        inflight[key] = request
     }
 
     /// 删除某章缓存，强制下一次读取重新请求书源。
