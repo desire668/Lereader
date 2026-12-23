@@ -149,3 +149,10 @@ jobs:
           echo "--- 最终状态 ---"
           gh release view "$TAG" --json tagName,name,isDraft,isPrerelease,assets \
             --jq '{tag:.tagName,name:.name,draft:.isDraft,prerelease:.isPrerelease,assets:[.assets[].name]}'
+      - name: Notify Telegram
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RELEASE_TAG: ${{ steps.src.outputs.tag }}
+        run: python3 scripts/telegram_notify.py
