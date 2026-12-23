@@ -1630,6 +1630,19 @@ enum LegadoSemanticFallback {
 
     private static func isBookDetailURL(_ url: URL) -> Bool {
         let path = url.path.lowercased()
+        let listingRoots = ["sort", "category", "categories", "class", "filter",
+                            "search", "list", "rank", "ranking", "top", "library"]
+        let components = path.split(separator: "/").map(String.init)
+        if components.contains(where: { component in
+            listingRoots.contains { root in
+                guard component.hasPrefix(root) else { return false }
+                let suffix = component.dropFirst(root.count)
+                    .drop(while: { $0 == "-" || $0 == "_" })
+                return suffix.isEmpty || suffix.allSatisfy(\.isNumber)
+            }
+        }) {
+            return false
+        }
         if bookPathHints.contains(where: path.contains) { return true }
         if path.hasPrefix("/book.") || path.hasPrefix("/novel.") { return true }
         if (path.contains("book") || path.contains("novel")),

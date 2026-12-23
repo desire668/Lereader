@@ -161,13 +161,30 @@ enum JsoupBridge {
             for (var i = 0; i < parts.length; i++) {
                 if (parts[i] !== '') { array.push(element(Number(parts[i]))); }
             }
-            array.size = function () { return this.length; };
-            array.get = function (index) { return this[index] || null; };
-            array.first = function () { return this[0] || null; };
-            array.last = function () { return this[this.length - 1] || null; };
-            array.text = function () { return this.map(function (e) { return e.text(); }).join(' '); };
-            array.attr = function (name) { return this.length ? this[0].attr(name) : null; };
-            array.html = function () { return this.length ? this[0].html() : ''; };
+            return decorateList(array);
+        }
+        function decorateList(array) {
+            Object.defineProperties(array, {
+                size: { value: function () { return this.length; } },
+                get: { value: function (index) { return this[index] || null; } },
+                eq: {
+                    value: function (index) {
+                        var resolved = Number(index);
+                        if (resolved < 0) { resolved += this.length; }
+                        return decorateList(resolved >= 0 && resolved < this.length
+                            ? [this[resolved]] : []);
+                    }
+                },
+                first: { value: function () { return this[0] || null; } },
+                last: { value: function () { return this[this.length - 1] || null; } },
+                text: {
+                    value: function () {
+                        return this.map(function (e) { return e.text(); }).join(' ');
+                    }
+                },
+                attr: { value: function (name) { return this.length ? this[0].attr(name) : null; } },
+                html: { value: function () { return this.length ? this[0].html() : ''; } }
+            });
             return array;
         }
         org.jsoup.Jsoup = {

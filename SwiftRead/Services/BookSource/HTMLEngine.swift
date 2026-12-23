@@ -540,11 +540,23 @@ final class HTMLDocument {
             if let numbers = parseColonIndexList(suffix) {
                 excludedIndices = numbers
                 selector = String(selector[..<bang])
+                if selector.hasSuffix(".") { selector.removeLast() }
+            }
+        }
+        // 阅读 3.0 的方括号索引：`.row[-1]`、`a[0]`、`.book_other[1]`。
+        // 只接受纯整数/冒号索引，属性选择器（`a[href^='/book_']`）保持原样。
+        if selector.hasSuffix("]"), let open = selector.lastIndex(of: "["),
+           open > selector.startIndex {
+            let inner = String(selector[selector.index(after: open)..<selector.index(before: selector.endIndex)])
+            if let numbers = parseColonIndexList(inner) {
+                selectedIndices = numbers
+                selector = String(selector[..<open])
             }
         }
         // 形如 tag.div.0 / span.3:2:0 / span.-1:-3 / .clearfix.1：
         // 末尾点后全部是整数（冒号分隔）时才视为索引，避免误伤 `.item.special`。
-        if let dot = selector.range(of: ".", options: .backwards) {
+        if selectedIndices == nil,
+           let dot = selector.range(of: ".", options: .backwards) {
             let suffix = String(selector[dot.upperBound...])
             if let numbers = parseColonIndexList(suffix) {
                 selectedIndices = numbers
@@ -660,7 +672,7 @@ final class HTMLDocument {
     static func extractor(for step: String) -> (([HTMLNode]) -> [HTMLNode])? {
         switch step.lowercased() {
         case "text", "textnodes", "owntext", "all", "html", "outerhtml",
-             "href", "src", "value", "title", "alt":
+             "owetext", "href", "src", "value", "title", "alt":
             break
         default:
             return nil
@@ -701,7 +713,7 @@ final class HTMLDocument {
                 return html.isEmpty ? [] : [HTMLNode.textNode(html)]
             case "outerhtml":
                 return nodes.map { HTMLNode.textNode($0.outerHTML) }
-            case "owntext":
+            case "owntext", "owetext":
                 return nodes.map { HTMLNode.textNode($0.ownText) }
             case "all":
                 let html = nodes.map(\.outerHTML).joined()

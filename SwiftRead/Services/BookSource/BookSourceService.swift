@@ -1337,7 +1337,17 @@ final class BookSourceService {
 
     private func looksLikeRequestTemplate(_ text: String) -> Bool {
         if text.hasPrefix("http://") || text.hasPrefix("https://") { return true }
-        if text.contains(",{") || text.contains("@put:") { return true }
+        // `选择器@href##$##,{"charset":"gbk"}` 里的 `,{` 属于正则替换结果，
+        // 不是整条规则就是 URL；只有选项前的头部本身像地址时才按请求模板处理。
+        if let options = text.range(of: ",{") {
+            let head = String(text[..<options.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if head.hasPrefix("http://") || head.hasPrefix("https://")
+                || (head.hasPrefix("/") && !head.hasPrefix("//")) {
+                return true
+            }
+        }
+        if text.contains("@put:") { return true }
         // 相对路径（`/book/1.html`）直接当请求地址；`//div` 是 XPath，`xxx@href` 是选择器，都要排除。
         if text.hasPrefix("/"), !text.hasPrefix("//"), !text.contains("@"), !text.contains("##") {
             return true
@@ -2844,10 +2854,38 @@ final class BookSourceService {
             makeBook(fromNode: node, rule: rule, context: context,
                      source: source, base: base)
         }
-        if !configured.isEmpty { return configured }
         let semantic = LegadoSemanticFallback.books(in: document, base: base, source: source)
+        if !configured.isEmpty {
+            if shouldPreferSemanticBooks(configured: configured, semantic: semantic) {
+                return semantic
+            }
+            return configured
+        }
         guard !semantic.isEmpty else { throw BookSourceServiceError.emptyResult }
         return semantic
+    }
+
+    /// 列表规则命中筛选表格、章节链接等非书籍行时，结果仍可能非空但完全不可用。
+    /// 若其中过半名称已经明显是章节标题/导航项，而页面存在同等规模的语义化书籍列表，
+    /// 则采用结构兜底，避免把“最新章节”或筛选按钮当成书名。
+    private func shouldPreferSemanticBooks(configured: [RemoteBook],
+                                           semantic: [RemoteBook]) -> Bool {
+        guard !configured.isEmpty, !semantic.isEmpty else { return false }
+        let suspicious = configured.filter { book in
+            LegadoTextNormalizer.isNavigationLabel(book.name)
+                || looksLikeChapterTitle(book.name)
+        }.count
+        let suspiciousRatio = Double(suspicious) / Double(configured.count)
+        let semanticEnough = semantic.count >= max(1, configured.count / 2)
+        return suspiciousRatio >= 0.5 && semanticEnough
+    }
+
+    private func looksLikeChapterTitle(_ title: String) -> Bool {
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 120 else { return false }
+        return text.range(
+            of: #"第\s*[0-9零一二两三四五六七八九十百千万]+\s*[章节回集话]"#,
+            options: .regularExpression) != nil
     }
 
     private func makeBook(fromNode node: HTMLNode,

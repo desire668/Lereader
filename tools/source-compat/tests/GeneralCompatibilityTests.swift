@@ -176,6 +176,14 @@ extension UnitTests {
               LegadoJavaScriptEngine.shared.evaluate(m23GetElements, result: m23HTML, context: m23Ctx)
                 .first ?? "",
               "第一章|第二章|第三章")
+        check("M23 java.encodeURI 按 GBK 编码",
+              LegadoJavaScriptEngine.shared.evaluate(
+                #"java.encodeURI('斗破', 'gbk')"#, result: "", context: m23Ctx).first ?? "",
+              "%B6%B7%C6%C6")
+        check("M23 java.decodeURI 按 GBK 解码",
+              LegadoJavaScriptEngine.shared.evaluate(
+                #"java.decodeURI('%B6%B7%C6%C6', 'gbk')"#, result: "", context: m23Ctx).first ?? "",
+              "斗破")
 
         let m23BookURL = "https://m23-book-var.example/source-\(UUID().uuidString)"
         let m23BookSrc = m23Source("书籍变量源", url: m23BookURL)
@@ -1021,6 +1029,18 @@ extension UnitTests {
                                                         document: m23TocDoc,
                                                         context: m23Ctx),
               "/toc/1.html")
+        let m23TocOptionDoc = HTMLDocument.parse(
+            #"<td class="tuchuhuang12"><a href="/mingqing/200/">阅读</a></td>"#)
+        check("M23 tocUrl 选择器正则后缀保留请求选项",
+              BookSourceService.shared.tocRequestTarget(
+                #"td.tuchuhuang12 a@href##$##,{"charset":"gbk"}"#,
+                jsonRoot: nil, document: m23TocOptionDoc, context: m23Ctx),
+              #"/mingqing/200/,{"charset":"gbk"}"#)
+        check("M23 tocUrl 纯请求模板仍直接返回",
+              BookSourceService.shared.tocRequestTarget(
+                #"https://m23.example/toc,{"charset":"gbk"}"#,
+                jsonRoot: nil, document: m23TocOptionDoc, context: m23Ctx),
+              #"https://m23.example/toc,{"charset":"gbk"}"#)
 
         let m23SearchHTML = """
         <html><body>
@@ -1117,5 +1137,130 @@ extension UnitTests {
         check("M23 节点 JS result 保留 parent/select",
               LegadoRuleEngine.value(m23ElementRule, in: m23ElementNodes, context: m23Ctx),
               "作者甲")
+
+        print("M23 列表规则误命中时采用语义兜底")
+        let m23MisHitHTML = """
+        <a href="http://www.quduwx.net/book/sort1/0/1.html">玄幻·魔法</a>
+        <table class="grid">
+          <tr><td>作品分类</td><td><a href="http://www.quduwx.net/modules/article/articlefilter.php?isvip=2">全部</a></td></tr>
+        </table>
+        <table class="grid">
+          <tr><th>小说名称</th><th>最新章节</th></tr>
+          <tr>
+            <td><a href="http://www.quduwx.net/book/info/1/100.html">真实书名甲</a></td>
+            <td><a href="http://www.quduwx.net/html/1/100/1001.html">第448章 命令</a></td>
+          </tr>
+          <tr>
+            <td><a href="http://www.quduwx.net/book/info/1/200.html">真实书名乙</a></td>
+            <td><a href="http://www.quduwx.net/html/1/200/2001.html">第三百章 转折</a></td>
+          </tr>
+          <tr>
+            <td><a href="http://www.quduwx.net/book/info/1/300.html">真实书名丙</a></td>
+            <td><a href="http://www.quduwx.net/html/1/300/3001.html">第12章 开始</a></td>
+          </tr>
+        </table>
+        """
+        let m23MisHitURL = "data:text/html;base64,"
+            + Data(m23MisHitHTML.utf8).base64EncodedString()
+        let m23MisHitRaw: [String: Any] = [
+            "bookSourceName": "误命中列表源",
+            "bookSourceUrl": "http://www.quduwx.net",
+            "bookSourceType": 0,
+            "enabled": true,
+            "ruleExplore": [
+                "bookList": "@css:.grid tr",
+                "name": "@css:td:nth-of-type(2) > a:nth-of-type(1)@text",
+                "bookUrl": "@css:td:nth-of-type(2) > a:nth-of-type(1)@href"
+            ]
+        ]
+        let m23MisHitSource = BookSource(
+            id: UUID(), name: "误命中列表源", group: "",
+            sourceURL: "http://www.quduwx.net", type: 0, enabled: true,
+            enabledExplore: true, exploreURL: "", searchURL: "",
+            header: "", comment: "", weight: 0, lastUpdateTime: 0,
+            importedAt: Date(), collectionName: nil,
+            rawJSON: try! JSONSerialization.data(withJSONObject: m23MisHitRaw))
+        let m23MisHitBooks = (try? await BookSourceService.shared.books(
+            in: BookSourceCategory(name: "VIP作品", url: m23MisHitURL),
+            source: m23MisHitSource, page: 1, forceRefresh: true)) ?? []
+        check("M23 误命中列表改用真实书名",
+              m23MisHitBooks.map(\.name).joined(separator: ","),
+              "真实书名甲,真实书名乙,真实书名丙")
+        check("M23 误命中列表改用详情地址",
+              m23MisHitBooks.first?.bookURL ?? "",
+              "http://www.quduwx.net/book/info/1/100.html")
+
+        print("M23 方括号索引与 Jsoup Elements")
+        let m23IndexDoc = HTMLDocument.parse("""
+        <div class="row">行一</div>
+        <div class="row">行二</div>
+        <div class="book_other">作者：甲</div>
+        <div class="book_other">状态：连载</div>
+        <a href="/x">链接甲</a><a href="/y">链接乙</a>
+        <ul><li>一</li><li>二</li><li>三</li><li>四</li></ul>
+        <div class="intro">直接文本<span>子元素</span></div>
+        """)
+        check("M23 .row[-1] 取末项",
+              m23IndexDoc.select(".row[-1]").first?.jsoupText ?? "", "行二")
+        check("M23 .book_other[1] 取第二项",
+              m23IndexDoc.select(".book_other[1]").first?.jsoupText ?? "", "状态：连载")
+        check("M23 a[0] 取首个链接",
+              m23IndexDoc.select("a[0]@href").first?.textContent ?? "", "/x")
+        check("M23 排除索引后尾点兼容",
+              "\(m23IndexDoc.select("tag.li.!0:1:-1").count)", "1")
+        check("M23 oweText 别名",
+              m23IndexDoc.select(".intro@oweText").first?.textContent ?? "", "直接文本")
+
+        let m23EqScript = """
+        var root = org.jsoup.Jsoup.parse('<div class="row">甲</div><div class="row">乙</div><div class="row">丙</div>');
+        var one = root.select('.row').eq(2);
+        var names = [];
+        for (var key in one) { names.push(String(one[key].text())); }
+        names.push(String(root.select('.row').eq(-1).first().text()));
+        names.join('|');
+        """
+        check("M23 Jsoup Elements.eq 与 for-in",
+              LegadoJavaScriptEngine.shared.evaluate(m23EqScript, result: "",
+                                                     context: m23Ctx).first ?? "",
+              "丙|丙")
+
+        print("M23 :regex 伪类与属性缺失")
+        let m23RegexDoc = HTMLDocument.parse("""
+        <a href="/">首页</a>
+        <ul>
+          <li><a href="/xiandaidushi/38387.html" title="咬合 - 鸭九九ya"><span class="list-class-name-1">[现代都市] </span>咬合<span class="list-author-1">作者：鸭九九ya</span></a></li>
+        </ul>
+        <h1>咬合</h1>
+        <td class="info_text">时间：2026-12-23 15:10:01&nbsp;&nbsp;状态：完结&nbsp;&nbsp;作者：鸭九九ya</td>
+        <select name="titleselect">
+          <option value="/xiandaidushi/38387_0.html" selected>咬合</option>
+          <option value="/xiandaidushi/38387_1.html">咬合(2)</option>
+        </select>
+        """)
+        let m23RegexCtx = LegadoRuleContext(
+            source: m23Src, baseURL: URL(string: "https://www.blxsw.cc/xiandaidushi/"))
+        let m23ListItem = m23RegexDoc.select("ul > li")
+        check("M23 导航链接缺属性返回空",
+              LegadoRuleEngine.value("a@title", in: m23RegexDoc.select("a[href='/']"),
+                                     context: m23RegexCtx),
+              "")
+        check("M23 :regex 选择器段取状态",
+              LegadoRuleEngine.value(#"td.info_text:regex('状态：(.*?)')@text"#,
+                                     in: m23RegexDoc, context: m23RegexCtx),
+              "完结")
+        check("M23 :regex 终止符后取作者",
+              LegadoRuleEngine.value(#"span.list-author-1@text:regex('作者：(.*?)')"#,
+                                     in: m23ListItem, context: m23RegexCtx),
+              "鸭九九ya")
+        check("M23 select option 目录数量",
+              "\(m23RegexDoc.select("select option").count)", "2")
+        check("M23 目录地址取 value",
+              LegadoRuleEngine.value("@value", in: m23RegexDoc.select("select option"),
+                                     context: m23RegexCtx),
+              "/xiandaidushi/38387_0.html\n/xiandaidushi/38387_1.html")
+        check("M23 目录名取 option 文本",
+              LegadoRuleEngine.value("@text", in: m23RegexDoc.select("select option"),
+                                     context: m23RegexCtx),
+              "咬合\n咬合(2)")
     }
 }

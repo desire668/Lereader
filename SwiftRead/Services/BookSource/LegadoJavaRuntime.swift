@@ -1064,14 +1064,39 @@ enum LegadoJavaRuntime {
             return match[1] + String(converted) + match[3];
         };
 
-        // java.encodeURI / decodeURI（URLEncoder 语义：空格转 +）
-        java.encodeURI = function (s) {
-            return encodeURIComponent(String(s)).replace(/%20/g, '+')
-                .replace(/[!'()*]/g, function (c) { return '%' + c.charCodeAt(0).toString(16).toUpperCase(); });
+        // java.encodeURI / decodeURI（URLEncoder 语义：空格转 +，支持 GBK 等显式字符集）
+        java.encodeURI = function (s, charset) {
+            var bytes = java.__encodeBytes(String(s), String(charset || 'UTF-8'));
+            var out = '';
+            for (var i = 0; i < bytes.length; i++) {
+                var b = Number(bytes[i]) & 255;
+                if ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                    || b === 45 || b === 46 || b === 95 || b === 42) {
+                    out += String.fromCharCode(b);
+                } else if (b === 32) {
+                    out += '+';
+                } else {
+                    var hex = b.toString(16).toUpperCase();
+                    out += '%' + (hex.length < 2 ? '0' + hex : hex);
+                }
+            }
+            return out;
         };
-        java.decodeURI = function (s) {
-            var t = String(s).replace(/\\+/g, '%20');
-            try { return decodeURIComponent(t); } catch (e) { return t; }
+        java.decodeURI = function (s, charset) {
+            var text = String(s).replace(/\\+/g, ' ');
+            var bytes = [];
+            for (var i = 0; i < text.length; i++) {
+                if (text.charAt(i) === '%' && i + 2 < text.length) {
+                    var value = parseInt(text.substring(i + 1, i + 3), 16);
+                    if (!isNaN(value)) {
+                        bytes.push(value);
+                        i += 2;
+                        continue;
+                    }
+                }
+                bytes.push(text.charCodeAt(i) & 255);
+            }
+            return java.__decodeBytes(bytes, String(charset || 'UTF-8'));
         };
 
         // 写回全局，供书源 jsLib 引用。

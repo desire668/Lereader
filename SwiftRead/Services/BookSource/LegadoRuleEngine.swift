@@ -61,7 +61,8 @@ enum LegadoRuleEngine {
                        item: Any? = nil,
                        firstOnly: Bool = false) -> [String] {
         let started = Date()
-        let parsed = splitJSRegexSuffix(rule)
+        let pseudo = regexPseudo(rule)
+        let parsed = splitJSRegexSuffix(pseudo.rule)
         let segments = splitSourceRule(parsed.rule)
         var output: [String]
         if segments.contains(where: { if case .js = $0 { return true }; return false }) {
@@ -70,8 +71,9 @@ enum LegadoRuleEngine {
             output = applyRuleRegex(evaluated, pattern: parsed.regex,
                                     replacement: parsed.replacement)
         } else {
-            output = valuesDirect(rule, in: document, context: context, text: text, item: item)
+            output = valuesDirect(pseudo.rule, in: document, context: context, text: text, item: item)
         }
+        output = applyRegexPseudo(output, patterns: pseudo.patterns)
         if firstOnly { output = firstNonEmpty(output) }
         BookSourcePerformanceMonitor.shared.record(
             stage: .ruleEvaluate,
@@ -252,7 +254,8 @@ enum LegadoRuleEngine {
                        context: LegadoRuleContext,
                        firstOnly: Bool = false) -> [String] {
         let started = Date()
-        let parsed = splitJSRegexSuffix(rule)
+        let pseudo = regexPseudo(rule)
+        let parsed = splitJSRegexSuffix(pseudo.rule)
         let segments = splitSourceRule(parsed.rule)
         var output: [String]
         if segments.contains(where: { if case .js = $0 { return true }; return false }) {
@@ -261,8 +264,9 @@ enum LegadoRuleEngine {
             output = applyRuleRegex(evaluated, pattern: parsed.regex,
                                     replacement: parsed.replacement)
         } else {
-            output = valuesDirect(rule, in: nodes, context: context)
+            output = valuesDirect(pseudo.rule, in: nodes, context: context)
         }
+        output = applyRegexPseudo(output, patterns: pseudo.patterns)
         if firstOnly { output = firstNonEmpty(output) }
         BookSourcePerformanceMonitor.shared.record(
             stage: .ruleEvaluate,
@@ -427,10 +431,15 @@ enum LegadoRuleEngine {
             var current = nodes
             var output: [String] = []
             var consumedNodeStep = false
+            // 属性步骤（`a@title`、`img@src`）取不到属性时必须返回空值：
+            // 回退成元素文字会把导航链接（`<a href="/">首页</a>`）当成书名/地址。
+            var attributeExtractionFailed = false
             for (index, s) in meaningful.enumerated() {
                 let isLast = index == meaningful.count - 1
                 if consumedNodeStep, let extractor = HTMLDocument.extractor(for: s) {
-                    output = extractor(current).map { $0.textContent }
+                    let extracted = extractor(current).map { $0.textContent }
+                    if extracted.isEmpty, isAttributeStep(s) { attributeExtractionFailed = true }
+                    output = extracted
                     break
                 }
                 // 属性步骤：`@href` / `@data-title`（当前节点自身）与 `img@data-src`（末步）。
@@ -467,7 +476,11 @@ enum LegadoRuleEngine {
                 current = HTMLDocument.descendantsMatching(s, in: current, includeSelf: !consumedNodeStep)
                 consumedNodeStep = true
             }
-            result = output.isEmpty ? current.map { $0.jsoupText } : output
+            if attributeExtractionFailed {
+                result = []
+            } else {
+                result = output.isEmpty ? current.map { $0.jsoupText } : output
+            }
         }
         if let regex {
             result = result.map { applyRegex($0, pattern: regex, replacement: replacement) }
@@ -1355,6 +1368,110 @@ enum LegadoRuleEngine {
             return (selector, pattern.isEmpty ? nil : pattern, replacement)
         }
         return (rule, nil, nil)
+    }
+
+    /// 阅读 3.0 的 `:regex('pattern')`：对取值结果再做一次正则提取（有捕获组时取组 1）。
+    ///
+    /// 书源里两种位置都会出现：
+    /// - 选择器段：`td.info_text:regex('状态：(.*?)')@text`
+    /// - 终止符之后：`span.list-author-1@text:regex('作者：(.*?)')`
+    /// 它不是 CSS 伪类，不能交给选择器解析，必须先剥出来、在取值完成后统一应用。
+    static func regexPseudo(_ rule: String) -> (rule: String, patterns: [String]) {
+        guard rule.range(of: ":regex(", options: .caseInsensitive) != nil else {
+            return (rule, [])
+        }
+        var patterns: [String] = []
+        var output = ""
+        var cursor = rule.startIndex
+        while cursor < rule.endIndex,
+              let open = rule.range(of: ":regex(", options: .caseInsensitive,
+                                    range: cursor..<rule.endIndex) {
+            // `<js>` / `@js:` 里的同名文本是脚本代码，不能当伪类剥掉。
+            let prefix = rule[..<open.lowerBound]
+            let inScript = (prefix.range(of: "<js>", options: .backwards) != nil
+                && prefix.range(of: "</js>", options: .backwards) == nil)
+                || prefix.range(of: "@js:", options: .backwards) != nil
+            guard !inScript, let pattern = regexPseudoArgument(rule, from: open.upperBound) else {
+                output += rule[cursor..<open.upperBound]
+                cursor = open.upperBound
+                continue
+            }
+            patterns.append(pattern.value)
+            output += rule[cursor..<open.lowerBound]
+            cursor = rule.index(after: pattern.end)
+        }
+        output += rule[cursor...]
+        return (output, patterns)
+    }
+
+    /// 从 `:regex(` 之后取参数，按括号深度找结尾，并去掉成对引号。
+    private static func regexPseudoArgument(_ rule: String,
+                                            from start: String.Index)
+        -> (value: String, end: String.Index)? {
+        var depth = 1
+        var quote: Character?
+        var escaped = false
+        var index = start
+        var close: String.Index?
+        while index < rule.endIndex {
+            let ch = rule[index]
+            if let active = quote {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == active {
+                    quote = nil
+                }
+            } else if ch == "'" || ch == "\"" {
+                quote = ch
+            } else if ch == "(" {
+                depth += 1
+            } else if ch == ")" {
+                depth -= 1
+                if depth == 0 { close = index; break }
+            }
+            index = rule.index(after: index)
+        }
+        guard let close else { return nil }
+        var value = String(rule[start..<close]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.count >= 2,
+           (value.hasPrefix("'") && value.hasSuffix("'"))
+            || (value.hasPrefix("\"") && value.hasSuffix("\"")) {
+            value = String(value.dropFirst().dropLast())
+        }
+        return (value, close)
+    }
+
+    /// 依序应用 `:regex(...)` 的图案；没有命中视为该条取值无效（返回空串后被过滤）。
+    static func applyRegexPseudo(_ values: [String], patterns: [String]) -> [String] {
+        guard !patterns.isEmpty else { return values }
+        return values.map { value in
+            var text = value
+            for pattern in patterns {
+                guard !pattern.isEmpty,
+                      let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+                let range = NSRange(location: 0, length: (text as NSString).length)
+                guard let match = regex.firstMatch(in: text, range: range) else { return "" }
+                let group = match.numberOfRanges > 1 ? 1 : 0
+                let groupRange = match.range(at: group)
+                if groupRange.location != NSNotFound, groupRange.length > 0 {
+                    text = (text as NSString).substring(with: groupRange)
+                    continue
+                }
+                // 书源最常见的写法是 `作者：(.*?)`：惰性组后面没有任何锚点，正则引擎会匹配
+                // 空串，直接取组 1 永远是空。这里按作者意图兜底为「紧跟匹配之后的非空白片段」，
+                // 既能让 `作者：鸭九九ya` 取到值，也不会把后面 `状态：...` 一起吞进来。
+                let fullRange = match.range(at: 0)
+                guard fullRange.location != NSNotFound else { return "" }
+                let tail = (text as NSString).substring(from: fullRange.location + fullRange.length)
+                let trimmed = tail.drop(while: { $0.isWhitespace })
+                let run = trimmed.prefix(while: { !$0.isWhitespace })
+                guard !run.isEmpty else { return "" }
+                text = String(run)
+            }
+            return text
+        }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     /// 在后代里找第一个带指定属性的节点，返回该属性值。
