@@ -196,7 +196,8 @@ struct BookSourceDetailView: View {
 
     private var currentHealth: BookSourceHealthStatus {
         BookSourceHealthManager.shared.overallStatus(sourceID: live.id,
-                                                     enabled: live.enabled)
+                                                     enabled: live.enabled,
+                                                     kind: BookSourceContentKindStore.shared.kind(of: live))
     }
 
     private var totalSuccesses: Int {

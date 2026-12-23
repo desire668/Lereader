@@ -295,6 +295,53 @@ extension UnitTests {
         check("M25 仅图片维度不决定整体健康",
               health.overallStatus(sourceID: imageOnlyNoCoreID, enabled: true).rawValue,
               "unknown")
+        // 漫画源不因小说正文失败而降级；小说源只有目录 / 正文失败才降级。
+        let comicNovelContentFailID = UUID()
+        health.record(sourceID: comicNovelContentFailID, feature: .content, outcome: .failure(.emptyContent))
+        health.record(sourceID: comicNovelContentFailID, feature: .content, outcome: .failure(.emptyContent))
+        check("M25 漫画源小说正文失败不降级",
+              health.overallStatus(sourceID: comicNovelContentFailID, enabled: true, kind: .comic).rawValue,
+              "unknown")
+        health.record(sourceID: comicNovelContentFailID, feature: .comicContent, outcome: .success(latencyMs: 50))
+        check("M25 漫画源正文正常即正常",
+              health.overallStatus(sourceID: comicNovelContentFailID, enabled: true, kind: .comic).rawValue,
+              "healthy")
+
+        let novelSearchFailID = UUID()
+        health.record(sourceID: novelSearchFailID, feature: .search, outcome: .failure(.timeout))
+        health.record(sourceID: novelSearchFailID, feature: .search, outcome: .failure(.timeout))
+        health.record(sourceID: novelSearchFailID, feature: .bookInfo, outcome: .failure(.ruleMismatch))
+        health.record(sourceID: novelSearchFailID, feature: .bookInfo, outcome: .failure(.ruleMismatch))
+        health.record(sourceID: novelSearchFailID, feature: .toc, outcome: .success(latencyMs: 40))
+        health.record(sourceID: novelSearchFailID, feature: .content, outcome: .success(latencyMs: 60))
+        check("M25 小说源搜索与详情失败不降级",
+              health.overallStatus(sourceID: novelSearchFailID, enabled: true, kind: .novel).rawValue,
+              "healthy")
+        health.record(sourceID: novelSearchFailID, feature: .toc, outcome: .failure(.emptyContent))
+        health.record(sourceID: novelSearchFailID, feature: .toc, outcome: .failure(.emptyContent))
+        check("M25 小说源目录失败才降级",
+              health.overallStatus(sourceID: novelSearchFailID, enabled: true, kind: .novel).rawValue,
+              "degraded")
+
+        // 卡在发现 / 搜索、根本没请求到目录与正文：属于进不到正文，判为降级。
+        let stuckAtSearchID = UUID()
+        health.record(sourceID: stuckAtSearchID, feature: .search, outcome: .failure(.ruleMismatch))
+        health.record(sourceID: stuckAtSearchID, feature: .search, outcome: .failure(.ruleMismatch))
+        check("M25 卡在搜索未到正文判为降级",
+              health.overallStatus(sourceID: stuckAtSearchID, enabled: true, kind: .novel).rawValue,
+              "degraded")
+        let stuckAtExploreID = UUID()
+        health.record(sourceID: stuckAtExploreID, feature: .explore, outcome: .failure(.emptyContent))
+        health.record(sourceID: stuckAtExploreID, feature: .explore, outcome: .failure(.emptyContent))
+        check("M25 卡在发现未到正文判为降级",
+              health.overallStatus(sourceID: stuckAtExploreID, enabled: true, kind: .novel).rawValue,
+              "degraded")
+        let stuckComicID = UUID()
+        health.record(sourceID: stuckComicID, feature: .comicDetail, outcome: .failure(.ruleMismatch))
+        health.record(sourceID: stuckComicID, feature: .comicDetail, outcome: .failure(.ruleMismatch))
+        check("M25 漫画卡在详情判为降级",
+              health.overallStatus(sourceID: stuckComicID, enabled: true, kind: .comic).rawValue,
+              "degraded")
 
         // 规范：长时间未使用回归 Unknown；持久化重启保留；重置与删除清理。
         let staleID = UUID()

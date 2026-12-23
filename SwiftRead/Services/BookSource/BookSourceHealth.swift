@@ -25,6 +25,28 @@ enum BookSourceFeature: String, Codable, CaseIterable, Hashable, Sendable {
         case .image: return "图片加载"
         }
     }
+
+    /// 决定书源整体是否降级的核心阅读功能项。
+    ///
+    /// 小说只看目录与正文；漫画只看漫画目录与漫画章节。发现、搜索、详情、
+    /// 图片以及另一条链路的正文失败，都不把整体健康度拖成降级。
+    static func coreHealthFeatures(for kind: BookContentKind) -> [BookSourceFeature] {
+        switch kind {
+        case .comic: return [.comicToc, .comicContent]
+        case .novel, .unknown: return [.toc, .content]
+        }
+    }
+
+    /// 进入核心阅读项之前必须经过的上游功能项。
+    ///
+    /// 这些项失败时目录与正文根本不会被请求，拿不到任何核心项记录；
+    /// 健康度不能因此停在「未检测」，要按「进不到正文」判为降级。
+    static func upstreamHealthFeatures(for kind: BookContentKind) -> [BookSourceFeature] {
+        switch kind {
+        case .comic: return [.explore, .search, .comicDetail]
+        case .novel, .unknown: return [.explore, .search, .bookInfo]
+        }
+    }
 }
 
 enum BookSourceHealthStatus: String, Codable, CaseIterable, Sendable {
@@ -493,18 +515,36 @@ final class BookSourceHealthManager {
 
     func overallStatus(sourceID: UUID,
                        enabled: Bool,
+                       kind: BookContentKind = .unknown,
                        at date: Date? = nil) -> BookSourceHealthStatus {
         guard enabled else { return .disabled }
         guard let record = record(for: sourceID), !record.features.isEmpty else {
             return .unknown
         }
         let date = date ?? now()
-        let relevant = record.features.filter { $0.key != .image }
-        guard !relevant.isEmpty else { return .unknown }
-        let statuses = relevant.values.map { $0.status(at: date) }
-        if statuses.contains(.coolingDown) { return .coolingDown }
-        if statuses.contains(.degraded) { return .degraded }
-        if statuses.contains(.healthy) { return .healthy }
+        let core = Set(BookSourceFeature.coreHealthFeatures(for: kind))
+        let coreStatuses = record.features
+            .filter { core.contains($0.key) }
+            .values
+            .map { $0.status(at: date) }
+        if coreStatuses.contains(.coolingDown) { return .coolingDown }
+        if coreStatuses.contains(.degraded) { return .degraded }
+        if coreStatuses.contains(.healthy) { return .healthy }
+        // 核心项没有任何结论（卡在发现 / 搜索，根本没请求到目录与正文）时，
+        // 上游已经失败就不能停在「未检测」，按「进不到正文」判为降级。
+        let upstream = Set(BookSourceFeature.upstreamHealthFeatures(for: kind))
+        let upstreamStatuses = record.features
+            .filter { upstream.contains($0.key) }
+            .values
+            .map { $0.status(at: date) }
+        if upstreamStatuses.contains(.coolingDown) { return .coolingDown }
+        if upstreamStatuses.contains(.degraded) { return .degraded }
+        // 核心项还没检测过时，其他非图片功能正常也视为正常。
+        let otherHealthy = record.features
+            .filter { $0.key != .image && !core.contains($0.key) }
+            .values
+            .contains { $0.status(at: date) == .healthy }
+        if otherHealthy { return .healthy }
         return .unknown
     }
 

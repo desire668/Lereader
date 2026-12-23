@@ -186,13 +186,11 @@ struct BookSourceManagementView: View {
         HStack {
             if isSelectionMode {
                 Text("已选 \(selectedIDs.count) / \(store.sources.count)")
-                Spacer()
-                healthFilterMenu
             } else {
                 Text("已导入 \(store.sources.count) 个书源")
-                Spacer()
-                Text("已启用 \(store.enabledCount)")
             }
+            Spacer()
+            healthFilterMenu
         }
     }
 
@@ -401,13 +399,11 @@ struct BookSourceManagementView: View {
     private func enterSelectionMode() {
         isSelectionMode = true
         selectedIDs = []
-        healthFilter = .all
     }
 
     private func exitSelectionMode() {
         isSelectionMode = false
         selectedIDs = []
-        healthFilter = .all
     }
 
     private func toggleSelection(_ id: UUID) {
@@ -676,7 +672,8 @@ struct BookSourceManagementView: View {
 
     private func overallHealth(for source: BookSource) -> BookSourceHealthStatus {
         BookSourceHealthManager.shared.overallStatus(sourceID: source.id,
-                                                     enabled: source.enabled)
+                                                     enabled: source.enabled,
+                                                     kind: BookSourceContentKindStore.shared.kind(of: source))
     }
 
     private func healthColor(for source: BookSource) -> Color {

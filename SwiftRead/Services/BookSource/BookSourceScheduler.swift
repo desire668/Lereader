@@ -135,12 +135,28 @@ enum BookSourceScheduler {
         if let feature {
             return record.features[feature]?.status(at: now) ?? .unknown
         }
-        let relevant = record.features.filter { $0.key != .image }
-        guard !relevant.isEmpty else { return .unknown }
-        let statuses = relevant.values.map { $0.status(at: now) }
-        if statuses.contains(.coolingDown) { return .coolingDown }
-        if statuses.contains(.degraded) { return .degraded }
-        if statuses.contains(.healthy) { return .healthy }
+        let kind = BookContentKindDetector.detectCached(source).kind
+        let core = Set(BookSourceFeature.coreHealthFeatures(for: kind))
+        let coreStatuses = record.features
+            .filter { core.contains($0.key) }
+            .values
+            .map { $0.status(at: now) }
+        if coreStatuses.contains(.coolingDown) { return .coolingDown }
+        if coreStatuses.contains(.degraded) { return .degraded }
+        if coreStatuses.contains(.healthy) { return .healthy }
+        // 与健康度聚合保持同一口径：进不到目录 / 正文且上游已失败 → 降级。
+        let upstream = Set(BookSourceFeature.upstreamHealthFeatures(for: kind))
+        let upstreamStatuses = record.features
+            .filter { upstream.contains($0.key) }
+            .values
+            .map { $0.status(at: now) }
+        if upstreamStatuses.contains(.coolingDown) { return .coolingDown }
+        if upstreamStatuses.contains(.degraded) { return .degraded }
+        let otherHealthy = record.features
+            .filter { $0.key != .image && !core.contains($0.key) }
+            .values
+            .contains { $0.status(at: now) == .healthy }
+        if otherHealthy { return .healthy }
         return .unknown
     }
 
