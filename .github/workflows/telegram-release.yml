@@ -1,0 +1,25 @@
+name: Telegram Release Notify (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要同步的 tag（留空 = 最新版，例如 v1.2.4）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Send to Telegram
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: python3 scripts/telegram_notify.py
