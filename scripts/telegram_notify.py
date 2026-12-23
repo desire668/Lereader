@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 
@@ -81,8 +82,8 @@ def main() -> int:
         print(text)
         print(json.dumps(buttons, ensure_ascii=False, indent=2))
         return 0
-    token = os.environ["TELEGRAM_BOT_TOKEN"]
-    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+    chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
     payload = json.dumps({
         "chat_id": chat_id,
         "text": text,
@@ -93,8 +94,14 @@ def main() -> int:
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data=payload, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        result = json.loads(resp.read())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        # 把 Telegram 返回的 description 打出来，否则只看到 HTTP 400 无从排查
+        detail = e.read().decode(errors="replace")
+        print(f"Telegram 发送失败 HTTP {e.code}: {detail}", file=sys.stderr)
+        return 1
     if not result.get("ok"):
         print(f"Telegram 发送失败: {result}", file=sys.stderr)
         return 1
