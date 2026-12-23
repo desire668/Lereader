@@ -64,7 +64,7 @@ private struct ComicPinchGestureOverlay: UIViewRepresentable {
         let pinch = UIPinchGestureRecognizer(target: context.coordinator,
                                              action: #selector(Coordinator.handle(_:)))
         pinch.delegate = context.coordinator
-        // 不取消触摸：双指之外的单击继续交给 SwiftUI 的工具栏手势。
+        // 不取消触摸：双指之外的单击继续交给滚动视图上的工具栏点击识别器。
         pinch.cancelsTouchesInView = false
         pinch.delaysTouchesBegan = false
         pinch.delaysTouchesEnded = false
@@ -220,7 +220,7 @@ struct ComicPageView: View {
                     .interpolation(.high)
                     .frame(width: size.width, height: size.height)
                     // 图片本身不参与命中测试：双指由下方的捏合层接收，
-                    // 单击仍由外层内容区的 TapGesture 处理（识别器在祖先视图上）。
+                    // 单击仍由滚动视图上的点击识别器处理（识别器在祖先视图上）。
                     .allowsHitTesting(false)
                     // 缩放只作用于当前这张图片，且不参与布局。
                     .scaleEffect(pinchScale)
@@ -387,6 +387,10 @@ struct ComicVerticalReader: View {
     @ObservedObject var vm: ComicReaderViewModel
     let size: CGSize
     let insets: EdgeInsets
+    /// 滚动保护：滚动中与停止后 300ms 内的点击不切换工具栏。
+    let scrollGuard: ComicScrollGuard
+    /// 有效的单击（非滑动、非长按、非双指）才切换工具栏。
+    let onTap: () -> Void
 
     /// 当前可见的图片序号（用于进度回写与相邻页预加载判定）。
     @State private var visibleIndex = 0
@@ -423,6 +427,13 @@ struct ComicVerticalReader: View {
                     chapterFooter
                 }
                 .frame(maxWidth: .infinity)
+                .background(alignment: .topLeading) {
+                    // 零尺寸探针：只用来找到外层 UIScrollView，把点击识别器
+                    // 装到滚动视图上（见 ComicTapGesture.swift）。
+                    ComicScrollTapBridge(guardState: scrollGuard, onTap: onTap)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
             }
             .onAppear {
                 guard !didRestore else { return }
@@ -510,6 +521,10 @@ struct ComicPagedReader: View {
     let horizontal: Bool
     let size: CGSize
     let insets: EdgeInsets
+    /// 滚动保护：滚动中与停止后 300ms 内的点击不切换工具栏。
+    let scrollGuard: ComicScrollGuard
+    /// 有效的单击（非滑动、非长按、非双指）才切换工具栏。
+    let onTap: () -> Void
 
     /// 分页滚动当前停靠的页（与 vm.currentImage 双向同步）。
     @State private var scrolledID: Int?
@@ -520,10 +535,20 @@ struct ComicPagedReader: View {
                 LazyHStack(spacing: 0) {
                     pages
                 }
+                .background(alignment: .topLeading) {
+                    ComicScrollTapBridge(guardState: scrollGuard, onTap: onTap)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
                 .scrollTargetLayout()
             } else {
                 LazyVStack(spacing: 0) {
                     pages
+                }
+                .background(alignment: .topLeading) {
+                    ComicScrollTapBridge(guardState: scrollGuard, onTap: onTap)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
                 }
                 .scrollTargetLayout()
             }

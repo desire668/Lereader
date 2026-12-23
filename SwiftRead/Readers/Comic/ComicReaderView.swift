@@ -26,6 +26,8 @@ struct ComicReaderView: View {
     @State private var isSliding = false
     /// 换源 Sheet 收起后才重载，避免在弹层动画期间重建阅读状态。
     @State private var pendingSourceReload = false
+    /// 滚动保护：滚动中与停止后 300ms 内的点击不切换工具栏。
+    @State private var scrollGuard = ComicScrollGuard()
 
     init(book: Book,
          link: RemoteBookLink,
@@ -53,12 +55,11 @@ struct ComicReaderView: View {
                 // 漫画以图为主，背景固定深色：浅色底会在长图边缘露白，破坏沉浸感。
                 Color.black.ignoresSafeArea()
 
+                // 单击切换工具栏由各阅读器内部的 `ComicScrollTapBridge`
+                // 挂到滚动视图上（见 ComicTapGesture.swift），内容层不再挂
+                // 覆盖全屏的 SwiftUI 点击手势：滚动、惯性减速不会被判成点击，
+                // 工具栏按钮也不受影响。
                 content(size: proxy.size, insets: insets)
-                    // 点击手势只挂在内容层（图片区域），不挂整个 ZStack。
-                    // 挂在外层时，点右上角封面按钮会同时触发 toggleChrome()，
-                    // 工具栏连同刚展开的设置面板被一起收起 —— 表现为「按钮点了没反应」。
-                    // 内容层位于工具栏之下，按钮点击会先被按钮吃掉，不会走到这里。
-                    .simultaneousGesture(TapGesture().onEnded { toggleChrome() })
 
                 if showChrome {
                     chrome(insets: insets)
@@ -96,6 +97,7 @@ struct ComicReaderView: View {
             }
             .onDisappear {
                 hideTask?.cancel()
+                scrollGuard.cancel()
                 vm.flushProgress()
                 // 关书时停掉预取：否则退出阅读器后还在后台下图片。
                 vm.stopPrefetch()
@@ -179,11 +181,14 @@ struct ComicReaderView: View {
         } else {
             switch vm.mode {
             case .vertical:
-                ComicVerticalReader(vm: vm, size: size, insets: insets)
+                ComicVerticalReader(vm: vm, size: size, insets: insets,
+                                    scrollGuard: scrollGuard, onTap: toggleChrome)
             case .single:
-                ComicPagedReader(vm: vm, horizontal: false, size: size, insets: insets)
+                ComicPagedReader(vm: vm, horizontal: false, size: size, insets: insets,
+                                 scrollGuard: scrollGuard, onTap: toggleChrome)
             case .horizontal:
-                ComicPagedReader(vm: vm, horizontal: true, size: size, insets: insets)
+                ComicPagedReader(vm: vm, horizontal: true, size: size, insets: insets,
+                                 scrollGuard: scrollGuard, onTap: toggleChrome)
             }
         }
     }
@@ -200,6 +205,10 @@ struct ComicReaderView: View {
                 .foregroundStyle(.white.opacity(0.8))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        // 加载 / 错误 / 受限状态没有滚动视图：点击仍按原规则切换工具栏，
+        // 否则工具栏自动隐藏后无法唤出。
+        .onTapGesture { toggleChrome() }
     }
 
     private func errorView(message: String) -> some View {
@@ -220,6 +229,8 @@ struct ComicReaderView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture { toggleChrome() }
     }
 
     /// VIP / 阅币受限章节：给出明确说明与重试入口，不做无意义自动重试。
@@ -245,6 +256,8 @@ struct ComicReaderView: View {
                 .foregroundStyle(.white.opacity(0.7))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture { toggleChrome() }
     }
 
     // MARK: - 工具栏
@@ -627,10 +640,20 @@ struct ComicReaderView: View {
             try? await Task.sleep(nanoseconds: 6_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard !showSettings else { return }
-                withAnimation(.easeInOut(duration: 0.2)) { showChrome = false }
+                hideChromeIfIdle()
             }
         }
+    }
+
+    /// 收起工具栏；滚动保护期内不收起，等这一轮滚动结束再重新计时，
+    /// 保证滚动不会改变工具栏的显示状态。
+    private func hideChromeIfIdle() {
+        guard !showSettings else { return }
+        guard !scrollGuard.isProtected else {
+            scrollGuard.onSettle = { [self] in scheduleAutoHide(visible: showChrome) }
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.2)) { showChrome = false }
     }
 
     private func showToast(_ text: String) {

@@ -39,6 +39,7 @@ ALL_MODULES=(
   BookSourceInferenceTests
   IncomingFileTests
   BookSourceImportTests
+  ComicGestureTests
 )
 if [ -f "$TESTS/PerformanceRegressionTests.swift" ]; then
   ALL_MODULES+=(PerformanceRegressionTests)
@@ -138,6 +139,7 @@ cp "$ROOT/SwiftRead/Services/HTMLEntity.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/DeviceVisitorIdentity.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{WebContextRule,WebCookieJar,WebContextCookieStore,WebContextSecurityPolicy,WebContextRuleSurvey,WebBridgeProtocol,WebContextPrelude,WebContextService,WebContextSession,WebContextPool,WebJavaScriptBridge,SourceBrowserSupport}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Models/ComicChapterContent.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Readers/Comic/ComicGesturePolicy.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{ComicSourceKind,ComicImageListExtractor,ComicImageRequestPolicy,TocPagination}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/ComicContentService.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Models/BookContentKind.swift" "$WORK/"
