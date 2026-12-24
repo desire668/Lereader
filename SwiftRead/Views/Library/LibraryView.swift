@@ -111,21 +111,6 @@ struct LibraryView: View {
                 }
                 Button("取消", role: .cancel) { renameTarget = nil }
             }
-            .confirmationDialog(deleteTarget.map { "删除《\($0.title)》？" } ?? "删除",
-                                isPresented: Binding(get: { deleteTarget != nil },
-                                                     set: { if !$0 { deleteTarget = nil } }),
-                                titleVisibility: .visible) {
-                Button("删除书籍与阅读记录", role: .destructive) {
-                    if let book = deleteTarget {
-                        CoverImageCache.clear()
-                        LibraryStore.delete(book, context: context)
-                    }
-                    deleteTarget = nil
-                }
-                Button("取消", role: .cancel) { deleteTarget = nil }
-            } message: {
-                Text("此操作不可撤销，书籍文件也会一并删除。")
-            }
             .alert("删除所选书籍？", isPresented: $showBatchDeleteConfirm) {
                 Button("取消", role: .cancel) {}
                 Button("删除", role: .destructive) { performBatchDelete() }
@@ -288,6 +273,13 @@ struct LibraryView: View {
                 .zIndex(pressed ? 1 : 0)
                 // 长按菜单只挂在封面上：抬起预览只有封面，书名/作者/进度不跟着抬起。
                 .contextMenu(if: !selection.isManaging) { bookContextMenu(book.id) }
+                .confirmationDialog("删除《\(book.title)》？",
+                                    isPresented: deleteConfirmationBinding(for: book),
+                                    titleVisibility: .visible) {
+                    deleteConfirmationButtons(for: book)
+                } message: {
+                    Text("此操作不可撤销，书籍文件也会一并删除。")
+                }
             Text(book.title)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.primary)
@@ -353,6 +345,13 @@ struct LibraryView: View {
                         .bookPressable(enabled: !selection.isManaging,
                                        onChange: { setPressed(book, $0) })
                         .contextMenu(if: !selection.isManaging) { bookContextMenu(book.id) }
+                        .confirmationDialog("删除《\(book.title)》？",
+                                            isPresented: deleteConfirmationBinding(for: book),
+                                            titleVisibility: .visible) {
+                            deleteConfirmationButtons(for: book)
+                        } message: {
+                            Text("此操作不可撤销，书籍文件也会一并删除。")
+                        }
                         .onTapGesture { handleTap(book) }
                         .accessibilityAddTraits(.isButton)
                         .task { chapterInfoStore.load(for: book) }
@@ -484,6 +483,25 @@ struct LibraryView: View {
 
     private func currentBook(_ id: UUID) -> Book? {
         books.first { $0.id == id }
+    }
+
+    private func deleteConfirmationBinding(for book: Book) -> Binding<Bool> {
+        Binding(get: { deleteTarget?.id == book.id },
+                set: { presented in
+                    if !presented, deleteTarget?.id == book.id {
+                        deleteTarget = nil
+                    }
+                })
+    }
+
+    @ViewBuilder
+    private func deleteConfirmationButtons(for book: Book) -> some View {
+        Button("删除书籍与阅读记录", role: .destructive) {
+            CoverImageCache.clear()
+            LibraryStore.delete(book, context: context)
+            deleteTarget = nil
+        }
+        Button("取消", role: .cancel) { deleteTarget = nil }
     }
 
     private var emptyState: some View {
