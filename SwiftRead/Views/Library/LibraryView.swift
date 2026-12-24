@@ -247,11 +247,11 @@ struct LibraryView: View {
     private func gridCell(_ book: Book) -> some View {        let selected = selection.isSelected(book)
         let pressed = pressedBookID == book.id
         return VStack(alignment: .leading, spacing: 7) {
-            BookCoverView(book: book)
+            BookCoverView(book: book, rendering: .dimensional)
                 .aspectRatio(2.0 / 3.0, contentMode: .fit)
                 .overlay {
                     if selection.isManaging && selected {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
                             .strokeBorder(accent, lineWidth: 2.5)
                     }
                 }

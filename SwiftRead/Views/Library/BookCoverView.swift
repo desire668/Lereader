@@ -131,51 +131,38 @@ enum CoverImageCache {
 }
 
 struct BookCoverView: View {
+    enum Rendering {
+        case flat
+        case dimensional
+    }
+
     let book: Book
     var compact: Bool = false
+    var rendering: Rendering = .flat
 
-    private var corner: CGFloat { compact ? 6 : 11 }
+    private var corner: CGFloat {
+        switch rendering {
+        case .flat:
+            return compact ? 6 : 11
+        case .dimensional:
+            return compact ? 3 : 5.5
+        }
+    }
 
     var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            ZStack {
-                // 只作为图片解码前的瞬态底色，始终被封面盖住；
-                // 不用浅色，避免任何情况下被看成「封面留白」。
-                Color(hex: "#1B1F1D")
-
-                if let image = CoverImageCache.image(for: book) {
-                    // 始终铺满容器：封面四周不允许出现空隙，比例由填满+裁切保证。
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: size.width, height: size.height)
-                        .clipped()
-                } else {
-                    placeholder
-                }
-
-                LinearGradient(colors: [.black.opacity(0.0), .black.opacity(0.16)],
-                               startPoint: .center,
-                               endPoint: .bottom)
-                    .allowsHitTesting(false)
-
-                if book.isFavorite {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.white.opacity(0.9))
-                                .padding(5)
-                                .background(.black.opacity(0.28), in: Circle())
-                        }
-                        Spacer()
-                    }
-                    .padding(6)
-                }
+        Group {
+            switch rendering {
+            case .flat:
+                flatCover
+            case .dimensional:
+                dimensionalCover
             }
-            .frame(width: size.width, height: size.height)
+        }
+    }
+
+    private var flatCover: some View {
+        GeometryReader { proxy in
+            coverFace(size: proxy.size)
         }
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
         .overlay(
@@ -183,6 +170,134 @@ struct BookCoverView: View {
                 .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
         )
         .shadow(color: .black.opacity(0.14), radius: compact ? 3 : 8, x: 0, y: compact ? 1 : 4)
+    }
+
+    private var dimensionalCover: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+
+            ZStack {
+                dimensionalShadow(size: size)
+
+                coverFace(size: size)
+                    .overlay { coverLighting }
+                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: corner, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.12), lineWidth: 0.55)
+                    }
+            }
+            .frame(width: size.width, height: size.height)
+        }
+    }
+
+    private func coverFace(size: CGSize) -> some View {
+        ZStack {
+            // 只作为图片解码前的瞬态底色，始终被封面盖住；
+            // 不用浅色，避免任何情况下被看成「封面留白」。
+            Color(hex: "#1B1F1D")
+
+            if let image = CoverImageCache.image(for: book) {
+                // 始终铺满容器：封面四周不允许出现空隙，比例由填满+裁切保证。
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+            } else {
+                placeholder
+            }
+
+            LinearGradient(colors: [.black.opacity(0.0), .black.opacity(0.16)],
+                           startPoint: .center,
+                           endPoint: .bottom)
+                .allowsHitTesting(false)
+
+            if book.isFavorite {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(5)
+                            .background(.black.opacity(0.28), in: Circle())
+                    }
+                    Spacer()
+                }
+                .padding(6)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private var coverLighting: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let spineWidth = max(compact ? 4.5 : 7, size.width * 0.11)
+            let grooveWidth = max(2.2, size.width * 0.026)
+
+            ZStack(alignment: .leading) {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.30), location: 0),
+                        .init(color: .black.opacity(0.18), location: 0.22),
+                        .init(color: .black.opacity(0.05), location: 0.64),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: spineWidth * 0.52)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .white.opacity(0.05), location: 0.16),
+                        .init(color: .white.opacity(0.16), location: 0.5),
+                        .init(color: .white.opacity(0.06), location: 0.84),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: spineWidth * 0.52)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black.opacity(0.05), location: 0.26),
+                        .init(color: .black.opacity(0.10), location: 0.5),
+                        .init(color: .black.opacity(0.05), location: 0.74),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: grooveWidth + 3)
+                .offset(x: spineWidth * 0.48 - 3)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func dimensionalShadow(size: CGSize) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: corner + 1, style: .continuous)
+                .fill(Color.black.opacity(compact ? 0.16 : 0.19))
+                .frame(width: size.width, height: size.height)
+                .blur(radius: compact ? 5 : 11)
+                .offset(y: compact ? 3 : 8)
+
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(Color.black.opacity(compact ? 0.13 : 0.15))
+                .frame(width: size.width, height: size.height)
+                .blur(radius: compact ? 1.2 : 2.4)
+                .offset(y: compact ? 1.4 : 2.5)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var placeholder: some View {

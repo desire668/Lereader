@@ -109,12 +109,12 @@ struct BookListRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            BookCoverView(book: book, compact: true)
+            BookCoverView(book: book, compact: true, rendering: .dimensional)
                 .frame(width: 76, height: 108)
                 .fixedSize()
                 .overlay {
                     if isSelected {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
                             .strokeBorder(Color(hex: appSettings.appAccentHex), lineWidth: 2.5)
                     }
                 }
