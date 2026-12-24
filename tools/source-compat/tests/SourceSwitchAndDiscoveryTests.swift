@@ -234,12 +234,12 @@ extension UnitTests {
         check("按名称搜索",
               DiscoverSourceCatalog.visibleSources(all: allSources, query: "速读", pinnedKeys: []).map(\.name).joined(separator: "|"),
               "速读谷子")
-        check("按分组搜索",
-              DiscoverSourceCatalog.visibleSources(all: allSources, query: "精品", pinnedKeys: []).map(\.name).joined(separator: "|"),
-              "速读谷子|书旗小说")
-        check("按备注搜索",
-              DiscoverSourceCatalog.visibleSources(all: allSources, query: "稳定", pinnedKeys: []).map(\.name).joined(separator: "|"),
-              "松鹤阅读")
+        check("不按分组搜索",
+              "\(DiscoverSourceCatalog.visibleSources(all: allSources, query: "精品", pinnedKeys: []).count)",
+              "0")
+        check("不按备注搜索",
+              "\(DiscoverSourceCatalog.visibleSources(all: allSources, query: "稳定", pinnedKeys: []).count)",
+              "0")
         let alphaHits = DiscoverSourceCatalog.visibleSources(
             all: [discoverSource("Alpha Read", url: "https://x.example")],
             query: "alpha", pinnedKeys: []).count

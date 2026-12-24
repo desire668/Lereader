@@ -81,7 +81,7 @@ struct DiscoverView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            TextField("搜索书源名称或描述", text: $query)
+            TextField("搜索书源名称", text: $query)
                 .font(.system(size: 14))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -145,22 +145,16 @@ struct DiscoverView: View {
             }
             .frame(width: 34, height: 34)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    Text(source.name)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    if pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(accent)
-                    }
-                }
-                Text(description(of: source))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 5) {
+                Text(source.name)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
+                if pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(accent)
+                }
             }
 
             Spacer(minLength: 8)
@@ -182,12 +176,6 @@ struct DiscoverView: View {
 
     private func initial(of name: String) -> String {
         String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
-    }
-
-    private func description(of source: BookSource) -> String {
-        let group = source.displayGroup
-        let comment = source.comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        return comment.isEmpty ? group : "\(group) · \(comment)"
     }
 
     // MARK: - 长按菜单

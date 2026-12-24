@@ -352,10 +352,6 @@ struct GlobalSearchView: View {
                          ? "将同时搜索 \(resolution.sources.count) 个已启用书源"
                          : "只搜索《\(scopeTitle)》")
                         .font(.system(size: 13, weight: .medium))
-                    Text("输入书名或作者后开始搜索。结果会标注来源书源，不同来源的同一本书各自保留。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineSpacing(2)
                 }
             }
         }

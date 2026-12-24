@@ -6,14 +6,11 @@ import Foundation
 /// 「只显示可发现书源」这条规则在这里再挡一次：即使调用方把全量书源传进来，
 /// 禁用的、没有阅读链路的、没有发现地址的书源也不会出现在结果里。
 enum DiscoverSourceCatalog {
-    /// 关键词匹配：书源名称、分组、备注。不区分大小写，忽略首尾空白。
+    /// 关键词匹配：只匹配书源名称。不区分大小写，忽略首尾空白。
     static func matches(_ source: BookSource, query: String) -> Bool {
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !keyword.isEmpty else { return true }
-        let haystack = [source.name, source.group, source.comment]
-            .joined(separator: "\n")
-            .lowercased()
-        return haystack.contains(keyword)
+        return source.name.lowercased().contains(keyword)
     }
 
     /// 先剔除不可发现的书源，再按关键词过滤，最后按「置顶顺序 + 原有相对顺序」排序。
