@@ -75,6 +75,16 @@ extension UnitTests {
             context: context)
         check("JSONPath 后的 @js 正文规则继续执行", content, "正文内容")
 
+        let paraText = #"{"body":{"content":"<p>第一段</p><p>第二段</p>"}}"#
+        let paraJSON = try! JSONSerialization.jsonObject(with: Data(paraText.utf8))
+        let paraContent = BookSourceService.shared.extractContentText(
+            #"$.body.content<js>var re=/<p\b[^>]*>([\s\S]*?)<\/p>/gi,m,out=[];while((m=re.exec(String(result||"")))!==null){out.push(m[1]);}out.join("\n");</js>"#,
+            document: HTMLDocument.parse(paraText),
+            rawText: paraText,
+            json: paraJSON,
+            context: context)
+        check("JSONPath 后接 <js> 正文规则", paraContent, "第一段\n第二段")
+
         let store = BookSourceVariableStore.shared
         store.setScopedVariable("book-42", key: "sid", for: sourceURL, bookKey: bookURL)
         let expanded = LegadoRuleEngine.expandTemplates(

@@ -3,6 +3,8 @@ import JavaScriptCore
 import CryptoKit
 import Compression
 import CommonCrypto
+import CoreGraphics
+import ImageIO
 
 /// 阅读 3.0 书源 jsLib 的 Java 运行时垫片。
 ///
@@ -233,6 +235,41 @@ enum LegadoJavaRuntime {
             }
             cache.setObject(get, forKeyedSubscript: "__get" as NSString)
         }
+
+        // ---- Android 图形（ruleContent.imageDecode 的 BitmapFactory / Bitmap / Canvas）----
+        let graphics = AndroidGraphicsRegistry()
+        let bitmapDecode: @convention(block) (JSValue, Int, Int) -> Int = { value, offset, length in
+            let bytes = jsBytes(from: value, offset: offset, length: length)
+            guard !bytes.isEmpty else { return 0 }
+            return graphics.decode(Data(bytes))
+        }
+        java.setObject(bitmapDecode, forKeyedSubscript: "__bitmapDecode" as NSString)
+        let bitmapCreate: @convention(block) (Int, Int) -> Int = { width, height in
+            graphics.create(width: width, height: height)
+        }
+        java.setObject(bitmapCreate, forKeyedSubscript: "__bitmapCreate" as NSString)
+        let bitmapWidth: @convention(block) (Int) -> Int = { graphics.width($0) }
+        java.setObject(bitmapWidth, forKeyedSubscript: "__bitmapWidth" as NSString)
+        let bitmapHeight: @convention(block) (Int) -> Int = { graphics.height($0) }
+        java.setObject(bitmapHeight, forKeyedSubscript: "__bitmapHeight" as NSString)
+        let bitmapDraw: @convention(block) (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) -> Void = {
+            dst, src, sx, sy, right, bottom, dx, dy, dRight, dBottom in
+            graphics.draw(dst: dst, src: src,
+                          sx: sx, sy: sy, right: right, bottom: bottom,
+                          dx: dx, dy: dy, dRight: dRight, dBottom: dBottom)
+        }
+        java.setObject(bitmapDraw, forKeyedSubscript: "__bitmapDraw" as NSString)
+        let bitmapCompress: @convention(block) (Int, String, Int) -> Any = { [weak js] handle, format, quality in
+            guard let js,
+                  let data = graphics.compress(handle, format: format, quality: quality),
+                  let array = makeUint8Array(data, in: js) else {
+                return NSNull()
+            }
+            return array
+        }
+        java.setObject(bitmapCompress, forKeyedSubscript: "__bitmapCompress" as NSString)
+        let bitmapRecycle: @convention(block) (Int) -> Void = { graphics.recycle($0) }
+        java.setObject(bitmapRecycle, forKeyedSubscript: "__bitmapRecycle" as NSString)
     }
 
     /// cache 命名空间（与书源变量隔离，跨书源独立）。
@@ -800,7 +837,8 @@ enum LegadoJavaRuntime {
 
         function ByteArrayOutputStream() { this.__buf = []; }
         ByteArrayOutputStream.prototype.write = function (a, off, len) {
-            var arr = Array.isArray(a) ? a : [];
+            // 接受普通数组与 TypedArray（原生桥返回 Uint8Array，避免大图逐字节桥接）。
+            var arr = (a && typeof a.length === 'number') ? a : [];
             var start = off || 0, count = (len !== undefined && len !== null) ? len : arr.length - start;
             for (var i = 0; i < count; i++) this.__buf.push(arr[start + i] & 255);
         };
@@ -889,6 +927,54 @@ enum LegadoJavaRuntime {
             decode: function (s, flags) { return b64decode(s); },
             encodeToString: function (bytes, flags) { return b64encode(bytes); }
         };
+
+        // ---- Android 图形垫片：ruleContent.imageDecode（图片条带还原等）----
+        // 禁漫等漫画源用 BitmapFactory.decodeByteArray + Bitmap.createBitmap +
+        // Canvas.drawBitmap(srcRect, dstRect) + Bitmap.compress 还原打乱的图片。
+        // 原生实现由 java.__bitmap* 提供（CoreGraphics / ImageIO）。
+        Packages.android.graphics = Packages.android.graphics || {};
+        (function () {
+            var G = Packages.android.graphics;
+            function AndroidBitmap(handle) { this.__handle = handle; }
+            AndroidBitmap.prototype.getWidth = function () { return java.__bitmapWidth(this.__handle); };
+            AndroidBitmap.prototype.getHeight = function () { return java.__bitmapHeight(this.__handle); };
+            AndroidBitmap.prototype.getConfig = function () { return G.Bitmap.Config.ARGB_8888; };
+            AndroidBitmap.prototype.compress = function (format, quality, out) {
+                var bytes = java.__bitmapCompress(this.__handle, String(format || 'PNG'), Number(quality) || 100);
+                if (!bytes || !bytes.length) return false;
+                out.write(bytes, 0, bytes.length);
+                return true;
+            };
+            AndroidBitmap.prototype.recycle = function () { java.__bitmapRecycle(this.__handle); };
+            G.Bitmap = {
+                Config: { ARGB_8888: 'ARGB_8888', RGB_565: 'RGB_565', ARGB_4444: 'ARGB_4444' },
+                CompressFormat: { PNG: 'PNG', JPEG: 'JPEG', WEBP: 'WEBP' },
+                createBitmap: function (w, h, cfg) {
+                    var handle = java.__bitmapCreate(Number(w) || 0, Number(h) || 0);
+                    return handle > 0 ? new AndroidBitmap(handle) : null;
+                }
+            };
+            G['Bitmap$Config'] = G.Bitmap.Config;
+            G.BitmapFactory = {
+                decodeByteArray: function (bytes, offset, length) {
+                    var handle = java.__bitmapDecode(bytes, Number(offset) || 0, Number(length) || 0);
+                    return handle > 0 ? new AndroidBitmap(handle) : null;
+                }
+            };
+            G.Rect = function (left, top, right, bottom) {
+                this.left = Number(left) || 0;
+                this.top = Number(top) || 0;
+                this.right = Number(right) || 0;
+                this.bottom = Number(bottom) || 0;
+            };
+            G.Canvas = function (bitmap) { this.__bitmap = bitmap; };
+            G.Canvas.prototype.drawBitmap = function (src, srcRect, dstRect, paint) {
+                if (!this.__bitmap || !src || !srcRect || !dstRect) return;
+                java.__bitmapDraw(this.__bitmap.__handle, src.__handle,
+                    srcRect.left, srcRect.top, srcRect.right, srcRect.bottom,
+                    dstRect.left, dstRect.top, dstRect.right, dstRect.bottom);
+            };
+        })();
 
         // java / javax 与 Packages 镜像（部分书源不带 Packages 前缀）。
         var java = (globalThis.java && typeof globalThis.java === 'object') ? globalThis.java : {};
@@ -1232,5 +1318,152 @@ enum LegadoJavaRuntime {
             return String(data.map { Character(UnicodeScalar($0)) })
         }
         return BookSourceNetwork.decode(data, charset: name.isEmpty ? nil : name, response: nil)
+    }
+}
+
+// MARK: - Android 图形垫片
+
+/// `ruleContent.imageDecode` 用到的 Android 图形最小实现（BitmapFactory / Bitmap / Canvas）。
+///
+/// 部分漫画源（禁漫等）把图片按条带打乱后返回，再在 imageDecode 里用 Android 的
+/// `BitmapFactory.decodeByteArray` + `Bitmap.createBitmap` + `Canvas.drawBitmap`
+/// 重新拼合。这里用 CoreGraphics / ImageIO 实现同样的语义：
+/// - `decode`：解码成 CGImage；
+/// - `create`：创建 ARGB_8888 画布；
+/// - `draw`：把源位图的某个矩形（左上原点）搬到目标位图的指定矩形（左上原点）；
+/// - `compress`：输出 PNG / JPEG 字节。
+///
+/// 每个 JSContext 各自持有一个 registry（由原生 block 捕获），随上下文释放。
+private final class AndroidGraphicsRegistry {
+    private var images: [Int: CGImage] = [:]
+    private var contexts: [Int: CGContext] = [:]
+    private var nextHandle = 1
+
+    func decode(_ data: Data) -> Int {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return 0 }
+        return store(image)
+    }
+
+    func create(width: Int, height: Int) -> Int {
+        guard width > 0, height > 0, width <= 12000, height <= 60000 else { return 0 }
+        guard let context = CGContext(data: nil, width: width, height: height,
+                                      bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return 0
+        }
+        let handle = nextHandle
+        nextHandle += 1
+        contexts[handle] = context
+        return handle
+    }
+
+    func width(_ handle: Int) -> Int {
+        images[handle]?.width ?? contexts[handle]?.width ?? 0
+    }
+
+    func height(_ handle: Int) -> Int {
+        images[handle]?.height ?? contexts[handle]?.height ?? 0
+    }
+
+    func draw(dst: Int, src: Int,
+              sx: Int, sy: Int, right: Int, bottom: Int,
+              dx: Int, dy: Int, dRight: Int, dBottom: Int) {
+        guard let context = contexts[dst], let image = images[src] else { return }
+        let sourceLeft = max(0, sx), sourceTop = max(0, sy)
+        let cropWidth = min(right, image.width) - sourceLeft
+        let cropHeight = min(bottom, image.height) - sourceTop
+        guard cropWidth > 0, cropHeight > 0,
+              let cropped = image.cropping(to: CGRect(x: sourceLeft, y: sourceTop,
+                                                      width: cropWidth, height: cropHeight)) else { return }
+        let targetWidth = dRight - dx, targetHeight = dBottom - dy
+        guard targetWidth > 0, targetHeight > 0 else { return }
+        // Android Rect 是左上原点；CGBitmapContext 默认左下原点，需要翻转 y。
+        let target = CGRect(x: dx, y: context.height - dBottom,
+                            width: targetWidth, height: targetHeight)
+        context.draw(cropped, in: target)
+    }
+
+    func compress(_ handle: Int, format: String, quality: Int) -> Data? {
+        let image: CGImage?
+        if let stored = images[handle] {
+            image = stored
+        } else {
+            image = contexts[handle]?.makeImage()
+        }
+        guard let image else { return nil }
+        let upper = format.uppercased()
+        let type: CFString = (upper.contains("JPEG") || upper.contains("JPG"))
+            ? "public.jpeg" as CFString
+            : "public.png" as CFString
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, type, 1, nil) else {
+            return nil
+        }
+        let clamped = Double(max(0, min(100, quality))) / 100.0
+        CGImageDestinationAddImage(destination, image,
+                                   [kCGImageDestinationLossyCompressionQuality: clamped] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
+    }
+
+    func recycle(_ handle: Int) {
+        images.removeValue(forKey: handle)
+        contexts.removeValue(forKey: handle)
+    }
+
+    private func store(_ image: CGImage) -> Int {
+        let handle = nextHandle
+        nextHandle += 1
+        images[handle] = image
+        return handle
+    }
+}
+
+extension LegadoJavaRuntime {
+    /// 读取 JS 侧的字节数组（支持 Uint8Array / 普通数组）。
+    fileprivate static func jsBytes(from value: JSValue, offset: Int, length: Int) -> [UInt8] {
+        guard !value.isUndefined, !value.isNull else { return [] }
+        let start = max(0, offset)
+        if let js = value.context {
+            let context = js.jsGlobalContextRef!
+            if JSValueGetTypedArrayType(context, value.jsValueRef, nil) != kJSTypedArrayTypeNone,
+               let object = JSValueToObject(context, value.jsValueRef, nil) {
+                let byteLength = Int(JSObjectGetTypedArrayByteLength(context, object, nil))
+                if let pointer = JSObjectGetTypedArrayBytesPtr(context, object, nil), byteLength > 0 {
+                    let from = min(start, byteLength)
+                    let count = max(0, min(length, byteLength - from))
+                    guard count > 0 else { return [] }
+                    let base = pointer.assumingMemoryBound(to: UInt8.self).advanced(by: from)
+                    return Array(UnsafeBufferPointer(start: base, count: count))
+                }
+            }
+        }
+        guard let array = value.toArray() else { return [] }
+        let from = min(start, array.count)
+        let count = max(0, min(length, array.count - from))
+        guard count > 0 else { return [] }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(count)
+        for index in from..<(from + count) {
+            if let number = array[index] as? NSNumber {
+                bytes.append(UInt8(truncatingIfNeeded: number.intValue))
+            }
+        }
+        return bytes
+    }
+
+    /// 把 Data 写成 JS 的 Uint8Array（避免逐字节桥接）。
+    static func makeUint8Array(_ data: Data, in js: JSContext) -> JSValue? {
+        guard let value = js.evaluateScript("new Uint8Array(\(data.count))") else { return nil }
+        guard !data.isEmpty else { return value }
+        let context = js.jsGlobalContextRef!
+        guard let object = JSValueToObject(context, value.jsValueRef, nil),
+              let pointer = JSObjectGetTypedArrayBytesPtr(context, object, nil) else { return nil }
+        data.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { memcpy(pointer, base, data.count) }
+        }
+        return value
     }
 }

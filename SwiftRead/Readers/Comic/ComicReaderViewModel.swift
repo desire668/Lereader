@@ -129,6 +129,11 @@ final class ComicReaderViewModel: ObservableObject {
         chapters.indices.contains(currentChapter) ? chapters[currentChapter].name : ""
     }
 
+    /// `ruleContent.imageDecode`：漫画图片还原脚本（条带还原 / 解密），无则为空。
+    var imageDecodeRule: String {
+        source.ruleDictionary("ruleContent")["imageDecode"] ?? ""
+    }
+
     var hasPreviousChapter: Bool { currentChapter > 0 }
     var hasNextChapter: Bool { currentChapter < chapters.count - 1 }
 
@@ -178,7 +183,8 @@ final class ComicReaderViewModel: ObservableObject {
                                          chapterKey: key,
                                          sourceID: sourceID,
                                          referer: referer,
-                                         extraHeaders: imageHeaders)
+                                         extraHeaders: imageHeaders,
+                                         imageDecodeRule: imageDecodeRule)
 
         guard prefetchNext, hasNextChapter else { return }
         let nextIndex = currentChapter + 1
@@ -200,7 +206,8 @@ final class ComicReaderViewModel: ObservableObject {
                                              chapterKey: nextKey,
                                              sourceID: sourceID,
                                              referer: referer,
-                                             extraHeaders: content.imageHeaders)
+                                             extraHeaders: content.imageHeaders,
+                                             imageDecodeRule: imageDecodeRule)
         }
     }
 

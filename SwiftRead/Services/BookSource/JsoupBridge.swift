@@ -193,6 +193,15 @@ enum JsoupBridge {
             parseBodyFragmentRelaxed: function (html) { return element(__dom.__parse(String(html))); },
             __elementFromHandle: function (handle) { return element(Number(handle)); }
         };
+        // Rhino 书源常用 `Packages.org.jsoup.Jsoup.parse(...)`（绅士漫画等），
+        // 把同一份外壳挂到 Packages 命名空间下，避免被当成未定义包。
+        var __pkgs = (typeof globalThis !== 'undefined' && globalThis.Packages)
+            ? globalThis.Packages
+            : (typeof Packages !== 'undefined' ? Packages : null);
+        if (__pkgs) {
+            __pkgs.org = __pkgs.org || {};
+            __pkgs.org.jsoup = org.jsoup;
+        }
     })();
     """
 }

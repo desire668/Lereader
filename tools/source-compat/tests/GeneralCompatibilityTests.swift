@@ -1041,6 +1041,22 @@ extension UnitTests {
                 #"https://m23.example/toc,{"charset":"gbk"}"#,
                 jsonRoot: nil, document: m23TocOptionDoc, context: m23Ctx),
               #"https://m23.example/toc,{"charset":"gbk"}"#)
+        // 阅读 3.0 前导 `:` = 直接使用该地址，不拼接书源地址（得间等 APP 接口源）。
+        check("M23 tocUrl 前导冒号直连地址",
+              BookSourceService.shared.tocRequestTarget(
+                #":https://qq.example/api/catalog/{{$.bookInfo.bookId}}?page=1&pageSize=50"#,
+                jsonRoot: ["bookInfo": ["bookId": "42"]],
+                document: HTMLDocument.parse("<html></html>"), context: m23Ctx),
+              "https://qq.example/api/catalog/42?page=1&pageSize=50")
+        check("M23 tocUrl 前导冒号保留请求选项",
+              BookSourceService.shared.tocRequestTarget(
+                #":https://qq.example/api/catalog,{"charset":"gbk"}"#,
+                jsonRoot: nil, document: m23TocOptionDoc, context: m23Ctx),
+              #"https://qq.example/api/catalog,{"charset":"gbk"}"#)
+        check("M23 prepareRequest 前导冒号直连地址",
+              BookSourceService.shared.prepareRequest(
+                ":https://qq.example/api/catalog/42", source: m23PageSource)?.url ?? "",
+              "https://qq.example/api/catalog/42")
 
         let m23SearchHTML = """
         <html><body>

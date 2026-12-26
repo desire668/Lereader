@@ -183,6 +183,8 @@ struct ComicPageView: View {
     let referer: String?
     /// 该图片地址在规则里声明的附加请求头。
     var headers: [String: String]? = nil
+    /// 书源 `ruleContent.imageDecode`：图片还原脚本（无则为空）。
+    var imageDecodeRule: String = ""
     /// 图片显示宽度（纵向模式=屏宽，单页模式=屏宽）。
     let displayWidth: CGFloat
     /// 是否按容器高度收缩（单页模式：整张图完整可见，不裁剪）。
@@ -344,7 +346,8 @@ struct ComicPageView: View {
             //    同步读一次并回填内存，避免「每次打开都要重新转圈加载」。
             //    单张图几十到几百 KB，在主线程同步读的耗时可忽略，
             //    换来的是重开漫画时首屏直接出图、不闪占位。
-            if let disk = ComicImageLoader.shared.diskCachedImage(for: url, chapterKey: chapterKey) {
+            if let disk = ComicImageLoader.shared.diskCachedImage(for: url, chapterKey: chapterKey,
+                                                                  imageDecodeRule: imageDecodeRule) {
                 image = disk
                 rememberRatio(disk)
                 return
@@ -356,7 +359,8 @@ struct ComicPageView: View {
                                                          chapterKey: chapterKey,
                                                          sourceID: sourceID,
                                                          referer: referer,
-                                                         extraHeaders: headers)
+                                                         extraHeaders: headers,
+                                                         imageDecodeRule: imageDecodeRule)
         switch outcome {
         case .image(let loaded):
             image = loaded
@@ -409,6 +413,7 @@ struct ComicVerticalReader: View {
                                       sourceID: vm.link.sourceID,
                                       referer: vm.link.bookURL.isEmpty ? vm.link.sourceURL : vm.link.bookURL,
                                       headers: vm.imageHeaders[url],
+                                      imageDecodeRule: vm.imageDecodeRule,
                                       displayWidth: size.width,
                                       isActive: abs(index - visibleIndex) <= 2)
                             .id(index)
@@ -584,6 +589,7 @@ struct ComicPagedReader: View {
                           sourceID: vm.link.sourceID,
                           referer: vm.link.bookURL.isEmpty ? vm.link.sourceURL : vm.link.bookURL,
                           headers: vm.imageHeaders[url],
+                          imageDecodeRule: vm.imageDecodeRule,
                           displayWidth: size.width,
                           fitHeight: size.height - insets.top - insets.bottom,
                           isActive: abs(index - vm.currentImage) <= 1)

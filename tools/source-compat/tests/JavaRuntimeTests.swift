@@ -3,6 +3,8 @@ import SwiftData
 import CryptoKit
 import JavaScriptCore
 import CoreFoundation
+import CoreGraphics
+import ImageIO
 
 extension UnitTests {
     @MainActor
@@ -88,6 +90,10 @@ extension UnitTests {
         check("ArrayList iterator",
               js("var out=new Packages.java.util.ArrayList();out.add('a');out.add('b');var it=out.iterator();var text='';while(it.hasNext())text+=it.next();text"),
               "ab")
+        // Rhino 书源常写 `Packages.org.jsoup.Jsoup.parse(...)`（绅士漫画等）。
+        check("Packages.org.jsoup.Jsoup.parse",
+              js("var d=Packages.org.jsoup.Jsoup.parse('<div id=\"topImgCon\"><div class=\"itemBox\"><div class=\"itemImg\"><a href=\"/photos-index-aid-9.html\">x</a></div></div></div>');''+d.select('#topImgCon .itemBox').size()+','+d.select('#topImgCon .itemBox').get(0).select('.itemImg a[href]').first().attr('href')"),
+              "1,/photos-index-aid-9.html")
         check("Arrays.asList 支持列表方法",
               js("var out=Packages.java.util.Arrays.asList('a','b');out.add('c');''+out.size()+','+out.get(2)"),
               "3,c")
@@ -97,6 +103,83 @@ extension UnitTests {
         check("HashMap JSON 序列化",
               js("var map=new Packages.java.util.HashMap();map.put('a',1);JSON.stringify(map)"),
               #"{"a":1}"#)
+        // 禁漫等 jsLib 返回 ArrayList<LinkedHashMap>：Rhino 的 Map.toString() 是
+        // `{k=v}` 不是 JSON，JS 引擎输出必须按 JSON 序列化。
+        check("LinkedHashMap 输出 JSON",
+              js("var m=new Packages.java.util.LinkedHashMap();m.put('k','v');m"),
+              #"{"k":"v"}"#)
+        check("ArrayList<LinkedHashMap> 输出 JSON",
+              js("var out=new Packages.java.util.ArrayList();var m=new Packages.java.util.LinkedHashMap();m.put('name','书目');m.put('bookUrl','https://jr.example/album?id=1');out.add(m);out"),
+              #"{"name":"书目","bookUrl":"https://jr.example/album?id=1"}"#)
+        // Android 图形垫片 + ruleContent.imageDecode：BitmapFactory / Bitmap / Canvas / Rect。
+        func makeTestPNG() -> Data {
+            let context = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8,
+                                    bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            // CGBitmapContext 默认左下原点：y 0..4 是图片下半部（蓝），y 4..8 是上半部（红）。
+            context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 8, height: 4))
+            context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+            context.fill(CGRect(x: 0, y: 4, width: 8, height: 4))
+            let image = context.makeImage()!
+            let data = NSMutableData()
+            let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil)!
+            CGImageDestinationAddImage(destination, image, nil)
+            CGImageDestinationFinalize(destination)
+            return data as Data
+        }
+        func pixel(_ data: Data, x: Int, y: Int) -> String {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                  let cropped = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)) else {
+                return ""
+            }
+            var pixel = [UInt8](repeating: 0, count: 4)
+            let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8,
+                                    bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            context.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return pixel.prefix(3).map { String($0) }.joined(separator: ",")
+        }
+        let sourcePNG = makeTestPNG()
+        let originalTop = pixel(sourcePNG, x: 0, y: 0)
+        let originalBottom = pixel(sourcePNG, x: 0, y: 7)
+        check("imageDecode 原图上下颜色不同", "\(originalTop != originalBottom)", "true")
+        let swapRule = """
+        (function () {
+            var G = Packages.android.graphics;
+            var bmp = G.BitmapFactory.decodeByteArray(result, 0, result.length);
+            if (!bmp) return result;
+            var w = bmp.getWidth(), h = bmp.getHeight();
+            var dst = G.Bitmap.createBitmap(w, h, G.Bitmap.Config.ARGB_8888);
+            var canvas = new G.Canvas(dst);
+            var half = Math.floor(h / 2);
+            canvas.drawBitmap(bmp, new G.Rect(0, h - half, w, h), new G.Rect(0, 0, w, half), null);
+            canvas.drawBitmap(bmp, new G.Rect(0, 0, w, h - half), new G.Rect(0, half, w, h), null);
+            var out = new Packages.java.io.ByteArrayOutputStream();
+            dst.compress(G.Bitmap.CompressFormat.PNG, 100, out);
+            return out.toByteArray();
+        })()
+        """
+        let decodeContext = LegadoRuleContext(source: BookSource.placeholder,
+                                              baseURL: URL(string: "https://jr.example/a.png"))
+        let decodedPNG = LegadoJavaScriptEngine.shared.evaluateImageDecode(
+            swapRule, data: sourcePNG, src: "https://jr.example/a.png", context: decodeContext)
+        check("imageDecode 产出非空字节", "\((decodedPNG?.count ?? 0) > 0)", "true")
+        check("imageDecode 条带搬移生效",
+              pixel(decodedPNG ?? Data(), x: 0, y: 0), originalBottom)
+        check("空壳接口响应识别",
+              "\(LegadoJavaScriptEngine.isSoftEmptyAPIEnvelope("{\"code\":200,\"data\":[]}"))", "true")
+        check("非空 data 不算空壳",
+              "\(LegadoJavaScriptEngine.isSoftEmptyAPIEnvelope("{\"code\":200,\"data\":[1]}"))", "false")
+        check("非 200 不算空壳",
+              "\(LegadoJavaScriptEngine.isSoftEmptyAPIEnvelope("{\"code\":401,\"data\":[]}"))", "false")
+        let mirrorJS = JSContext()!
+        mirrorJS.evaluateScript("function hostList(){ return ['a.example','b.example']; }")
+        check("线路 host 识别",
+              "\(LegadoJavaScriptEngine.isMirrorHost("https://a.example/api", js: mirrorJS))", "true")
+        check("非线路 host 排除",
+              "\(LegadoJavaScriptEngine.isMirrorHost("https://c.example/api", js: mirrorJS))", "false")
         check("SecureRandom.generateSeed", js("new Packages.java.security.SecureRandom().generateSeed(16).length===16"), "true")
         // java.net.URL + 流垫片（不联网，验证接口形态与错误兜底）。
         check("URL Connection 接口",

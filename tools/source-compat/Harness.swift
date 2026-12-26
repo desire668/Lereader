@@ -167,8 +167,14 @@ struct Harness {
                 }
                 lastOutcome = outcome
                 if let value = outcome.value, !value.isEmpty {
-                    books = value
-                    break
+                    // 登录提示 / 收藏入口等占位条目没有真实书籍地址，不能用来验证详情与阅读链路。
+                    let usable = value.filter {
+                        !$0.bookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                    if !usable.isEmpty {
+                        books = usable
+                        break
+                    }
                 }
             }
             let outcome = lastOutcome ?? Outcome(value: [], error: nil, reason: nil, ms: 0)

@@ -788,10 +788,15 @@ final class BookSourceService {
                                 context: tocContext,
                                 previous: tocResponse)
                         }
-                        tocDocument = parseDocument(accepted.text, source: source, bookName: book.name)
+                        // 接口书源（禁漫等）的镜像会返回 `{"code":200,"data":[]}` 的空壳：
+                        // 书源脚本把空数组当有效数据，不会走自己的「重新请求目录」兜底。
+                        // 这里按空响应交给规则，让脚本重新请求（并可切到其他镜像）。
+                        let softEmpty = LegadoJavaScriptEngine.isSoftEmptyAPIEnvelope(accepted.text)
+                        let tocPayload = softEmpty ? "" : accepted.text
+                        tocDocument = parseDocument(tocPayload, source: source, bookName: book.name)
                         tocBase = accepted.finalURL
-                        tocJSON = Self.jsonValue(from: accepted.text)
-                        tocText = accepted.text
+                        tocJSON = Self.jsonValue(from: tocPayload)
+                        tocText = tocPayload
                         tocInitialSpec = tocSpec
                     } catch {
                         // 目录页失败时退回本页解析，避免整条详情链断掉；
@@ -1292,19 +1297,29 @@ final class BookSourceService {
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        if trimmed.hasPrefix("$") {
+        // 阅读 3.0 约定：地址前加 `:` 表示直接使用该地址（不拼接书源地址）。
+        // 得间等 APP 接口书源的 `tocUrl` 会写成 `:https://...`。
+        let direct = Self.stripDirectURLPrefix(trimmed)
+        if direct.hasPrefix("$") {
             guard let jsonRoot else { return "" }
-            let (path, regex, replacement) = LegadoRuleEngine.splitRegex(trimmed)
+            let (path, regex, replacement) = LegadoRuleEngine.splitRegex(direct)
             var value = LegadoJSONPath.stringValues(path, in: jsonRoot).first ?? ""
             if let regex, !regex.isEmpty {
                 value = LegadoRuleEngine.applyRegex(value, pattern: regex, replacement: replacement)
             }
             return value.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if looksLikeRequestTemplate(trimmed) { return trimmed }
+        if looksLikeRequestTemplate(direct) { return direct }
         // 阅读 3.0 的 `tocUrl` 使用 `getString(..., isUrl = true)`：
         // 选择器命中多个链接时取第一个，不能把多个地址按换行拼成一个无效 URL。
-        return LegadoRuleEngine.firstValue(trimmed, in: document, context: context)
+        return LegadoRuleEngine.firstValue(direct, in: document, context: context)
+    }
+
+    /// 阅读 3.0 地址规则的前导 `:` 表示「直接使用该地址」。
+    static func stripDirectURLPrefix(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(":") else { return trimmed }
+        return String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// `ruleBookInfo.tocUrl` 的异步入口：`@webjs:` 形态先在网页上下文里算出目录地址。
@@ -3765,6 +3780,7 @@ final class BookSourceService {
         expanded = LegadoRuleEngine.expandTemplates(expanded, item: nil, document: nil, context: context) ?? expanded
         // 先处理 `<首页后缀,后续页后缀>` 这种分页写法，再交给 URL 选项解析。
         expanded = expandPage(expanded, page: page, source: source)
+        expanded = Self.stripDirectURLPrefix(expanded)
         var spec = base ?? LegadoRequestSpec.parse(expanded)
         if let base {
             // 对象形式已带 method/body，只用水合后的地址覆盖 url，避免把 body 丢掉。

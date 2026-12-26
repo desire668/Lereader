@@ -201,6 +201,13 @@ final class LegadoJavaScriptEngine {
                                 if !text.isEmpty { items.append(Self.normalizeJSON(text)) }
                                 continue
                             }
+                            // JavaMap 等带 `toJSON` 的对象：Rhino 的 Map.toString() 是
+                            // `{k=v}` 而非 JSON，必须走 JSON.stringify（禁漫等 jsLib 的
+                            // 书目 / 章节列表就是 ArrayList<LinkedHashMap>）。
+                            if let json = Self.toJSONText(element, in: js) {
+                                items.append(json)
+                                continue
+                            }
                             // 对象/数组元素：先看 JS 侧 toString 是否有意义
                             // （Jsoup 外壳返回 outerHtml；普通对象返回 [object Object]）。
                             let stringified = element.toString() ?? ""
@@ -222,8 +229,11 @@ final class LegadoJavaScriptEngine {
                         output = items.filter { !$0.isEmpty }
                     }
                 } else {
+                    let jsonText = Self.toJSONText(value, in: js)
                     let string = value.toString() ?? ""
-                    if string == "[object Object]" {
+                    if let jsonText {
+                        output = [jsonText]
+                    } else if string == "[object Object]" {
                         // 表达式返回对象（`{{({url:'...',method:'POST'})}}`、`@js:` 返回对象）：
                         // 转成 JSON 文本，调用方才有可用的值；直接给 "[object Object]" 等于丢结果。
                         js.setObject(value, forKeyedSubscript: "__value" as NSString)
@@ -267,6 +277,174 @@ final class LegadoJavaScriptEngine {
             outputBytes: output.reduce(0) { $0 + $1.utf8.count },
             nodeCount: output.count)
         return output
+    }
+
+    /// 带 `toJSON` 的 JS 对象（JavaMap / 自定义对象）转成 JSON 文本。
+    ///
+    /// Rhino 的 `java.util.LinkedHashMap.toString()` 是 `{k=v}`，不是 JSON；
+    /// 书源 jsLib 常把书目 / 章节塞进 JavaMap 再放进 ArrayList 返回，直接取
+    /// `toString()` 会让 Swift 侧解析不到字段。Jsoup 外壳没有 `toJSON`，仍走
+    /// 原来的 `toString()`（outerHtml）分支。
+    private static func toJSONText(_ value: JSValue, in js: JSContext) -> String? {
+        let toJSON = value.objectForKeyedSubscript("toJSON")
+        guard let toJSON, !toJSON.isUndefined, !toJSON.isNull else { return nil }
+        // 只接管 JavaMap 这类键值容器（带 put/get）；Date 等自带 toJSON 的对象
+        // 仍保持原来的 toString() 语义。
+        let get = value.objectForKeyedSubscript("get")
+        let put = value.objectForKeyedSubscript("put")
+        guard let get, let put,
+              !get.isUndefined, !get.isNull, !put.isUndefined, !put.isNull else { return nil }
+        js.setObject(value, forKeyedSubscript: "__srToJSONValue" as NSString)
+        guard let json = js.evaluateScript("JSON.stringify(__srToJSONValue)")?.toString(),
+              !json.isEmpty, json != "undefined" else { return nil }
+        return normalizeJSON(json)
+    }
+
+    /// 接口响应是否为 `{"code":200,"data":[]}` 这种“成功但空数据”的壳。
+    static func isSoftEmptyAPIEnvelope(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), trimmed.count <= 4096,
+              let data = trimmed.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        let code = (object["code"] as? NSNumber)?.stringValue ?? (object["code"] as? String) ?? ""
+        guard code == "200", let payload = object["data"] as? [Any], payload.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    /// 地址的 host 是否属于书源 jsLib 自己声明的线路表（`hostList()`，至少两条）。
+    static func isMirrorHost(_ urlString: String, js: JSContext) -> Bool {
+        guard let host = URL(string: urlString)?.host?.lowercased(), !host.isEmpty else { return false }
+        let escaped = host.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+        let script = """
+        (function () {
+            try {
+                if (typeof hostList !== 'function') return '';
+                var list = hostList();
+                if (!list || list.length < 2) return '';
+                for (var i = 0; i < list.length; i++) {
+                    if (String(list[i]).toLowerCase() === '\(escaped)') return '1';
+                }
+                return '';
+            } catch (e) { return ''; }
+        })()
+        """
+        return js.evaluateScript(script)?.toString() == "1"
+    }
+
+    /// `ruleContent.imageDecode`：把图片原始字节交给书源脚本还原（条带还原 / 解密）。
+    ///
+    /// 阅读 3.0 约定：`result` 是图片字节数组，`src` 是图片地址，脚本返回还原后的字节。
+    /// 失败（超时 / 异常 / 非字节返回值）返回 nil，调用方继续使用原始字节。
+    func evaluateImageDecode(_ code: String,
+                             data: Data,
+                             src: String,
+                             context: LegadoRuleContext) -> Data? {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !data.isEmpty else { return nil }
+        var output: Data?
+        let semaphore = DispatchSemaphore(value: 0)
+        let performance = BookSourcePerformanceMonitor.shared.begin(
+            stage: .javaScript,
+            sourceID: context.source.id.uuidString,
+            bookName: context.book["name"] ?? "",
+            chapterName: context.chapter["title"] ?? "",
+            inputBytes: data.count)
+
+        queue.async {
+            autoreleasepool {
+                let js = JSContext()!
+                var logs: [String] = []
+                js.exceptionHandler = { _, exception in
+                    if let message = exception?.toString() { logs.append("JS 异常: " + message) }
+                }
+                let consoleLog: @convention(block) (String) -> Void = { message in
+                    logs.append(message)
+                }
+                if let console = js.objectForKeyedSubscript("console") {
+                    console.setObject(consoleLog, forKeyedSubscript: "log" as NSString)
+                } else {
+                    let console = JSValue(newObjectIn: js)
+                    console?.setObject(consoleLog, forKeyedSubscript: "log" as NSString)
+                    js.setObject(console, forKeyedSubscript: "console" as NSString)
+                }
+                if let bytes = LegadoJavaRuntime.makeUint8Array(data, in: js) {
+                    js.setObject(bytes, forKeyedSubscript: "result" as NSString)
+                }
+                js.setObject(src, forKeyedSubscript: "src" as NSString)
+                js.setObject(context.baseURL?.absoluteString ?? src, forKeyedSubscript: "baseUrl" as NSString)
+                js.setObject(context.page, forKeyedSubscript: "page" as NSString)
+                js.setObject(context.source.name, forKeyedSubscript: "sourceName" as NSString)
+                self.installBookObject(in: js, context: context)
+                self.installChapterObject(in: js, context: context)
+                js.setObject(context.variables, forKeyedSubscript: "vars" as NSString)
+                for (name, value) in context.variables {
+                    js.setObject(value, forKeyedSubscript: name as NSString)
+                }
+                self.installJavaBridge(in: js, source: context.source, context: context)
+                self.installPolyfills(in: js)
+                LegadoJavaRuntime.install(in: js, source: context.source)
+                JsoupBridge.install(in: js)
+                self.installExploreInfoMap(in: js, source: context.source)
+                self.installScriptLibrary(in: js, source: context.source, context: context)
+
+                if let value = js.evaluateScript(trimmed), !value.isUndefined, !value.isNull {
+                    output = Self.decodedData(from: value, in: js)
+                }
+                if !logs.isEmpty {
+                    Task { @MainActor in
+                        logs.forEach { LegadoExecutionLog.shared.append($0) }
+                    }
+                }
+                semaphore.signal()
+            }
+        }
+
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            Task { @MainActor in
+                LegadoExecutionLog.shared.append("JS 执行超时（>\(Int(timeout))s），已放弃本次规则")
+            }
+            BookSourcePerformanceMonitor.shared.end(
+                performance,
+                error: WebJSError.timeout("脚本执行超时（\(Int(timeout))s）"))
+            return nil
+        }
+        BookSourcePerformanceMonitor.shared.end(
+            performance,
+            outputBytes: output?.count ?? 0,
+            nodeCount: 1)
+        return output
+    }
+
+    /// 把 imageDecode 的 JS 返回值（Uint8Array / 普通数组）转成 Data。
+    private static func decodedData(from value: JSValue, in js: JSContext) -> Data? {
+        let context = js.jsGlobalContextRef!
+        if JSValueGetTypedArrayType(context, value.jsValueRef, nil) != kJSTypedArrayTypeNone,
+           let object = JSValueToObject(context, value.jsValueRef, nil) {
+            let length = Int(JSObjectGetTypedArrayByteLength(context, object, nil))
+            guard length > 0, let pointer = JSObjectGetTypedArrayBytesPtr(context, object, nil) else {
+                return nil
+            }
+            return Data(bytes: pointer, count: length)
+        }
+        if value.isArray {
+            // 普通数组先转 Uint8Array 再按内存读取，避免百万级元素逐个桥接。
+            js.setObject(value, forKeyedSubscript: "__srDecodedBytes" as NSString)
+            guard let converted = js.evaluateScript(
+                "(function(){var a=__srDecodedBytes;var u=new Uint8Array(a.length);u.set(a);return u;})()"),
+                !converted.isUndefined, !converted.isNull,
+                let object = JSValueToObject(context, converted.jsValueRef, nil) else { return nil }
+            let length = Int(JSObjectGetTypedArrayByteLength(context, object, nil))
+            guard length > 0, let pointer = JSObjectGetTypedArrayBytesPtr(context, object, nil) else {
+                return nil
+            }
+            return Data(bytes: pointer, count: length)
+        }
+        return nil
     }
 
     /// 纯节点规则里，书源常用 `result.parent()` / `result.select(...)` 等 Jsoup Element API。
@@ -447,6 +625,10 @@ final class LegadoJavaScriptEngine {
                             if !text.isEmpty { items.append(normalizeJSON(text)) }
                             continue
                         }
+                        if let json = toJSONText(element, in: js) {
+                            items.append(json)
+                            continue
+                        }
                         let stringified = element.toString() ?? ""
                         if !stringified.isEmpty,
                            stringified != "undefined",
@@ -465,8 +647,11 @@ final class LegadoJavaScriptEngine {
                     output = items.filter { !$0.isEmpty }
                 }
             } else {
+                let jsonText = toJSONText(value, in: js)
                 let string = value.toString() ?? ""
-                if string == "[object Object]" {
+                if let jsonText {
+                    output = [jsonText]
+                } else if string == "[object Object]" {
                     js.setObject(value, forKeyedSubscript: "__value" as NSString)
                     if let json = js.evaluateScript("JSON.stringify(__value)")?.toString(),
                        json != "undefined", !json.isEmpty {
@@ -951,7 +1136,7 @@ final class LegadoJavaScriptEngine {
         // 阅读 3.0 的 `java.ajax` 只有一个字符串参数，但地址后面可以跟一段 JSON 选项：
         // `java.ajax(url + "," + JSON.stringify({method:"POST", body:"...", headers:{...}}))`。
         // 书旗这类纯 APP 接口书源的所有请求都走这个写法，把整串当 URL 会直接失败。
-        let ajax: @convention(block) (String) -> String = { raw in
+        let ajax: @convention(block) (String) -> String = { [weak js] raw in
             var spec = LegadoRequestSpec.parse(raw)
             if let source,
                let js = spec.js?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -999,9 +1184,19 @@ final class LegadoJavaScriptEngine {
                 return LegadoJavaScriptEngine.shared.evaluateBodyScript(
                     bodyJs, result: response.text, context: bodyContext) ?? response.text
             }
+            // 部分接口书源（禁漫等）的镜像会对个别条目返回 `{"code":200,"data":[]}` 的
+            // “成功但空数据”壳。书源自己的线路轮询只看 code，不会切线路；这里把空壳
+            // 当作该线路不可用（返回空串），让书源脚本继续尝试下一条线路。
+            func finalize(_ text: String) -> String {
+                if LegadoJavaScriptEngine.isSoftEmptyAPIEnvelope(text),
+                   let js, LegadoJavaScriptEngine.isMirrorHost(spec.url, js: js) {
+                    return ""
+                }
+                return text
+            }
 
             if spec.webView == true, let rendered = renderedResponse() {
-                return applyBody(rendered)
+                return finalize(applyBody(rendered))
             }
             do {
                 let response = try BookSourceNetwork.shared.fetchSyncResponse(urlString: spec.url,
@@ -1020,16 +1215,16 @@ final class LegadoJavaScriptEngine {
                     headers: response.headers,
                     body: response.text).needsBrowser,
                    let rendered = renderedResponse() {
-                    return applyBody(rendered)
+                    return finalize(applyBody(rendered))
                 }
-                return applyBody(response)
+                return finalize(applyBody(response))
             } catch let error as BookSourceNetworkError {
                 if let failure = error.httpFailure {
                     if failure.category == .challenge,
                        let rendered = renderedResponse() {
-                        return applyBody(rendered)
+                        return finalize(applyBody(rendered))
                     }
-                    return failure.responseBody ?? ""
+                    return finalize(failure.responseBody ?? "")
                 }
                 return ""
             } catch {

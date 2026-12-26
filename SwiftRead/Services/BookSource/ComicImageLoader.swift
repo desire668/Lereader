@@ -123,10 +123,12 @@ actor ComicImageLoader {
     ///
     /// 不做预解码：漫画长图全尺寸解码后可达数十 MB，在主线程同步解码会直接
     /// 卡住首帧，而且内存上限只有 120MB。解码交给系统在首次上屏时完成。
-    nonisolated func diskCachedImage(for url: String, chapterKey: String) -> UIImage? {
+    nonisolated func diskCachedImage(for url: String, chapterKey: String,
+                                     imageDecodeRule: String = "") -> UIImage? {
         let key = Self.memoryKey(chapterKey: chapterKey, url: url)
         if let cached = memory.image(forKey: key) { return cached }
-        guard let data = try? Data(contentsOf: diskURL(chapterKey: chapterKey, url: url)),
+        guard let data = try? Data(contentsOf: diskURL(chapterKey: chapterKey, url: url,
+                                                       imageDecodeRule: imageDecodeRule)),
               let image = UIImage(data: data) else { return nil }
         memory.store(image, forKey: key)
         return image
@@ -141,7 +143,8 @@ actor ComicImageLoader {
                chapterKey: String,
                sourceID: UUID?,
                referer: String?,
-               extraHeaders: [String: String]? = nil) async -> Outcome {
+               extraHeaders: [String: String]? = nil,
+               imageDecodeRule: String = "") async -> Outcome {
         guard !url.isEmpty else { return .failure("图片地址为空") }
         let key = Self.memoryKey(chapterKey: chapterKey, url: url)
 
@@ -150,7 +153,7 @@ actor ComicImageLoader {
             return .image(cached)
         }
         // 磁盘命中：直接回内存缓存，不发网络。
-        if let disk = readDisk(chapterKey: chapterKey, url: url) {
+        if let disk = readDisk(chapterKey: chapterKey, url: url, imageDecodeRule: imageDecodeRule) {
             Self.debugCount(.diskHit)
             memory.store(disk, forKey: key)
             return .image(disk)
@@ -167,7 +170,8 @@ actor ComicImageLoader {
                                               key: key,
                                               sourceID: sourceID,
                                               referer: referer,
-                                              extraHeaders: extraHeaders)
+                                              extraHeaders: extraHeaders,
+                                              imageDecodeRule: imageDecodeRule)
         }
         inflight[key] = task
         let outcome = await task.value
@@ -223,7 +227,8 @@ actor ComicImageLoader {
                                  key: String,
                                  sourceID: UUID?,
                                  referer: String?,
-                                 extraHeaders: [String: String]?) async -> Outcome {
+                                 extraHeaders: [String: String]?,
+                                 imageDecodeRule: String) async -> Outcome {
         do {
             try await acquireSlot()
         } catch {
@@ -236,7 +241,8 @@ actor ComicImageLoader {
                               key: key,
                               sourceID: sourceID,
                               referer: referer,
-                              extraHeaders: extraHeaders)
+                              extraHeaders: extraHeaders,
+                              imageDecodeRule: imageDecodeRule)
     }
 
     private func acquireSlot() async throws {
@@ -281,7 +287,8 @@ actor ComicImageLoader {
                           key: String,
                           sourceID: UUID?,
                           referer: String?,
-                          extraHeaders: [String: String]?) async -> Outcome {
+                          extraHeaders: [String: String]?,
+                          imageDecodeRule: String) async -> Outcome {
         guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return .failure("图片地址非法")
@@ -291,10 +298,12 @@ actor ComicImageLoader {
         var sourceURLString = ""
         var sourceReferer = referer
         var sourceScope: String?
+        var resolvedSource: BookSource?
         if let sourceID {
             // 书源请求头（含动态 header 求值结果：UA / Accept-Language / Cookie）。
             let source = await MainActor.run { BookSourceStore.shared.source(id: sourceID) }
             if let source {
+                resolvedSource = source
                 sourceHeaders = await MainActor.run { BookSourceService.shared.resolvedHeadersCached(for: source) }
                 sourceURLString = source.sourceURL
                 sourceScope = source.cookieScope
@@ -343,10 +352,26 @@ actor ComicImageLoader {
                     }
                     return .failure(lastFailure)
                 }
-                guard let image = UIImage(data: data) else { return .failure("图片解码失败") }
+                // `ruleContent.imageDecode`：把原始字节交给书源脚本还原（条带打乱 / 解密）。
+                // 失败时保持原始字节，不影响没有 imageDecode 或脚本不认识的图片。
+                var payload = data
+                let decodeRule = imageDecodeRule.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !decodeRule.isEmpty, let source = resolvedSource {
+                    let decodeContext = LegadoRuleContext(
+                        source: source,
+                        baseURL: URL(string: url),
+                        book: ["bookUrl": sourceReferer ?? "", "origin": sourceReferer ?? ""],
+                        chapter: ["url": sourceReferer ?? ""])
+                    if let decoded = LegadoJavaScriptEngine.shared.evaluateImageDecode(
+                        decodeRule, data: data, src: url, context: decodeContext),
+                       !decoded.isEmpty {
+                        payload = decoded
+                    }
+                }
+                guard let image = UIImage(data: payload) else { return .failure("图片解码失败") }
 
                 memory.store(image, forKey: key)
-                writeDisk(data, chapterKey: chapterKey, url: url)
+                writeDisk(payload, chapterKey: chapterKey, url: url, imageDecodeRule: imageDecodeRule)
                 return .image(image)
             } catch is CancellationError {
                 return .cancelled
@@ -387,13 +412,18 @@ actor ComicImageLoader {
         return directory.appendingPathComponent(Self.digest(bookKey), isDirectory: true)
     }
 
-    private nonisolated func diskURL(chapterKey: String, url: String) -> URL {
-        bookFolder(chapterKey: chapterKey)
-            .appendingPathComponent(Self.digest(Self.memoryKey(chapterKey: chapterKey, url: url)))
+    /// 磁盘键带上 imageDecode 规则指纹：规则新增 / 变化后不会命中旧的未还原缓存。
+    private nonisolated func diskURL(chapterKey: String, url: String,
+                                     imageDecodeRule: String) -> URL {
+        let rule = imageDecodeRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        let signature = rule.isEmpty ? "" : "|decode:" + String(Self.digest(rule).prefix(16))
+        return bookFolder(chapterKey: chapterKey)
+            .appendingPathComponent(Self.digest(Self.memoryKey(chapterKey: chapterKey, url: url) + signature))
     }
 
-    private nonisolated func readDisk(chapterKey: String, url: String) -> UIImage? {
-        let file = diskURL(chapterKey: chapterKey, url: url)
+    private nonisolated func readDisk(chapterKey: String, url: String,
+                                      imageDecodeRule: String = "") -> UIImage? {
+        let file = diskURL(chapterKey: chapterKey, url: url, imageDecodeRule: imageDecodeRule)
         guard let data = try? Data(contentsOf: file) else { return nil }
         // 刷新「最后访问时间」，让缓存过期按**最后访问**而不是创建时间算。
         //
@@ -405,8 +435,9 @@ actor ComicImageLoader {
         return UIImage(data: data)
     }
 
-    private nonisolated func writeDisk(_ data: Data, chapterKey: String, url: String) {
-        let file = diskURL(chapterKey: chapterKey, url: url)
+    private nonisolated func writeDisk(_ data: Data, chapterKey: String, url: String,
+                                       imageDecodeRule: String = "") {
+        let file = diskURL(chapterKey: chapterKey, url: url, imageDecodeRule: imageDecodeRule)
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
         try? data.write(to: file, options: .atomic)
@@ -458,14 +489,16 @@ actor ComicImageLoader {
                               chapterKey: String,
                               sourceID: UUID?,
                               referer: String?,
-                              extraHeaders: [String: [String: String]]? = nil) {
+                              extraHeaders: [String: [String: String]]? = nil,
+                              imageDecodeRule: String = "") {
         guard !urls.isEmpty else { return }
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
             // 已在内存 / 磁盘的直接跳过，不浪费流量。
             var pending: [String] = []
             for url in urls where !url.isEmpty {
-                if await self.hasCached(url: url, chapterKey: chapterKey) { continue }
+                if await self.hasCached(url: url, chapterKey: chapterKey,
+                                        imageDecodeRule: imageDecodeRule) { continue }
                 if pending.contains(url) { continue }
                 pending.append(url)
             }
@@ -474,7 +507,8 @@ actor ComicImageLoader {
                                    chapterKey: chapterKey,
                                    sourceID: sourceID,
                                    referer: referer,
-                                   extraHeaders: extraHeaders)
+                                   extraHeaders: extraHeaders,
+                                   imageDecodeRule: imageDecodeRule)
         }
     }
 
@@ -488,10 +522,11 @@ actor ComicImageLoader {
     }
 
     /// 是否已有缓存（内存或磁盘）。
-    private func hasCached(url: String, chapterKey: String) async -> Bool {
+    private func hasCached(url: String, chapterKey: String,
+                           imageDecodeRule: String = "") async -> Bool {
         let key = Self.memoryKey(chapterKey: chapterKey, url: url)
         if memory.image(forKey: key) != nil { return true }
-        return readDisk(chapterKey: chapterKey, url: url) != nil
+        return readDisk(chapterKey: chapterKey, url: url, imageDecodeRule: imageDecodeRule) != nil
     }
 
     /// 顺序预取。串行而不是并发：预取不该和当前页抢带宽。
@@ -499,7 +534,8 @@ actor ComicImageLoader {
                              chapterKey: String,
                              sourceID: UUID?,
                              referer: String?,
-                             extraHeaders: [String: [String: String]]?) async {
+                             extraHeaders: [String: [String: String]]?,
+                             imageDecodeRule: String) async {
         let generation = prefetchGeneration
         for url in urls {
             if Task.isCancelled { return }
@@ -507,7 +543,8 @@ actor ComicImageLoader {
             if prefetchGeneration != generation { return }
             _ = await image(for: url, chapterKey: chapterKey,
                             sourceID: sourceID, referer: referer,
-                            extraHeaders: extraHeaders?[url])
+                            extraHeaders: extraHeaders?[url],
+                            imageDecodeRule: imageDecodeRule)
         }
     }
 }
