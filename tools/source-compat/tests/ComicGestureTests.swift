@@ -134,6 +134,91 @@ extension UnitTests {
         check("新章节滚动重新进入保护", "\(chapterGuard.isProtected)", "true")
         chapterGuard.cancel()
 
+        // ---- 图片缩放与拖动 ----
+        print("\n—— 漫画阅读器：缩放与拖动 ——")
+
+        let pageSize = CGSize(width: 400, height: 800)
+        let fullVisible = CGRect(origin: .zero, size: pageSize)
+
+        func contentPoint(under point: CGPoint,
+                          state: ComicZoomState,
+                          contentSize: CGSize) -> CGPoint {
+            let cx = contentSize.width / 2
+            let cy = contentSize.height / 2
+            return CGPoint(x: cx + (point.x - state.offset.width - cx) / state.scale,
+                           y: cy + (point.y - state.offset.height - cy) / state.scale)
+        }
+
+        check("未放大时位移归零",
+              "\(ComicZoomPolicy.clampedOffset(CGSize(width: 50, height: 50), scale: 1, contentSize: pageSize, visibleRect: fullVisible) == .zero)",
+              "true")
+
+        // 以左上区域的双指焦点放大：焦点下的内容保持不动
+        let focal = CGPoint(x: 100, y: 200)
+        let before = contentPoint(under: focal, state: .identity, contentSize: pageSize)
+        let offset = ComicZoomPolicy.zoomedOffset(base: .identity, baseFocal: focal, scale: 2, focal: focal,
+                                                  contentSize: pageSize, visibleRect: fullVisible)
+        let zoomed = ComicZoomState(scale: 2, offset: offset)
+        let after = contentPoint(under: focal, state: zoomed, contentSize: pageSize)
+        check("双指焦点处内容保持不动",
+              "\(abs(after.x - before.x) < 0.001 && abs(after.y - before.y) < 0.001)", "true")
+        check("焦点不在中心时产生对应位移", "\(offset != .zero)", "true")
+
+        let centerFocal = CGPoint(x: 200, y: 400)
+        let centerOffset = ComicZoomPolicy.zoomedOffset(base: .identity, baseFocal: centerFocal, scale: 2, focal: centerFocal,
+                                                        contentSize: pageSize, visibleRect: fullVisible)
+        check("以图片中心放大不产生位移", "\(centerOffset == .zero)", "true")
+
+        let focal2 = CGPoint(x: 300, y: 500)
+        let before2 = contentPoint(under: focal2, state: zoomed, contentSize: pageSize)
+        let offset2 = ComicZoomPolicy.zoomedOffset(base: zoomed, baseFocal: focal2, scale: 3, focal: focal2,
+                                                   contentSize: pageSize, visibleRect: fullVisible)
+        let zoomed2 = ComicZoomState(scale: 3, offset: offset2)
+        let after2 = contentPoint(under: focal2, state: zoomed2, contentSize: pageSize)
+        check("二次放大仍锚定焦点",
+              "\(abs(after2.x - before2.x) < 0.001 && abs(after2.y - before2.y) < 0.001)", "true")
+
+        check("缩放上限 3 倍", "\(ComicZoomPolicy.clampedScale(10) == 3)", "true")
+        check("缩放下限 1 倍", "\(ComicZoomPolicy.clampedScale(0.2) == 1)", "true")
+        check("缩回 1 倍时位移归零",
+              "\(ComicZoomPolicy.zoomedOffset(base: zoomed, baseFocal: focal, scale: 1, focal: focal, contentSize: pageSize, visibleRect: fullVisible) == .zero)",
+              "true")
+
+        // 放大后单指拖动
+        let dragged = ComicZoomPolicy.pannedOffset(baseOffset: offset,
+                                                   translation: CGSize(width: 40, height: -30),
+                                                   scale: 2, contentSize: pageSize, visibleRect: fullVisible)
+        check("放大后单指拖动改变位移",
+              "\(dragged.width == offset.width + 40 && dragged.height == offset.height - 30)", "true")
+
+        let huge = ComicZoomPolicy.pannedOffset(baseOffset: .zero,
+                                                translation: CGSize(width: 99999, height: 99999),
+                                                scale: 2, contentSize: pageSize, visibleRect: fullVisible)
+        check("拖动不会拖出空白", "\(huge == CGSize(width: 200, height: 400))", "true")
+
+        // 长图（只露出中间一段）：放大后可拖到图片顶部 / 底部
+        let tallSize = CGSize(width: 400, height: 10000)
+        let window = CGRect(x: 0, y: 4000, width: 400, height: 800)
+        let tallFocal = CGPoint(x: 200, y: 4400)
+        let tallZoomOffset = ComicZoomPolicy.zoomedOffset(base: .identity, baseFocal: tallFocal, scale: 2, focal: tallFocal,
+                                                          contentSize: tallSize, visibleRect: window)
+        let tallState = ComicZoomState(scale: 2, offset: tallZoomOffset)
+        let tallBefore = contentPoint(under: tallFocal, state: .identity, contentSize: tallSize)
+        let tallAfter = contentPoint(under: tallFocal, state: tallState, contentSize: tallSize)
+        check("长图放大锚定当前可见焦点",
+              "\(abs(tallAfter.x - tallBefore.x) < 0.001 && abs(tallAfter.y - tallBefore.y) < 0.001)", "true")
+
+        let topOffset = ComicZoomPolicy.pannedOffset(baseOffset: tallZoomOffset,
+                                                     translation: CGSize(width: 0, height: 100000),
+                                                     scale: 2, contentSize: tallSize, visibleRect: window)
+        check("长图放大后可拖到图片顶部",
+              "\(abs(5000 - 10000 + topOffset.height - window.minY) < 0.001)", "true")
+        let bottomOffset = ComicZoomPolicy.pannedOffset(baseOffset: tallZoomOffset,
+                                                        translation: CGSize(width: 0, height: -100000),
+                                                        scale: 2, contentSize: tallSize, visibleRect: window)
+        check("长图放大后可拖到图片底部",
+              "\(abs(5000 + 10000 + bottomOffset.height - window.maxY) < 0.001)", "true")
+
         // 延迟解除只由最新一轮滚动决定，旧任务不会提前解除新保护
         let liveGuard = ComicScrollGuard(releaseDelay: 0.12)
         var settled = 0

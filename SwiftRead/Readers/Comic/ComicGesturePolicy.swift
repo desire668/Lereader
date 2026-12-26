@@ -157,3 +157,86 @@ final class ComicScrollGuard: @unchecked Sendable {
         settle()
     }
 }
+
+// MARK: - 图片缩放与拖动
+
+/// 单张漫画图片的缩放 / 位移状态。
+///
+/// 变换约定：`p' = center + scale * (p - center) + offset`，
+/// 与 SwiftUI `scaleEffect(scale, anchor: .center).offset(offset)` 一致。
+struct ComicZoomState: Equatable {
+    var scale: CGFloat = 1
+    var offset: CGSize = .zero
+
+    static let identity = ComicZoomState()
+    /// 是否处于放大状态（决定单指拖动接管与冻结外层滚动）。
+    var isZoomed: Bool { scale > 1.001 }
+}
+
+/// 缩放 / 拖动的位置计算（纯逻辑，离线可测）。
+enum ComicZoomPolicy {
+    static let minimumScale: CGFloat = 1
+    static let maximumScale: CGFloat = 3
+    /// 松手时低于该倍数回弹到 1，避免轻微捏合锁住外层滚动。
+    static let snapBackThreshold: CGFloat = 1.05
+
+    static func clampedScale(_ scale: CGFloat) -> CGFloat {
+        min(max(scale, minimumScale), maximumScale)
+    }
+
+    /// 把位移限制在「放大后的图片始终盖住当前可见区域」的范围内。
+    ///
+    /// - Parameters:
+    ///   - contentSize: 图片未缩放时的布局尺寸（宽 × 高）。
+    ///   - visibleRect: 当前屏幕可见区域在图片坐标系中的矩形
+    ///     （长图只露出一段时按露出部分算，才能拖到长图的任意位置）。
+    static func clampedOffset(_ offset: CGSize,
+                              scale: CGFloat,
+                              contentSize: CGSize,
+                              visibleRect: CGRect) -> CGSize {
+        guard scale > 1.001, contentSize.width > 0, contentSize.height > 0 else { return .zero }
+        let halfWidth = contentSize.width * scale / 2
+        let halfHeight = contentSize.height * scale / 2
+        let centerX = contentSize.width / 2
+        let centerY = contentSize.height / 2
+        let minX = visibleRect.maxX - centerX - halfWidth
+        let maxX = visibleRect.minX - centerX + halfWidth
+        let minY = visibleRect.maxY - centerY - halfHeight
+        let maxY = visibleRect.minY - centerY + halfHeight
+        return CGSize(width: min(max(offset.width, minX), maxX),
+                      height: min(max(offset.height, minY), maxY))
+    }
+
+    /// 双指捏合：起始焦点下的内容跟随当前焦点移动，同时按新倍数缩放。
+    static func zoomedOffset(base: ComicZoomState,
+                             baseFocal: CGPoint,
+                             scale: CGFloat,
+                             focal: CGPoint,
+                             contentSize: CGSize,
+                             visibleRect: CGRect) -> CGSize {
+        let newScale = clampedScale(scale)
+        guard newScale > 1.001 else { return .zero }
+        let centerX = contentSize.width / 2
+        let centerY = contentSize.height / 2
+        let ratio = newScale / max(base.scale, 0.0001)
+        let dx = (focal.x - centerX) - ratio * (baseFocal.x - base.offset.width - centerX)
+        let dy = (focal.y - centerY) - ratio * (baseFocal.y - base.offset.height - centerY)
+        return clampedOffset(CGSize(width: dx, height: dy),
+                             scale: newScale,
+                             contentSize: contentSize,
+                             visibleRect: visibleRect)
+    }
+
+    /// 放大状态下的单指拖动：在起始位移上叠加手指位移。
+    static func pannedOffset(baseOffset: CGSize,
+                             translation: CGSize,
+                             scale: CGFloat,
+                             contentSize: CGSize,
+                             visibleRect: CGRect) -> CGSize {
+        clampedOffset(CGSize(width: baseOffset.width + translation.width,
+                             height: baseOffset.height + translation.height),
+                      scale: scale,
+                      contentSize: contentSize,
+                      visibleRect: visibleRect)
+    }
+}

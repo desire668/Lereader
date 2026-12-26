@@ -38,49 +38,78 @@ final class ComicPageAspectMemory: @unchecked Sendable {
     }
 }
 
-// MARK: - 双指捏合手势
+// MARK: - 缩放与拖动手势
 
-/// 把 UIKit `UIPinchGestureRecognizer` 桥接进 SwiftUI。
+/// 把 UIKit 捏合 + 单指拖动手势桥接进 SwiftUI，实现「以双指焦点为锚点缩放，
+/// 放大后可单指拖动查看图片任意区域」。
 ///
-/// 为什么不用 `MagnificationGesture`：它只在缩放值变化时回调，
-/// 拿不到「任意一根手指抬起」的准确时机，松手后图片会停在放大状态。
-/// UIKit 的 `.ended` / `.cancelled` 能可靠地触发还原。
+/// 为什么不用 SwiftUI 手势：拿不到双指焦点，也无法在放大后接管单指拖动
+/// 而不影响外层滚动。
 ///
 /// 手势层与图片同尺寸（逐图挂载，不是全屏透明层），并与外层滚动手势并行识别：
 /// - `cancelsTouchesInView = false`：不吞点击，工具栏照常响应；
-/// - `delegate` 允许与滚动/翻页手势同时识别；
-/// - 双指期间外层 `UIScrollView` 的 `isScrollEnabled` 由这里临时关闭，
-///   保证捏合时页面不跟着上下跑，结束后立即恢复。
-private struct ComicPinchGestureOverlay: UIViewRepresentable {
-    let onChanged: (CGFloat) -> Void
-    let onEnded: () -> Void
+/// - 双指捏合期间与放大状态下冻结外层 `UIScrollView` 的 `isScrollEnabled`：
+///   捏合时页面不跟着上下跑，放大后单指拖动用来平移图片；
+/// - 缩回 1 倍（或页面失活 / 销毁）立即恢复外层滚动。
+private struct ComicZoomGestureOverlay: UIViewRepresentable {
+    /// 当前是否放大（决定单指拖动是否接管、外层滚动是否冻结）。
+    let isZoomed: Bool
+    /// 读取最新缩放状态（手势开始时取基准）。
+    let currentZoom: () -> ComicZoomState
+    /// 缩放 / 拖动后的新状态。
+    let onZoomChanged: (ComicZoomState) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UIView {
-        let view = ComicPinchHostView(frame: .zero)
+        let view = ComicZoomHostView(frame: .zero)
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = true
-        let pinch = UIPinchGestureRecognizer(target: context.coordinator,
-                                             action: #selector(Coordinator.handle(_:)))
-        pinch.delegate = context.coordinator
+        let coordinator = context.coordinator
+
+        let pinch = UIPinchGestureRecognizer(target: coordinator,
+                                             action: #selector(Coordinator.handlePinch(_:)))
+        pinch.delegate = coordinator
         // 不取消触摸：双指之外的单击继续交给滚动视图上的工具栏点击识别器。
         pinch.cancelsTouchesInView = false
         pinch.delaysTouchesBegan = false
         pinch.delaysTouchesEnded = false
         view.addGestureRecognizer(pinch)
-        context.coordinator.pinch = pinch
-        context.coordinator.onChanged = onChanged
-        context.coordinator.onEnded = onEnded
-        view.onWindowChange = { [weak coordinator = context.coordinator] in
-            coordinator?.cancelWithoutCallback()
+        coordinator.pinch = pinch
+
+        let pan = UIPanGestureRecognizer(target: coordinator,
+                                         action: #selector(Coordinator.handlePan(_:)))
+        pan.delegate = coordinator
+        // 单指拖动只在放大后接管，双指捏合仍归 pinch。
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = false
+        pan.delaysTouchesBegan = false
+        pan.delaysTouchesEnded = false
+        pan.isEnabled = isZoomed
+        view.addGestureRecognizer(pan)
+        coordinator.pan = pan
+
+        coordinator.isZoomed = isZoomed
+        coordinator.currentZoom = currentZoom
+        coordinator.onZoomChanged = onZoomChanged
+        view.onWindowChange = { [weak coordinator] inWindow in
+            if inWindow {
+                coordinator?.syncScrollSuspension()
+            } else {
+                coordinator?.cancelWithoutCallback()
+            }
         }
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.onChanged = onChanged
-        context.coordinator.onEnded = onEnded
+        let coordinator = context.coordinator
+        coordinator.currentZoom = currentZoom
+        coordinator.onZoomChanged = onZoomChanged
+        coordinator.isZoomed = isZoomed
+        coordinator.pan?.isEnabled = isZoomed
+        coordinator.syncScrollSuspension()
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -89,46 +118,104 @@ private struct ComicPinchGestureOverlay: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var pinch: UIPinchGestureRecognizer?
-        var onChanged: (CGFloat) -> Void = { _ in }
-        var onEnded: () -> Void = {}
+        weak var pan: UIPanGestureRecognizer?
+        var isZoomed = false
+        var currentZoom: () -> ComicZoomState = { .identity }
+        var onZoomChanged: (ComicZoomState) -> Void = { _ in }
 
         private weak var scrollView: UIScrollView?
         private var scrollWasEnabled = true
         private var isPinching = false
 
-        @objc func handle(_ recognizer: UIPinchGestureRecognizer) {
+        private var pinchBase = ComicZoomState.identity
+        private var pinchBaseFocal: CGPoint = .zero
+        private var panBase = ComicZoomState.identity
+        private var gestureVisibleRect: CGRect = .zero
+
+        @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+            guard let view = recognizer.view else { return }
             switch recognizer.state {
             case .began:
                 isPinching = true
                 suspendScroll()
+                pinchBase = currentZoom()
+                pinchBaseFocal = recognizer.location(in: view)
+                gestureVisibleRect = visibleRect(in: view)
+                applyPinch(recognizer, in: view)
             case .changed:
-                onChanged(recognizer.scale)
+                applyPinch(recognizer, in: view)
             case .ended, .cancelled, .failed:
-                finishIfNeeded()
+                finishPinch()
             default:
                 break
             }
         }
 
-        func finishIfNeeded() {
+        private func applyPinch(_ recognizer: UIPinchGestureRecognizer, in view: UIView) {
+            let focal = recognizer.location(in: view)
+            let scale = ComicZoomPolicy.clampedScale(pinchBase.scale * recognizer.scale)
+            let offset = ComicZoomPolicy.zoomedOffset(base: pinchBase,
+                                                      baseFocal: pinchBaseFocal,
+                                                      scale: scale,
+                                                      focal: focal,
+                                                      contentSize: view.bounds.size,
+                                                      visibleRect: gestureVisibleRect)
+            onZoomChanged(ComicZoomState(scale: scale, offset: offset))
+        }
+
+        private func finishPinch() {
             guard isPinching else { return }
             isPinching = false
-            resumeScroll()
-            onEnded()
+            // 轻微捏合不留在放大态，避免锁住外层滚动。
+            if currentZoom().scale < ComicZoomPolicy.snapBackThreshold {
+                onZoomChanged(.identity)
+            }
+            if !currentZoom().isZoomed {
+                resumeScroll()
+            }
+        }
+
+        @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            switch recognizer.state {
+            case .began:
+                guard currentZoom().isZoomed else { return }
+                panBase = currentZoom()
+                gestureVisibleRect = visibleRect(in: view)
+            case .changed:
+                guard panBase.isZoomed else { return }
+                let translation = recognizer.translation(in: view)
+                let delta = CGSize(width: translation.x, height: translation.y)
+                let offset = ComicZoomPolicy.pannedOffset(baseOffset: panBase.offset,
+                                                          translation: delta,
+                                                          scale: panBase.scale,
+                                                          contentSize: view.bounds.size,
+                                                          visibleRect: gestureVisibleRect)
+                onZoomChanged(ComicZoomState(scale: panBase.scale, offset: offset))
+            default:
+                break
+            }
         }
 
         /// 页面被移除时只恢复滚动，不再回调 SwiftUI 状态（避免视图销毁期间改状态）。
         func cancelWithoutCallback() {
-            guard isPinching else { return }
             isPinching = false
             resumeScroll()
         }
 
-        /// 捏合期间冻结外层滚动，避免双指缩放把页面一起拖走。
-        /// 只关闭 `isScrollEnabled`，不替换手势、不改 contentOffset，
-        /// 结束后原样恢复，滚动位置与布局都不受影响。
+        /// 放大时冻结外层滚动，让单指拖动用于平移图片；恢复时原样还原。
+        func syncScrollSuspension() {
+            if isZoomed && !isPinching {
+                suspendScroll()
+            } else if !isZoomed && !isPinching {
+                resumeScroll()
+            }
+        }
+
+        /// 捏合 / 放大期间冻结外层滚动：只关闭 `isScrollEnabled`，
+        /// 不替换手势、不改 contentOffset，结束后原样恢复。
         private func suspendScroll() {
-            guard let view = pinch?.view else { return }
+            guard scrollView == nil, let view = pinch?.view ?? pan?.view else { return }
             var ancestor = view.superview
             while let current = ancestor {
                 if let scroll = current as? UIScrollView {
@@ -146,7 +233,20 @@ private struct ComicPinchGestureOverlay: UIViewRepresentable {
             scrollView = nil
         }
 
-        /// 与滚动/翻页手势并行：捏合不抢占，单指滚动仍由 UIScrollView 处理。
+        /// 当前屏幕可见区域在图片视图坐标系里的矩形（长图只露出其中一段）。
+        private func visibleRect(in view: UIView) -> CGRect {
+            var ancestor = view.superview
+            while let current = ancestor {
+                if let scroll = current as? UIScrollView {
+                    let rect = view.convert(scroll.bounds, from: scroll).intersection(view.bounds)
+                    return rect.isNull || rect.isEmpty ? view.bounds : rect
+                }
+                ancestor = current.superview
+            }
+            return view.bounds
+        }
+
+        /// 与滚动/翻页手势并行：缩放与拖动不抢占系统滚动手势。
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
             true
@@ -156,26 +256,25 @@ private struct ComicPinchGestureOverlay: UIViewRepresentable {
 
 /// 手势层被 LazyVStack 回收时不一定走 `dismantleUIView`；
 /// 视图一旦离开窗口就恢复外层滚动，避免 ScrollView 被永久锁住。
-private final class ComicPinchHostView: UIView {
-    var onWindowChange: (() -> Void)?
+private final class ComicZoomHostView: UIView {
+    var onWindowChange: ((Bool) -> Void)?
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil {
-            onWindowChange?()
-        }
+        onWindowChange?(window != nil)
     }
 }
 
 // MARK: - 单张漫画页
 
-/// 一张漫画图片：异步加载、占位、失败重试、双指临时缩放。
+/// 一张漫画图片：异步加载、占位、失败重试、双指缩放与放大后拖动。
 ///
 /// 缩放实现要点：
-/// - 缩放作用在图片本身（`scaleEffect`），不改变布局尺寸，因此纵向滚动不会因为
-///   放大而撑开内容高度、也不会把后续页面挤走；
-/// - 缩放是临时的：双指松开（含取消/失败）立即平滑回到 1.0 倍；
-/// - 双击不再触发缩放，单击仍按原规则由外层切换工具栏。
+/// - 缩放 / 拖动作用在图片本身（`scaleEffect` + `offset`），不改变布局尺寸，
+///   因此纵向滚动不会因为放大而撑开内容高度、也不会把后续页面挤走；
+/// - 以双指焦点为锚点缩放，放大后单指拖动可查看图片任意区域；
+/// - 缩放保持到页面失活、切换图片或缩回 1 倍，不持久化；
+/// - 双击不触发缩放，单击仍按原规则由外层切换工具栏。
 struct ComicPageView: View {
     let url: String
     let chapterKey: String
@@ -204,10 +303,8 @@ struct ComicPageView: View {
     /// 滚动时会出现明显的页面顶动。
     @State private var knownRatio: CGFloat?
 
-    // 临时缩放状态：手势结束即归零，不持久化、不记忆。
-    @State private var pinchScale: CGFloat = 1
-
-    private let maxScale: CGFloat = 3
+    // 缩放状态：不持久化、不记忆；放大后保持，直到页面失活或缩回 1 倍。
+    @State private var zoom = ComicZoomState.identity
 
     var body: some View {
         ZStack {
@@ -217,26 +314,29 @@ struct ComicPageView: View {
                 let size = Self.displaySize(image: image,
                                             width: displayWidth,
                                             fitHeight: fitHeight)
-                Image(uiImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: size.width, height: size.height)
-                    // 图片本身不参与命中测试：双指由下方的捏合层接收，
-                    // 单击仍由滚动视图上的点击识别器处理（识别器在祖先视图上）。
-                    .allowsHitTesting(false)
-                    // 缩放只作用于当前这张图片，且不参与布局。
-                    .scaleEffect(pinchScale)
-                    // 手势层用 background：尺寸由外层布局决定，不随 scaleEffect 放大。
-                    // 若用 overlay，手势层会跟着放大，双指张到边缘时可能离开识别范围。
-                    .background {
-                        ComicPinchGestureOverlay(
-                            onChanged: { value in
-                                pinchScale = min(max(value, 1), maxScale)
-                            },
-                            onEnded: resetPinchZoom
-                        )
-                    }
-                    .frame(maxWidth: .infinity)
+                ZStack {
+                    Image(uiImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: size.width, height: size.height)
+                        // 图片本身不参与命中测试：双指与拖动由下方的缩放层接收，
+                        // 单击仍由滚动视图上的点击识别器处理（识别器在祖先视图上）。
+                        .allowsHitTesting(false)
+                        // 缩放 / 拖动只作用于当前这张图片，且不参与布局。
+                        .scaleEffect(zoom.scale, anchor: .center)
+                        .offset(x: zoom.offset.width, y: zoom.offset.height)
+                }
+                // 布局尺寸固定为图片未缩放时的尺寸；手势层挂在 ZStack 上，
+                // 不随缩放 / 位移变化，双指与拖动始终落在原图片区域上。
+                .frame(width: size.width, height: size.height)
+                .background {
+                    ComicZoomGestureOverlay(
+                        isZoomed: zoom.isZoomed,
+                        currentZoom: { zoom },
+                        onZoomChanged: { zoom = $0 }
+                    )
+                }
+                .frame(maxWidth: .infinity)
             } else if failed {
                 failureView
             } else {
@@ -260,8 +360,13 @@ struct ComicPageView: View {
             await load()
         }
         .onChange(of: isActive) { _, active in
-            if !active { pinchScale = 1 }
+            if !active { resetZoom() }
         }
+        .onChange(of: url) { _, _ in
+            resetZoom()
+        }
+        // 放大后的图片会超出原布局范围：抬高层级，避免被相邻页的黑色底遮住。
+        .zIndex(zoom.isZoomed ? 1 : 0)
     }
 
     // MARK: - 布局
@@ -283,12 +388,10 @@ struct ComicPageView: View {
 
     // MARK: - 手势
 
-    /// 双指结束后的平滑还原。只改 `scaleEffect`，不触发图片重新加载或布局重排。
-    private func resetPinchZoom() {
-        guard pinchScale != 1 else { return }
-        withAnimation(.easeOut(duration: 0.24)) {
-            pinchScale = 1
-        }
+    /// 回到 1 倍并清除位移。只改缩放状态，不触发图片重新加载或布局重排。
+    private func resetZoom() {
+        guard zoom != .identity else { return }
+        zoom = .identity
     }
 
     // MARK: - 状态视图
