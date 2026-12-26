@@ -60,6 +60,8 @@ struct BookSourceManagementView: View {
 
     private enum HealthFilter: String, CaseIterable, Identifiable {
         case all
+        case enabled
+        case disabled
         case healthy
         case unknown
         case degraded
@@ -69,15 +71,19 @@ struct BookSourceManagementView: View {
         var title: String {
             switch self {
             case .all: return "全部"
+            case .enabled: return "已启用"
+            case .disabled: return "已禁用"
             case .healthy: return "正常"
             case .unknown: return "未检测"
             case .degraded: return "降级"
             }
         }
 
-        func matches(_ status: BookSourceHealthStatus) -> Bool {
+        func matches(_ source: BookSource, status: BookSourceHealthStatus) -> Bool {
             switch self {
             case .all: return true
+            case .enabled: return source.enabled
+            case .disabled: return !source.enabled
             case .healthy: return status == .healthy
             case .unknown: return status == .unknown
             case .degraded: return status == .degraded
@@ -104,7 +110,7 @@ struct BookSourceManagementView: View {
         }
         let scoped = healthFilter == .all
             ? base
-            : base.filter { healthFilter.matches(overallHealth(for: $0)) }
+            : base.filter { healthFilter.matches($0, status: overallHealth(for: $0)) }
         switch sortMode {
         case .smart:
             return BookSourceScheduler.orderedForManagement(scoped, feature: nil)
@@ -534,18 +540,6 @@ struct BookSourceManagementView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                HStack(spacing: 6) {
-                    tag(Self.typeLabel(for: source), color: .secondary)
-                    if let collection = source.collectionName {
-                        tag("集合：\(collection)", color: accent)
-                    } else {
-                        tag("单条书源", color: .secondary)
-                    }
-                    if !source.group.isEmpty {
-                        tag(source.group, color: .secondary)
-                    }
-                }
-
                 if !source.sourceURL.isEmpty {
                     Text(source.sourceURL)
                         .font(.system(size: 11))
@@ -555,7 +549,10 @@ struct BookSourceManagementView: View {
                 }
 
                 HStack(spacing: 6) {
-                    tag(weightTagText(for: source), color: .secondary)
+                    tag(Self.typeLabel(for: source), color: .secondary)
+                    if let weightTag = weightTagText(for: source) {
+                        tag(weightTag, color: .secondary)
+                    }
                     tag("有效 \(effectiveWeight(for: source))", color: accent)
                     tag(overallHealth(for: source).title, color: healthColor(for: source))
                 }
@@ -663,11 +660,8 @@ struct BookSourceManagementView: View {
         BookSourceWeightStore.shared.effectiveWeight(for: source)
     }
 
-    private func weightTagText(for source: BookSource) -> String {
-        if let native = BookSourceWeightRules.nativeWeight(of: source) {
-            return "原生 \(native)"
-        }
-        return "原生 —"
+    private func weightTagText(for source: BookSource) -> String? {
+        BookSourceWeightRules.nativeWeight(of: source).map { "原生 \($0)" }
     }
 
     private func overallHealth(for source: BookSource) -> BookSourceHealthStatus {

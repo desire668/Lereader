@@ -6,7 +6,6 @@ import SwiftData
 struct SettingsView: View {
     @EnvironmentObject private var themeManager: ThemeManager
     @EnvironmentObject private var appSettings: AppSettings
-    @Query private var rules: [ReplacementRule]
 
     @State private var showReadingSettings = false
     @State private var showAbout = false
@@ -61,8 +60,7 @@ struct SettingsView: View {
                         ReplacementRulesView()
                     } label: {
                         entryRow(icon: "wand.and.stars",
-                                 title: "替换净化",
-                                 subtitle: rules.isEmpty ? nil : "\(rules.count) 条规则")
+                                 title: "替换净化")
                     }
 
                     NavigationLink {
