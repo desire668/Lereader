@@ -1058,6 +1058,50 @@ extension UnitTests {
                 ":https://qq.example/api/catalog/42", source: m23PageSource)?.url ?? "",
               "https://qq.example/api/catalog/42")
 
+        // 拷贝漫画：`<js>繁简转换</js>` 后接 JSONPath 的书目列表 + 地址后接 `<js>` 的目录地址。
+        let cmSource = BookSource(
+            id: UUID(), name: "拷贝漫画测试", group: "", sourceURL: "https://api.copy4000.com",
+            type: 2, enabled: true, enabledExplore: true, exploreURL: "", searchURL: "",
+            header: "", comment: "", weight: 0, lastUpdateTime: 0, importedAt: Date(),
+            collectionName: nil,
+            rawJSON: Data(#"{"ruleSearch":{"bookList":"<js>java.t2s(result)</js>\n$..list[*]","name":"$.name","bookUrl":"https://api.copy4000.com/api/v3/comic2/{{$.path_word}}?platform=1","coverUrl":"$.cover"}}"#.utf8))
+        let cmJSON = #"{"code":200,"results":{"list":[{"name":"問者v1","path_word":"wenzhev1","cover":"https://img.example/a.jpg"},{"name":"刃牙","path_word":"renyawaizhuang"}]}}"#
+        let cmBooks = (try? BookSourceService.shared.books(
+            inResponse: cmJSON, source: cmSource,
+            base: URL(string: "https://api.copy4000.com/api/v3/comics")!)) ?? []
+        check("拷贝漫画 <js>+JSONPath 书目数量", "\(cmBooks.count)", "2")
+        check("拷贝漫画书名繁转简", cmBooks.first?.name ?? "", "问者v1")
+        check("拷贝漫画书目地址模板", cmBooks.first?.bookURL ?? "",
+              "https://api.copy4000.com/api/v3/comic2/wenzhev1?platform=1")
+        let cmTocPrepared = BookSourceService.shared.prepareRequest(
+            #"https://api.copy4000.com/api/v3/comic/wenzhev1"# + "\n"
+                + #"<js>String(result).trim().split(/[\s,]+/)[0] + '/group/default/chapters?limit=100&offset=0'</js>"#,
+            source: cmSource)
+        check("M23 地址 + <js> 流水线",
+              cmTocPrepared?.url ?? "",
+              "https://api.copy4000.com/api/v3/comic/wenzhev1/group/default/chapters?limit=100&offset=0")
+        let cmThemeItem: [String: Any] = ["free_type": ["display": "免費"],
+                                          "theme": [["name": "科幻", "path_word": "kehuan"]]]
+        let cmKind = LegadoRuleEngine.value("{{$..free_type}},{{$..theme}}",
+                                            in: HTMLDocument.parse(""), context: m23Ctx,
+                                            item: cmThemeItem)
+        check("M23 详情模板按 JSON item 展开",
+              cmKind.contains("科幻") ? "true" : cmKind, "true")
+
+        // 书源自带登录面板「发布页 / 网站」动作时，自动刷新线路配置（漫蛙等）。
+        let lineSource = BookSource(
+            id: UUID(), name: "线路刷新测试", group: "",
+            sourceURL: "https://line-refresh-\(UUID().uuidString).example",
+            type: 2, enabled: true, enabledExplore: true, exploreURL: "", searchURL: "",
+            header: "", comment: "", weight: 0, lastUpdateTime: 0, importedAt: Date(),
+            collectionName: nil,
+            rawJSON: Data(#"{"loginUrl":"function fetchPub(){ source.setVariable(JSON.stringify({line:'',sites:['https://new.example']})); } function switchSite(n){ var c={}; try{c=JSON.parse(source.getVariable()||'{}');}catch(e){} c.line=(c.sites||[])[n-1]||''; source.setVariable(JSON.stringify(c)); }","loginUi":"[{\"name\":\"获取发布页线路\",\"type\":\"button\",\"action\":\"fetchPub()\",\"viewName\":\"'从发布页获取线路'\"},{\"name\":\"网站1\",\"type\":\"button\",\"action\":\"switchSite(1)\",\"viewName\":\"'网站1'\"}]"}"#.utf8))
+        let lineRefreshed = await BookSourceService.shared.refreshSourceLinesIfNeeded(for: lineSource)
+        check("线路刷新动作执行", "\(lineRefreshed)", "true")
+        let lineVariable = BookSourceVariableStore.shared.sourceVariable(for: lineSource.sourceURL)
+        check("发布页动作 + 网站切换写入新线路",
+              lineVariable.contains("https://new.example") ? "true" : lineVariable, "true")
+
         let m23SearchHTML = """
         <html><body>
           <div class="bookbox">

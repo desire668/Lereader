@@ -284,12 +284,93 @@ final class BookSourceService {
         LegadoExplore.categories(fromJSONObject: object, source: source)
     }
 
+    // MARK: - 书源线路刷新（发布页）
+
+    /// 从 `loginUi` 里挑出「发布页 / 线路」相关的按钮动作与输入框默认值。
+    ///
+    /// 一些书源（漫蛙等）内置线路会失效，书源自己在登录面板里提供「从发布页获取线路」
+    /// 按钮；这里把同样的动作搬进无界面兼容层。
+    private func sourceLineRefreshActions(_ source: BookSource)
+        -> (result: [String: String], actions: [String]) {
+        let uiText = source.string("loginUi").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !uiText.isEmpty,
+              let data = uiText.data(using: .utf8),
+              let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return ([:], [])
+        }
+        var resultValues: [String: String] = [:]
+        var publishActions: [String] = []
+        var probeActions: [String] = []
+        var siteActions: [String] = []
+        for entry in entries {
+            let type = (entry["type"] as? String)?.lowercased() ?? ""
+            let action = (entry["action"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if type == "text" {
+                if let name = entry["name"] as? String, let fallback = entry["default"] as? String {
+                    resultValues[name] = fallback
+                }
+            } else if type == "button", !action.isEmpty {
+                let label = [entry["name"] as? String ?? "",
+                             entry["viewName"] as? String ?? ""].joined(separator: " ")
+                if label.contains("发布页") || label.lowercased().contains("publish") {
+                    publishActions.append(action)
+                } else if label.contains("网站") || action.contains("itchSite") {
+                    siteActions.append(action)
+                } else if label.contains("延时") || label.contains("测速") || label.contains("线路") {
+                    probeActions.append(action)
+                }
+            }
+        }
+        // 发布页刷新后直接切到发布页给出的第一个网站线路；只有书源没有网站按钮时
+        // 才退回它的测速动作（测速会把被劫持到拦截页的线路误判为可用）。
+        let followUp = siteActions.first.map { [$0] } ?? probeActions
+        return (resultValues, publishActions + followUp)
+    }
+
+    /// 运行书源自带的线路刷新动作（6 小时内只尝试一次）。
+    ///
+    /// 返回 true 表示确实执行过刷新，调用方可以重试一次原请求。
+    @discardableResult
+    func refreshSourceLinesIfNeeded(for source: BookSource) async -> Bool {
+        let (resultValues, actions) = sourceLineRefreshActions(source)
+        guard !actions.isEmpty, !source.string("loginUrl").isEmpty else { return false }
+        let store = BookSourceVariableStore.shared
+        let stamp = Double(store.variable("__swiftread_line_refresh_at", for: source.sourceURL) ?? "") ?? 0
+        if Date().timeIntervalSince1970 - stamp < 6 * 3600 { return false }
+        let context = LegadoRuleContext(source: source, baseURL: URL(string: source.sourceURL))
+        for action in actions {
+            _ = LegadoJavaScriptEngine.shared.evaluateLoginAction(action,
+                                                                  source: source,
+                                                                  resultValues: resultValues,
+                                                                  context: context)
+        }
+        store.setVariable("\(Int(Date().timeIntervalSince1970))",
+                          key: "__swiftread_line_refresh_at",
+                          for: source.sourceURL)
+        return true
+    }
+
     // MARK: - 分类书籍
 
     func books(in category: BookSourceCategory,
                source: BookSource,
                page: Int = 1,
                forceRefresh: Bool = false) async throws -> [RemoteBook] {
+        do {
+            return try await performBooks(in: category, source: source,
+                                          page: page, forceRefresh: forceRefresh)
+        } catch {
+            guard await refreshSourceLinesIfNeeded(for: source) else { throw error }
+            return try await performBooks(in: category, source: source,
+                                          page: page, forceRefresh: true)
+        }
+    }
+
+    private func performBooks(in category: BookSourceCategory,
+                              source: BookSource,
+                              page: Int,
+                              forceRefresh: Bool) async throws -> [RemoteBook] {
         let cacheKey = "\(source.id)-\(category.name)-\(category.url)-\(page)"
         if !forceRefresh,
            let cached = listCache[cacheKey],
@@ -467,7 +548,7 @@ final class BookSourceService {
                 page: Int = 1) async throws -> [RemoteBook] {
         let started = Date()
         do {
-            let books = try await performSearch(keyword: keyword, source: source, page: page)
+            let books = try await searchWithLineRefresh(keyword: keyword, source: source, page: page)
             let latency = healthLatency(since: started)
             if books.isEmpty {
                 BookSourceHealthManager.shared.record(
@@ -488,6 +569,18 @@ final class BookSourceService {
                 feature: .search,
                 latencyMs: healthLatency(since: started))
             throw error
+        }
+    }
+
+    /// 搜索失败（内置线路失效）时先尝试书源自带的线路刷新，再重试一次。
+    private func searchWithLineRefresh(keyword: String,
+                                       source: BookSource,
+                                       page: Int) async throws -> [RemoteBook] {
+        do {
+            return try await performSearch(keyword: keyword, source: source, page: page)
+        } catch {
+            guard await refreshSourceLinesIfNeeded(for: source) else { throw error }
+            return try await performSearch(keyword: keyword, source: source, page: page)
         }
     }
 
@@ -545,7 +638,14 @@ final class BookSourceService {
     func detail(for book: RemoteBook,
                 source: BookSource,
                 contentKind: BookContentKind? = nil) async throws -> RemoteBookDetail {
-        try await loadDetail(for: book, source: source, includeCatalog: true, contentKind: contentKind)
+        do {
+            return try await loadDetail(for: book, source: source, includeCatalog: true,
+                                        contentKind: contentKind)
+        } catch {
+            guard await refreshSourceLinesIfNeeded(for: source) else { throw error }
+            return try await loadDetail(for: book, source: source, includeCatalog: true,
+                                        contentKind: contentKind)
+        }
     }
 
     /// 只取书籍详情页的元信息（书名、作者、类型、简介、封面、最新章），不解析目录。
@@ -598,6 +698,25 @@ final class BookSourceService {
                                            referer: source.sourceURL,
                                            timeout: BookSourceRuntime.shared.catalogTimeout,
                                            context: detailContext)
+        } catch let error as BookSourceNetworkError {
+            // 阅读 3.0 的详情规则拿到的是响应体，不因 HTTP 状态码中断：不少接口书源
+            // （漫蛙等）的详情规则本身会再带签名请求一次。这里对「有响应体 + 详情规则
+            // 含 JS」的错误响应继续走规则求值，其余错误仍然直接抛出。
+            let body = error.httpFailure?.responseBody ?? ""
+            let hasScriptRule = info.values.contains { LegadoRuleEngine.jsBody($0) != nil }
+            guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  hasScriptRule,
+                  let failure = error.httpFailure,
+                  let finalURL = URL(string: failure.finalURL) ?? URL(string: spec.url) else {
+                BookSourceHealthManager.shared.record(
+                    error: error,
+                    sourceID: source.id,
+                    feature: detailFeature,
+                    latencyMs: healthLatency(since: detailStarted))
+                throw error
+            }
+            response = BookSourceResponse(data: Data(body.utf8), text: body,
+                                          finalURL: finalURL, statusCode: failure.statusCode)
         } catch {
             BookSourceHealthManager.shared.record(
                 error: error,
@@ -1217,7 +1336,16 @@ final class BookSourceService {
         if path.hasPrefix("$"), let json {
             return finish(LegadoJSONPath.stringValues(Self.normalizedJSONPath(path), in: json).first ?? "")
         }
-        let htmlValue = LegadoRuleEngine.value(working, in: document, context: context)
+        // 详情规则把 JSON 根对象作为 item 传入：`{{$..theme}}` 这类模板规则需要它
+        // 才能取值（HTML 文档本身没有 JSON 字段）。`{"code":200,"data":[]}` 空壳不算
+        // 有效数据，继续按 HTML 空文档处理，让书源脚本走自己的补请求分支。
+        var ruleItem: Any?
+        if let json {
+            let serialized = LegadoJSONPath.stringify(json) ?? ""
+            ruleItem = LegadoJavaScriptEngine.isSoftEmptyAPIEnvelope(serialized) ? nil : json
+        }
+        let htmlValue = LegadoRuleEngine.value(working, in: document, context: context,
+                                               item: ruleItem)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !htmlValue.isEmpty { return htmlValue }
         // HTML 分支取空后回退 JSON 裸字段（`author`/`intro` 等 APP 接口书源写法）。
@@ -1490,6 +1618,19 @@ final class BookSourceService {
                                 book: book,
                                 applyOrder: applyOrder,
                                 responseText: html)
+    }
+
+    /// 直接按响应文本解析书籍列表（离线测试 / 内部复用）。
+    ///
+    /// 与网络入口共用 `parseBooks`，不写缓存、不记健康度。
+    func books(inResponse text: String,
+               source: BookSource,
+               base: URL,
+               rule: [String: String]? = nil) throws -> [RemoteBook] {
+        let response = BookSourceResponse(data: Data(text.utf8), text: text,
+                                          finalURL: base, statusCode: 200)
+        let resolved = rule ?? source.ruleDictionary("ruleSearch")
+        return try parseBooks(response: response, rule: resolved, source: source)
     }
 
     private func parseChapters(document: HTMLDocument,
@@ -2783,12 +2924,33 @@ final class BookSourceService {
         let context = LegadoRuleContext(source: source, baseURL: base)
         let trimmedText = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // 0) `<js>...</js>` 后接 JSONPath（拷贝漫画等 APP 接口书源）：
+        //    先执行 JS（如繁简转换），再把剩余路径作用于 JS 返回的 JSON 文本。
+        var effectiveListRule = bookListRule
+        var effectiveJSON: Any?
+        if let jsRange = bookListRule.range(of: "</js>", options: .caseInsensitive) {
+            let jsPart = String(bookListRule[..<jsRange.upperBound])
+            let remainder = String(bookListRule[jsRange.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let js = LegadoRuleEngine.jsBody(jsPart), !remainder.isEmpty,
+               Self.normalizedJSONPath(remainder).hasPrefix("$") || Self.looksJSONPath(remainder) {
+                let output = LegadoJavaScriptEngine.shared
+                    .evaluate(js, result: response.text, context: context).first ?? ""
+                if let parsed = Self.jsonValue(from: output) {
+                    effectiveJSON = parsed
+                    effectiveListRule = remainder
+                }
+            }
+        }
+
         // 1) JSON 列表：`$.data.list[*]`；响应为 JSON 时 `data.books` 这类
         //    不带 `$` 的相对路径也走 JSON 分支（七猫等 APP 接口书源的写法）。
-        let jsonListRule = Self.normalizedJSONPath(bookListRule)
+        let jsonListRule = Self.normalizedJSONPath(effectiveListRule)
+        let rawJSON = effectiveJSON ?? trimmedText.data(using: .utf8).flatMap {
+            try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed])
+        }
         if jsonListRule.hasPrefix("$") || Self.looksJSONPath(jsonListRule),
-           let data = trimmedText.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+           let json = rawJSON {
             let path = jsonListRule.hasPrefix("$") ? jsonListRule : "$." + jsonListRule
             // `$.data.books` 命中的是整个数组：展开成逐项对象再建书（与目录解析一致）。
             let items = LegadoJSONPath.values(path, in: json).flatMap { value -> [Any] in
@@ -3758,6 +3920,28 @@ final class BookSourceService {
                 .first ?? ""
             let result = output.trimmingCharacters(in: .whitespacesAndNewlines)
             return result.isEmpty ? trimmed : result
+        }
+        // 地址后接 `<js>...</js>` / `@js:`（拷贝漫画等）：先展开模板得到地址，
+        // 再把地址作为 result 交给脚本加工（例如拼接分页查询参数）。
+        let segments = LegadoRuleEngine.splitSourceRule(trimmed)
+        if segments.count > 1,
+           segments.contains(where: { if case .js = $0 { return true }; return false }) {
+            var current = ""
+            for segment in segments {
+                switch segment {
+                case .rule(let rule):
+                    let expanded = LegadoRuleEngine.expandTemplates(rule, item: nil, document: nil,
+                                                                    context: context) ?? rule
+                    current = expanded.trimmingCharacters(in: .whitespacesAndNewlines)
+                case .js(let code):
+                    let output = LegadoJavaScriptEngine.shared
+                        .evaluate(code, result: current, context: context)
+                        .first ?? ""
+                    let value = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !value.isEmpty { current = value }
+                }
+            }
+            return current.isEmpty ? raw : current
         }
         return raw
     }

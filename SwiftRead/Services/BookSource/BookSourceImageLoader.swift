@@ -145,9 +145,11 @@ final class BookSourceImageLoader {
         var sourceReferer = referer
         var sourceHost = ""
         var sourceScope: String?
+        var resolvedSource: BookSource?
         if let sourceID {
             let source = await MainActor.run { BookSourceStore.shared.source(id: sourceID) }
             if let source {
+                resolvedSource = source
                 headers = BookSourceService.shared.resolvedHeaders(for: source)
                 sourceReferer = referer ?? source.sourceURL
                 sourceHost = URL(string: source.sourceURL)?.host ?? ""
@@ -208,9 +210,22 @@ final class BookSourceImageLoader {
                     lastFailure = .antiLeech
                     continue
                 }
-                if let image = UIImage(data: data) {
+                // 阅读 3.0 的 coverDecodeJs：封面被 AES 加密 / 打乱时由脚本还原。
+                var payload = data
+                let coverDecode = resolvedSource?.string("coverDecodeJs")
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !coverDecode.isEmpty, let source = resolvedSource {
+                    let decodeContext = LegadoRuleContext(source: source,
+                                                          baseURL: URL(string: source.sourceURL))
+                    if let decoded = LegadoJavaScriptEngine.shared.evaluateCoverDecode(
+                        coverDecode, data: data, src: url.absoluteString, context: decodeContext),
+                       !decoded.isEmpty {
+                        payload = decoded
+                    }
+                }
+                if let image = UIImage(data: payload) {
                     memory.setObject(image, forKey: key as NSString)
-                    writeDisk(data, key: key)
+                    writeDisk(payload, key: key)
                     return Result(image: image, statusCode: status, bytes: data.count)
                 }
                 lastFailure = .decode

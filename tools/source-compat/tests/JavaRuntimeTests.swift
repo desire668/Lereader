@@ -71,6 +71,14 @@ extension UnitTests {
         check("AES-CBC 往返",
               js("var k=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];var iv=[9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9];var e=Packages.javax.crypto.Cipher.getInstance('AES/CBC/PKCS5Padding');e.init(Packages.javax.crypto.Cipher.ENCRYPT_MODE,new Packages.javax.crypto.spec.SecretKeySpec(k,'AES'),new Packages.javax.crypto.spec.IvParameterSpec(iv));var d=Packages.javax.crypto.Cipher.getInstance('AES/CBC/PKCS5Padding');d.init(Packages.javax.crypto.Cipher.DECRYPT_MODE,new Packages.javax.crypto.spec.SecretKeySpec(k,'AES'),new Packages.javax.crypto.spec.IvParameterSpec(iv));var pt='斗破苍穹测试';var out=String(new Packages.java.lang.String(d.doFinal(e.doFinal(new Packages.java.lang.String(pt).getBytes('UTF-8'))),'UTF-8'));out===pt+''"),
               "true")
+        // java.lang.StringBuilder（URLConnection 读流时逐行 append）与 Uint8Array 形态的字节输入。
+        check("java.lang.StringBuilder 拼接",
+              js("var sb=new Packages.java.lang.StringBuilder();sb.append('a').append('b').append(1);''+sb.length()+','+sb.toString()"),
+              "3,ab1")
+        check("AES-CBC 解密 Uint8Array 输入",
+              js("var k=new Packages.java.lang.String('my2ecret782ecret').getBytes('UTF-8');var e=Packages.javax.crypto.Cipher.getInstance('AES/CBC/PKCS5Padding');e.init(Packages.javax.crypto.Cipher.ENCRYPT_MODE,new Packages.javax.crypto.spec.SecretKeySpec(k,'AES'),new Packages.javax.crypto.spec.IvParameterSpec(k));var ct=e.doFinal(new Packages.java.lang.String('hello').getBytes('UTF-8'));var d=Packages.javax.crypto.Cipher.getInstance('AES/CBC/PKCS5Padding');d.init(Packages.javax.crypto.Cipher.DECRYPT_MODE,new Packages.javax.crypto.spec.SecretKeySpec(k,'AES'),new Packages.javax.crypto.spec.IvParameterSpec(k));String(new Packages.java.lang.String(d.doFinal(new Uint8Array(ct)),'UTF-8'))"),
+              "hello")
+        check("java.connect 存在", js("typeof java.connect==='function'"), "true")
         // BigInteger：进制 / modPow / signum+bytes / 随机构造。
         check("BigInteger 十六进制", js("new Packages.java.math.BigInteger('1a',16).toString(10)"), "26")
         check("BigInteger modPow", js("Packages.java.math.BigInteger.valueOf(2).modPow(new Packages.java.math.BigInteger('10',16), new Packages.java.math.BigInteger('f',16)).toString(10)"), "1")
@@ -180,6 +188,46 @@ extension UnitTests {
               "\(LegadoJavaScriptEngine.isMirrorHost("https://a.example/api", js: mirrorJS))", "true")
         check("非线路 host 排除",
               "\(LegadoJavaScriptEngine.isMirrorHost("https://c.example/api", js: mirrorJS))", "false")
+        // coverDecodeJs：result 是 InputStream（read(buf) 填充 buffer）。
+        let streamRule = """
+        (function () {
+            var out = new Packages.java.io.ByteArrayOutputStream();
+            var buf = new Packages.java.lang.String('0000000000000000').getBytes();
+            var n = result.read(buf);
+            while (n > 0) { out.write(buf, 0, n); n = result.read(buf); }
+            return out.toByteArray();
+        })()
+        """
+        let coverInput = Data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        let coverContext = LegadoRuleContext(source: BookSource.placeholder,
+                                             baseURL: URL(string: "https://jr.example/c.jpg"))
+        let coverOut = LegadoJavaScriptEngine.shared.evaluateCoverDecode(
+            streamRule, data: coverInput, src: "https://jr.example/c.jpg", context: coverContext)
+        check("coverDecodeJs 流式读取",
+              coverOut.map { $0.map(String.init).joined(separator: ",") } ?? "", "1,2,3,4,5,6,7,8,9,10")
+        // imageDecode 的 AES-CBC 解密（漫蛙：key=iv，Cipher.doFinal(result)）。
+        let aesKey = Array("my2ecret782ecret".utf8)
+        let aesPlain = Array("PNGDATA".utf8)
+        let aesCipher = LegadoJavaRuntime.aes(data: aesPlain, key: aesKey, iv: aesKey,
+                                              encrypt: true, ecb: false) ?? []
+        let aesRule = """
+        (function () {
+            var C = Packages.javax.crypto.Cipher;
+            var S = Packages.javax.crypto.spec.SecretKeySpec;
+            var IV = Packages.javax.crypto.spec.IvParameterSpec;
+            var kb = new Packages.java.lang.String('my2ecret782ecret').getBytes('UTF-8');
+            var c = C.getInstance('AES/CBC/PKCS5Padding');
+            c.init(C.DECRYPT_MODE, new S(kb, 'AES'), new IV(kb));
+            return c.doFinal(result);
+        })()
+        """
+        let aesOut = LegadoJavaScriptEngine.shared.evaluateImageDecode(
+            aesRule, data: Data(aesCipher), src: "https://jr.example/i.jpg", context: decodeContext)
+        check("imageDecode AES-CBC 解密",
+              String(data: aesOut ?? Data(), encoding: .utf8) ?? "", "PNGDATA")
+        check("URLConnection 支持 setInstanceFollowRedirects",
+              js("var c=new Packages.java.net.URL('https://jr.example/x').openConnection();c.setInstanceFollowRedirects(true);typeof c.setInstanceFollowRedirects"),
+              "function")
         check("SecureRandom.generateSeed", js("new Packages.java.security.SecureRandom().generateSeed(16).length===16"), "true")
         // java.net.URL + 流垫片（不联网，验证接口形态与错误兜底）。
         check("URL Connection 接口",

@@ -344,6 +344,25 @@ final class LegadoJavaScriptEngine {
                              data: Data,
                              src: String,
                              context: LegadoRuleContext) -> Data? {
+        evaluateBinaryRule(code, data: data, src: src, context: context, asStream: false)
+    }
+
+    /// `coverDecodeJs`（Legado 字段）：封面图片解码。
+    ///
+    /// 与 `imageDecode` 的区别是 `result` 为可 `read(buf)` 的字节流（脚本里常见的
+    /// `result.read(buf)` + `ByteArrayOutputStream` 读法），返回解码后的字节。
+    func evaluateCoverDecode(_ code: String,
+                             data: Data,
+                             src: String,
+                             context: LegadoRuleContext) -> Data? {
+        evaluateBinaryRule(code, data: data, src: src, context: context, asStream: true)
+    }
+
+    private func evaluateBinaryRule(_ code: String,
+                                    data: Data,
+                                    src: String,
+                                    context: LegadoRuleContext,
+                                    asStream: Bool) -> Data? {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !data.isEmpty else { return nil }
         var output: Data?
@@ -373,7 +392,28 @@ final class LegadoJavaScriptEngine {
                     js.setObject(console, forKeyedSubscript: "console" as NSString)
                 }
                 if let bytes = LegadoJavaRuntime.makeUint8Array(data, in: js) {
-                    js.setObject(bytes, forKeyedSubscript: "result" as NSString)
+                    if asStream {
+                        // coverDecodeJs 的 result 是 InputStream：read(buf) 把字节写进 buf。
+                        js.setObject(bytes, forKeyedSubscript: "__srDecodeBytes" as NSString)
+                        js.evaluateScript("""
+                        (function () {
+                            var bytes = __srDecodeBytes, offset = 0;
+                            globalThis.result = {
+                                read: function (buf) {
+                                    var remain = bytes.length - offset;
+                                    if (remain <= 0) return -1;
+                                    var count = Math.min(remain, buf.length);
+                                    for (var i = 0; i < count; i++) buf[i] = bytes[offset + i];
+                                    offset += count;
+                                    return count;
+                                },
+                                close: function () {}
+                            };
+                        })();
+                        """)
+                    } else {
+                        js.setObject(bytes, forKeyedSubscript: "result" as NSString)
+                    }
                 }
                 js.setObject(src, forKeyedSubscript: "src" as NSString)
                 js.setObject(context.baseURL?.absoluteString ?? src, forKeyedSubscript: "baseUrl" as NSString)
@@ -445,6 +485,75 @@ final class LegadoJavaScriptEngine {
             return Data(bytes: pointer, count: length)
         }
         return nil
+    }
+
+    /// 运行书源 `loginUrl` 脚本里的登录面板动作（无界面场景，例如「从发布页获取线路」）。
+    ///
+    /// 脚本与 `jsLib` 同在一个上下文：`source` / `result` / `java` 都已注入，
+    /// 动作里通过 `source.setVariable` 写回的配置会落进书源变量存储。
+    func evaluateLoginAction(_ action: String,
+                             source: BookSource,
+                             resultValues: [String: String],
+                             context: LegadoRuleContext) -> String {
+        let trimmed = action.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loginScript = source.string("loginUrl").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !loginScript.isEmpty else { return "" }
+        var output = ""
+        let semaphore = DispatchSemaphore(value: 0)
+        queue.async {
+            autoreleasepool {
+                let js = JSContext()!
+                var logs: [String] = []
+                js.exceptionHandler = { _, exception in
+                    if let message = exception?.toString() { logs.append("JS 异常: " + message) }
+                }
+                let consoleLog: @convention(block) (String) -> Void = { message in
+                    logs.append(message)
+                }
+                if let console = js.objectForKeyedSubscript("console") {
+                    console.setObject(consoleLog, forKeyedSubscript: "log" as NSString)
+                } else {
+                    let console = JSValue(newObjectIn: js)
+                    console?.setObject(consoleLog, forKeyedSubscript: "log" as NSString)
+                    js.setObject(console, forKeyedSubscript: "console" as NSString)
+                }
+                // 登录面板的输入框值：脚本用 result.get(key) 或 result[key] 读取。
+                let resultObject = JSValue(newObjectIn: js)
+                for (key, value) in resultValues {
+                    resultObject?.setObject(value, forKeyedSubscript: key as NSString)
+                }
+                let resultGet: @convention(block) (String) -> String = { key in
+                    resultValues[String(key)] ?? ""
+                }
+                resultObject?.setObject(resultGet, forKeyedSubscript: "get" as NSString)
+                js.setObject(resultObject, forKeyedSubscript: "result" as NSString)
+                js.setObject("", forKeyedSubscript: "src" as NSString)
+                js.setObject(source.sourceURL, forKeyedSubscript: "baseUrl" as NSString)
+                js.setObject(context.page, forKeyedSubscript: "page" as NSString)
+                js.setObject(source.name, forKeyedSubscript: "sourceName" as NSString)
+                self.installBookObject(in: js, context: context)
+                self.installChapterObject(in: js, context: context)
+                js.setObject(context.variables, forKeyedSubscript: "vars" as NSString)
+                self.installJavaBridge(in: js, source: source, context: context)
+                self.installPolyfills(in: js)
+                LegadoJavaRuntime.install(in: js, source: source)
+                JsoupBridge.install(in: js)
+                self.installExploreInfoMap(in: js, source: source)
+                self.installScriptLibrary(in: js, source: source, context: context)
+                js.evaluateScript(loginScript)
+                if let value = js.evaluateScript(trimmed), !value.isUndefined, !value.isNull {
+                    output = value.toString() ?? ""
+                }
+                if !logs.isEmpty {
+                    Task { @MainActor in
+                        logs.forEach { LegadoExecutionLog.shared.append($0) }
+                    }
+                }
+                semaphore.signal()
+            }
+        }
+        _ = semaphore.wait(timeout: .now() + max(timeout, 30))
+        return output
     }
 
     /// 纯节点规则里，书源常用 `result.parent()` / `result.select(...)` 等 Jsoup Element API。
@@ -971,6 +1080,31 @@ final class LegadoJavaScriptEngine {
             return __resp(java.__http('POST', String(url), String(body === undefined ? '' : body),
                                       JSON.stringify(headers || {})));
         };
+        // 阅读 3.0 的 `java.connect(url, header, timeout)`：返回 StrResponse 风格对象
+        // （body()/code()/headers()/url()/callTime()）。漫蛙等源的线路探测 / 发布页抓取用。
+        java.connect = function (url, header, timeout) {
+            var started = new Date().getTime();
+            var headerText = '{}';
+            if (typeof header === 'string' && header) {
+                headerText = header;
+            } else if (header && typeof header === 'object') {
+                headerText = JSON.stringify(header);
+            }
+            var timeoutMs = Number(timeout) || 0;
+            var raw = (timeoutMs > 0 && typeof java.__httpTimed === 'function')
+                ? java.__httpTimed('GET', String(url || ''), '', headerText, timeoutMs)
+                : java.__http('GET', String(url || ''), '', headerText);
+            var response = __resp(raw);
+            var elapsed = new Date().getTime() - started;
+            return {
+                code: function () { return response.code; },
+                body: function () { return response.body(); },
+                headers: function () { return response.headers(); },
+                url: function () { return response.url(); },
+                callTime: function () { return elapsed; },
+                toString: function () { return response.body(); }
+            };
+        };
         java.startBrowserAwait = function (url) {
             if (typeof java.__browserFetch !== 'function') { return __resp('{}'); }
             return __resp(java.__browserFetch(String(url === undefined ? '' : url), ''));
@@ -1261,7 +1395,8 @@ final class LegadoJavaScriptEngine {
                 result: page.scriptResult ?? "")
         }
         // HTTP 响应对象：阅读 3.0 的 `java.get/post` 返回结构，调用方会 `.body()`。
-        let httpRequest: @convention(block) (String, String, String, String) -> String = { method, url, body, headersJSON in
+        func performHTTPRequest(method: String, url: String, body: String,
+                                headersJSON: String, timeoutMilliseconds: Int = 0) -> String {
             var headers = baseHeaders
             if let data = headersJSON.data(using: .utf8),
                let extra = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -1272,11 +1407,15 @@ final class LegadoJavaScriptEngine {
             }
             var payload: [String: Any] = ["code": 0, "body": "", "headers": [String: String]()]
             do {
+                let timeoutSeconds: Int? = timeoutMilliseconds > 0
+                    ? max(1, timeoutMilliseconds / 1000)
+                    : nil
                 let response = try BookSourceNetwork.shared.fetchSyncResponse(urlString: url,
                                                                              method: method,
                                                                              body: body.isEmpty ? nil : body,
                                                                              headers: headers,
                                                                              referer: referer,
+                                                                             timeout: timeoutSeconds,
                                                                              cookieScope: source?.cookieScope,
                                                                              sourceName: source?.name)
                 payload["code"] = response.statusCode
@@ -1300,6 +1439,15 @@ final class LegadoJavaScriptEngine {
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
                   let text = String(data: data, encoding: .utf8) else { return "{\"code\":-1,\"body\":\"\"}" }
             return text
+        }
+        let httpRequest: @convention(block) (String, String, String, String) -> String = { method, url, body, headersJSON in
+            performHTTPRequest(method: method, url: url, body: body, headersJSON: headersJSON)
+        }
+        let httpRequestTimed: @convention(block) (String, String, String, String, Int) -> String = {
+            method, url, body, headersJSON, timeoutMilliseconds in
+            performHTTPRequest(method: method, url: url, body: body,
+                               headersJSON: headersJSON,
+                               timeoutMilliseconds: timeoutMilliseconds)
         }
         // 书源对象：`source.getKey()`、`source.name`；变量读写由 JS 包装调用 java.__get/__put。
         if let source {
@@ -1352,6 +1500,7 @@ final class LegadoJavaScriptEngine {
             java?.setObject(removeVar, forKeyedSubscript: "__remove" as NSString)
         }
         java?.setObject(httpRequest, forKeyedSubscript: "__http" as NSString)
+        java?.setObject(httpRequestTimed, forKeyedSubscript: "__httpTimed" as NSString)
         let base64Decode: @convention(block) (String) -> String = { value in
             guard let data = Data(base64Encoded: value) else { return "" }
             return String(data: data, encoding: .utf8) ?? ""

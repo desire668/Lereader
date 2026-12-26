@@ -34,12 +34,29 @@ enum LegadoJavaRuntime {
         // JS→Swift 字节转换必须手工做：JSC 的自动 [Int] 桥接在元素为 double
         // （如 charCodeAt 返回值）或 NSNull 时会直接 Fatal crash。
         func toBytes(_ value: Any) -> [UInt8] {
-            guard let array = value as? [Any] else { return [] }
-            return array.compactMap { element in
-                if let number = element as? NSNumber { return UInt8(truncatingIfNeeded: number.intValue) }
-                if let double = element as? Double { return UInt8(truncatingIfNeeded: Int(double)) }
-                return nil
+            if let array = value as? [Any] {
+                return array.compactMap { element in
+                    if let number = element as? NSNumber { return UInt8(truncatingIfNeeded: number.intValue) }
+                    if let double = element as? Double { return UInt8(truncatingIfNeeded: Int(double)) }
+                    return nil
+                }
             }
+            // JSC 把 Uint8Array 桥接成 `{0:.., 1:..}` 字典（imageDecode 的 result 就是
+            // Uint8Array，书源脚本直接交给 Cipher.doFinal），按数字下标还原成字节数组。
+            if let dict = value as? [String: Any] {
+                let indexed = dict.compactMap { key, element -> (Int, UInt8)? in
+                    guard let index = Int(key) else { return nil }
+                    if let number = element as? NSNumber {
+                        return (index, UInt8(truncatingIfNeeded: number.intValue))
+                    }
+                    if let double = element as? Double {
+                        return (index, UInt8(truncatingIfNeeded: Int(double)))
+                    }
+                    return nil
+                }
+                return indexed.sorted { $0.0 < $1.0 }.map { $0.1 }
+            }
+            return []
         }
 
         // __digest(algo, bytes)：MD5 / SHA-1 / SHA-256 / SHA-384 / SHA-512。
@@ -376,7 +393,14 @@ enum LegadoJavaRuntime {
             this.__iv = ivSpec && ivSpec.__bytes;
         };
         Cipher.prototype.doFinal = function (data) {
-            var bytes = Array.isArray(data) ? data : enc(String(data), 'UTF-8');
+            // Uint8Array（imageDecode 的 result）不是 Array.isArray，但同样是字节数组。
+            var bytes;
+            if (data && typeof data === 'object' && typeof data.length === 'number') {
+                bytes = [];
+                for (var i = 0; i < data.length; i++) bytes.push(data[i] & 255);
+            } else {
+                bytes = enc(String(data), 'UTF-8');
+            }
             return java.__aes(this.__t, this.__mode === Cipher.ENCRYPT_MODE,
                               this.__key || [], this.__iv || null, bytes);
         };
@@ -794,6 +818,7 @@ enum LegadoJavaRuntime {
         Connection.prototype.setRequestMethod = function (m) { this.__method = String(m).toUpperCase(); };
         Connection.prototype.setDoOutput = function () {};
         Connection.prototype.setDoInput = function () {};
+        Connection.prototype.setInstanceFollowRedirects = function () {};
         Connection.prototype.setRequestProperty = function (k, v) { this.__headers[String(k)] = String(v); };
         Connection.prototype.addRequestProperty = Connection.prototype.setRequestProperty;
         Connection.prototype.setConnectTimeout = function () {};
@@ -835,6 +860,50 @@ enum LegadoJavaRuntime {
         URL.prototype.openConnection = function () { return new Connection(this.__url); };
         URL.prototype.toString = function () { return this.__url; };
 
+        // java.lang.StringBuilder / StringBuffer：jsLib 用 BufferedReader 读流时逐行 append。
+        function JavaStringBuilder(initial) {
+            this.__text = (initial === undefined || initial === null) ? '' : String(initial);
+        }
+        JavaStringBuilder.prototype.append = function (value) {
+            this.__text += (value === undefined || value === null) ? 'null' : String(value);
+            return this;
+        };
+        JavaStringBuilder.prototype.insert = function (index, value) {
+            var i = Math.max(0, Math.min(this.__text.length, Number(index) || 0));
+            this.__text = this.__text.slice(0, i) + String(value) + this.__text.slice(i);
+            return this;
+        };
+        JavaStringBuilder.prototype.delete = function (start, end) {
+            var s = Math.max(0, Math.min(this.__text.length, Number(start) || 0));
+            var e = (end === undefined || end === null) ? this.__text.length : Math.max(s, Math.min(this.__text.length, Number(end) || 0));
+            this.__text = this.__text.slice(0, s) + this.__text.slice(e);
+            return this;
+        };
+        JavaStringBuilder.prototype.deleteCharAt = function (index) {
+            var i = Number(index) || 0;
+            if (i >= 0 && i < this.__text.length) {
+                this.__text = this.__text.slice(0, i) + this.__text.slice(i + 1);
+            }
+            return this;
+        };
+        JavaStringBuilder.prototype.reverse = function () {
+            this.__text = this.__text.split('').reverse().join('');
+            return this;
+        };
+        JavaStringBuilder.prototype.charAt = function (index) { return this.__text.charAt(Number(index) || 0); };
+        JavaStringBuilder.prototype.length = function () { return this.__text.length; };
+        JavaStringBuilder.prototype.setLength = function (n) {
+            var length = Math.max(0, Number(n) || 0);
+            this.__text = length <= this.__text.length ? this.__text.slice(0, length) : this.__text + new Array(length - this.__text.length + 1).join('\\0');
+        };
+        JavaStringBuilder.prototype.setCharAt = function (index, value) {
+            var i = Number(index) || 0;
+            if (i >= 0 && i < this.__text.length) {
+                this.__text = this.__text.slice(0, i) + String(value).charAt(0) + this.__text.slice(i + 1);
+            }
+        };
+        JavaStringBuilder.prototype.toString = function () { return this.__text; };
+
         function ByteArrayOutputStream() { this.__buf = []; }
         ByteArrayOutputStream.prototype.write = function (a, off, len) {
             // 接受普通数组与 TypedArray（原生桥返回 Uint8Array，避免大图逐字节桥接）。
@@ -852,6 +921,8 @@ enum LegadoJavaRuntime {
         Packages.java = Packages.java || {};
         Packages.java.lang = Packages.java.lang || {};
         Packages.java.lang.String = JString;
+        Packages.java.lang.StringBuilder = JavaStringBuilder;
+        Packages.java.lang.StringBuffer = JavaStringBuilder;
         Packages.java.nio = Packages.java.nio || {};
         Packages.java.nio.charset = Packages.java.nio.charset || {};
         Packages.java.nio.charset.Charset = Charset;

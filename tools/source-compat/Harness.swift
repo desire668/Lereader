@@ -251,19 +251,42 @@ struct Harness {
 
         if capabilities.searchPagination,
            !source.searchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let outcome = await timed {
-                try await BookSourceService.shared.search(keyword: searchQuery,
+            var paginationQuery = searchQuery
+            var paginationHits = hits
+            var outcome = await timed {
+                try await BookSourceService.shared.search(keyword: paginationQuery,
                                                           source: source,
                                                           page: 2)
             }
-            let page2 = outcome.value ?? []
-            let page1IDs = Set(hits.map(\.id))
+            var page2 = outcome.value ?? []
+            // 关键词太窄（书名全名 / checkKeyWord 只有一页结果）时第 2 页本来就为空，
+            // 换一个常见字重试，避免把「结果只有一页」误判成分页规则失效。
+            if page2.isEmpty {
+                let fallbackKeyword = "的"
+                let retryHits = (await timed {
+                    try await BookSourceService.shared.search(keyword: fallbackKeyword,
+                                                              source: source, page: 1)
+                }).value ?? []
+                if !retryHits.isEmpty {
+                    let retryOutcome = await timed {
+                        try await BookSourceService.shared.search(keyword: fallbackKeyword,
+                                                                  source: source, page: 2)
+                    }
+                    if let retryPage2 = retryOutcome.value, !retryPage2.isEmpty {
+                        paginationQuery = fallbackKeyword
+                        paginationHits = retryHits
+                        outcome = retryOutcome
+                        page2 = retryPage2
+                    }
+                }
+            }
+            let page1IDs = Set(paginationHits.map(\.id))
             let distinct = page2.filter { !page1IDs.contains($0.id) }.count
             stages.append(result("searchPagination", "搜索分页",
                                  !page2.isEmpty,
                                  page2.isEmpty
                                     ? (outcome.error ?? "第 2 页 0 条")
-                                    : "第 2 页 \(page2.count) 条，新增 \(distinct) 条",
+                                    : "「\(paginationQuery)」第 2 页 \(page2.count) 条，新增 \(distinct) 条",
                                  page2.count, outcome))
         } else {
             stages.append(StageResult(key: "searchPagination", title: "搜索分页",
@@ -682,6 +705,9 @@ struct Harness {
                 || !(content["imageUrl"] ?? "").isEmpty,
             searchPagination: source.searchURL.contains("{{page}}")
                 || source.searchURL.contains("{{ page }}")
+                // JS 页码表达式：`{{20*(page-1)}}`、`{{page == 1 ? ...}}` 等。
+                || source.searchURL.range(of: #"\{\{[^}]*\bpage\b[^}]*\}\}"#,
+                                          options: .regularExpression) != nil
                 || !(search["nextPage"] ?? "").isEmpty,
             tocPagination: !(toc["nextTocUrl"] ?? "").isEmpty,
             contentPagination: !(content["nextContentUrl"] ?? "").isEmpty)

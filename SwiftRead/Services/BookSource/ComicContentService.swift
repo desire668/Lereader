@@ -94,10 +94,12 @@ struct ComicContentService {
         }
 
         let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
+        let selfFetchingRule = LegadoRuleEngine.jsBody(contentRule) != nil
         guard let first = await fetch(spec: spec, source: source, referer: referer,
                                       book: book, chapter: chapter,
                                       taskID: taskID,
-                                      requestContextKey: requestContextKey) else {
+                                      requestContextKey: requestContextKey,
+                                      allowErrorBody: selfFetchingRule) else {
             return ComicContentResult(error: .requestFailed("章节页请求失败"))
         }
 
@@ -141,7 +143,8 @@ struct ComicContentService {
                 guard var page = await fetch(spec: next, source: source, referer: spec.url,
                                              book: book, chapter: chapter,
                                              taskID: taskID,
-                                             requestContextKey: requestContextKey) else { continue }
+                                             requestContextKey: requestContextKey,
+                                             allowErrorBody: selfFetchingRule) else { continue }
                 pages += 1
                 page.context.page = pages + 1
                 let pageText = BookSourceService.applyReplaceRegex(evaluate(contentRule, page: page),
@@ -305,7 +308,8 @@ struct ComicContentService {
                        book: RemoteBook,
                        chapter: RemoteChapter,
                        taskID: UUID? = nil,
-                       requestContextKey: String = "") async -> Page? {
+                       requestContextKey: String = "",
+                       allowErrorBody: Bool = false) async -> Page? {
         let requestContext = LegadoRuleContext(
             source: source,
             baseURL: URL(string: spec.url),
@@ -333,6 +337,18 @@ struct ComicContentService {
                                           text: "",
                                           finalURL: URL(string: spec.url) ?? URL(fileURLWithPath: "/"),
                                           statusCode: 200)
+        } catch let error as BookSourceNetworkError {
+            // 章节接口用签名头单独请求时，书源脚本自己会再取一次正文（漫蛙等）：
+            // 带响应体的 HTTP 错误仍交给脚本求值，由脚本决定是否能拿到图片。
+            if allowErrorBody, let failure = error.httpFailure,
+               let body = failure.responseBody,
+               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let finalURL = URL(string: failure.finalURL) ?? URL(string: spec.url) {
+                response = BookSourceResponse(data: Data(body.utf8), text: body,
+                                              finalURL: finalURL, statusCode: failure.statusCode)
+            } else {
+                return nil
+            }
         } catch {
             return nil
         }
