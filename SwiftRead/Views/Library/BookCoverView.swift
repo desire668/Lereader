@@ -133,7 +133,7 @@ enum CoverImageCache {
 struct BookCoverView: View {
     enum Rendering {
         case flat
-        case dimensional
+        case bookshelf
     }
 
     let book: Book
@@ -144,7 +144,7 @@ struct BookCoverView: View {
         switch rendering {
         case .flat:
             return compact ? 6 : 11
-        case .dimensional:
+        case .bookshelf:
             return compact ? 3 : 5.5
         }
     }
@@ -154,8 +154,8 @@ struct BookCoverView: View {
             switch rendering {
             case .flat:
                 flatCover
-            case .dimensional:
-                dimensionalCover
+            case .bookshelf:
+                bookshelfCover
             }
         }
     }
@@ -172,15 +172,14 @@ struct BookCoverView: View {
         .shadow(color: .black.opacity(0.14), radius: compact ? 3 : 8, x: 0, y: compact ? 1 : 4)
     }
 
-    private var dimensionalCover: some View {
+    private var bookshelfCover: some View {
         GeometryReader { proxy in
             let size = proxy.size
 
             ZStack {
-                dimensionalShadow(size: size)
+                ambientShadow(size: size)
 
                 coverFace(size: size)
-                    .overlay { coverLighting }
                     .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: corner, style: .continuous)
@@ -231,58 +230,7 @@ struct BookCoverView: View {
         .frame(width: size.width, height: size.height)
     }
 
-    private var coverLighting: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            let spineWidth = max(compact ? 4.5 : 7, size.width * 0.11)
-            let grooveWidth = max(2.2, size.width * 0.026)
-
-            ZStack(alignment: .leading) {
-                LinearGradient(
-                    stops: [
-                        .init(color: .black.opacity(0.30), location: 0),
-                        .init(color: .black.opacity(0.18), location: 0.22),
-                        .init(color: .black.opacity(0.05), location: 0.64),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: spineWidth * 0.52)
-
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .white.opacity(0.05), location: 0.16),
-                        .init(color: .white.opacity(0.16), location: 0.5),
-                        .init(color: .white.opacity(0.06), location: 0.84),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: spineWidth * 0.52)
-
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black.opacity(0.05), location: 0.26),
-                        .init(color: .black.opacity(0.10), location: 0.5),
-                        .init(color: .black.opacity(0.05), location: 0.74),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: grooveWidth + 3)
-                .offset(x: spineWidth * 0.48 - 3)
-            }
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    private func dimensionalShadow(size: CGSize) -> some View {
+    private func ambientShadow(size: CGSize) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: corner + 1, style: .continuous)
                 .fill(Color.black.opacity(compact ? 0.16 : 0.19))

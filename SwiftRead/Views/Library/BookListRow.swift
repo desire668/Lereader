@@ -109,7 +109,7 @@ struct BookListRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            BookCoverView(book: book, compact: true, rendering: .dimensional)
+            BookCoverView(book: book, compact: true, rendering: .bookshelf)
                 .frame(width: 76, height: 108)
                 .fixedSize()
                 .overlay {

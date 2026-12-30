@@ -133,7 +133,7 @@ struct CatalogHeaderLink: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 3) {
-                Text("查看全部目录")
+                Text("全部目录")
                     .font(.system(size: 12))
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))

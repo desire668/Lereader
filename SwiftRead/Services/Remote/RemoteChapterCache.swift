@@ -52,6 +52,37 @@ enum RemoteChapterCacheDisk {
     }
 }
 
+/// 正在阅读的章节缓存路径登记表。
+///
+/// 自动清理只保护「当前阅读的那一章」：阅读器切章时更新，关闭阅读器时注销。
+/// 用路径而不是缓存键，直接与 `CacheScanner` 的保护参数对齐；读取方都是同步路径，
+/// 因此用锁保护的小字典，避免为了一个集合把缓存清理变成异步流程。
+final class RemoteChapterReadProtection: @unchecked Sendable {
+    static let shared = RemoteChapterReadProtection()
+
+    private let lock = NSLock()
+    private var pathsByOwner: [UUID: String] = [:]
+
+    func set(path: String, owner: UUID) {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        lock.lock()
+        pathsByOwner[owner] = normalized
+        lock.unlock()
+    }
+
+    func clear(owner: UUID) {
+        lock.lock()
+        pathsByOwner.removeValue(forKey: owner)
+        lock.unlock()
+    }
+
+    func protectedPaths() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(pathsByOwner.values)
+    }
+}
+
 /// 远程章节正文缓存。
 ///
 /// - 键：书源 URL + 书籍 URL + 章节稳定 ID，三者缺一都可能让不同书源/同名书互相覆盖；
@@ -323,6 +354,12 @@ actor RemoteChapterCache {
             .appendingPathComponent(digest(key) + ".txt")
     }
 
+    /// 某章在磁盘上的完整路径（阅读中保护用）。
+    static func diskFilePath(chapter: RemoteChapter, link: RemoteBookLink,
+                             root: URL = RemoteChapterCacheDisk.root) -> String {
+        fileURL(key: cacheKey(chapter: chapter, link: link), link: link, root: root).path
+    }
+
     /// 某章在这本书的缓存目录里的文件名。
     static func fileName(chapterID: String, link: RemoteBookLink) -> String {
         digest(cacheKey(chapterID: chapterID, link: link)) + ".txt"
@@ -366,6 +403,9 @@ actor RemoteChapterCache {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
+        // 命中即刷新「最后访问时间」，让 7 天 TTL 按最后阅读时间计算。
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()], ofItemAtPath: url.path)
         return text
     }
 

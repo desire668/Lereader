@@ -98,7 +98,7 @@ struct SourceBrowseView: View {
             Text("《\(source.name)》已被停用或删除，已停止加载，不会自动重新启用。")
         }
         .sheet(item: $detailBook) { book in
-            RemoteBookDetailView(book: book, source: source)
+            BookDetailView(source: .discover(book, source))
                 .environmentObject(appSettings)
         }
         .sheet(isPresented: $showCategoryPicker) {

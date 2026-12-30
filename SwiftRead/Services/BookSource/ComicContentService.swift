@@ -33,9 +33,12 @@ struct ComicContentService {
     static let maxContentPages = 8
 
     private let service: BookSourceService
+    private let chapterCache: ComicChapterCache
 
-    init(service: BookSourceService = .shared) {
+    init(service: BookSourceService = .shared,
+         chapterCache: ComicChapterCache = .shared) {
         self.service = service
+        self.chapterCache = chapterCache
     }
 
     // MARK: - 入口
@@ -47,11 +50,36 @@ struct ComicContentService {
     ///   不应该被当成异常冒泡到阅读器的错误页。
     func content(for chapter: RemoteChapter,
                  book: RemoteBook,
-                 source: BookSource) async -> ComicContentResult {
+                 source: BookSource,
+                 forceRefresh: Bool = false) async -> ComicContentResult {
+        let key = Self.cacheKey(chapter: chapter, book: book, source: source)
+        if !forceRefresh, let cached = chapterCache.cachedContent(forKey: key) {
+            return ComicContentResult(content: cached)
+        }
         let started = Date()
         let result = await performContent(for: chapter, book: book, source: source)
+        if let content = result.content, !content.isLocked, !content.imageURLs.isEmpty {
+            chapterCache.store(content, forKey: key)
+        }
         recordHealth(result, source: source, started: started)
         return result
+    }
+
+    /// 只读章节清单缓存（不发网络）。阅读器用它在进入章节前同步判断能否直接出图。
+    func cachedContent(for chapter: RemoteChapter,
+                       book: RemoteBook,
+                       source: BookSource) -> ComicChapterContent? {
+        chapterCache.cachedContent(forKey: Self.cacheKey(chapter: chapter, book: book, source: source))
+    }
+
+    static func cacheKey(chapter: RemoteChapter,
+                         book: RemoteBook,
+                         source: BookSource) -> String {
+        let comicKey = ComicSourceKind.stableComicKey(bookURL: book.bookURL)
+        let chapterKey = ComicSourceKind.stableChapterKey(chapter)
+        return ComicChapterCache.key(sourceURL: source.sourceURL,
+                                     comicKey: comicKey,
+                                     chapterKey: chapterKey)
     }
 
     private func performContent(for chapter: RemoteChapter,

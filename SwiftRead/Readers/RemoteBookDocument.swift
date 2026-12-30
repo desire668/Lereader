@@ -18,6 +18,8 @@ final class RemoteBookDocument: BookDocument {
     private let remoteChapters: [RemoteChapter]
     private let cache: RemoteChapterCache
     private var textPurifier: (@Sendable (String) -> String)?
+    private let readingProtectionOwner = UUID()
+    private var activeReadingChapter: Int?
     /// 已净化的章节纯文本缓存（键=章节索引，与标题开关无关）。
     /// 标题版本在构建 ChapterContent 时才分叉（构建成本低，净化是重活只做一次）。
     private var purifiedTextCache: [Int: String] = [:]
@@ -190,6 +192,21 @@ final class RemoteBookDocument: BookDocument {
         textPurifier = purifier
         // 净化结果随规则变化整体失效，必须从原始缓存重新净化。
         purifiedTextCache.removeAll()
+    }
+
+    // MARK: - 当前阅读章节保护
+
+    func setActiveReadingChapter(_ index: Int) {
+        guard remoteChapters.indices.contains(index) else { return }
+        guard activeReadingChapter != index else { return }
+        activeReadingChapter = index
+        let path = RemoteChapterCache.diskFilePath(chapter: remoteChapters[index], link: link)
+        RemoteChapterReadProtection.shared.set(path: path, owner: readingProtectionOwner)
+    }
+
+    func clearActiveReadingChapter() {
+        activeReadingChapter = nil
+        RemoteChapterReadProtection.shared.clear(owner: readingProtectionOwner)
     }
 
     // MARK: - 章节预缓存

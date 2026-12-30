@@ -135,13 +135,14 @@ enum CacheExpirationPolicy: Sendable, Equatable {
 ///
 /// 值来自任务要求与现有实现的核实结果：
 /// - 章节正文沿用已有的 7 天（`RemoteChapterCache` 默认 TTL），不擅自改动；
-/// - 漫画图片、书源图片此前**没有**任何过期策略，本次新增 30 天；
+/// - 漫画图片保留 7 天，超过 1 GB 时按最后访问时间清理最久未访问的文件；
+/// - 书源图片保留 30 天；
 /// - EPUB / TXT 索引是「打开即重建」的派生物，给它 30 天足够宽松；
 /// - 网络缓存与临时文件交给系统与 HTTP 语义，不设 TTL，只按容量清理。
 enum CachePolicyDefaults {
     static func policy(for kind: CacheKind) -> CacheExpirationPolicy {
         switch kind {
-        case .comicPages: return .daysAfterLastAccess(30)
+        case .comicPages: return .daysAfterLastAccess(7)
         case .remoteChapters: return .daysAfterLastAccess(7)
         case .sourceImages: return .daysAfterLastAccess(30)
         case .epubResources: return .daysAfterLastAccess(30)
@@ -157,7 +158,7 @@ enum CachePolicyDefaults {
     /// 避免用户离线读的书被容量策略删掉。
     static func byteLimit(for kind: CacheKind) -> Int64? {
         switch kind {
-        case .comicPages: return 800 * 1024 * 1024   // 800 MB
+        case .comicPages: return 1024 * 1024 * 1024  // 1 GB
         case .sourceImages: return 200 * 1024 * 1024 // 200 MB
         default: return nil
         }

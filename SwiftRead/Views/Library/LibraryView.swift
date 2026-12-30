@@ -247,7 +247,7 @@ struct LibraryView: View {
     private func gridCell(_ book: Book) -> some View {        let selected = selection.isSelected(book)
         let pressed = pressedBookID == book.id
         return VStack(alignment: .leading, spacing: 7) {
-            BookCoverView(book: book, rendering: .dimensional)
+            BookCoverView(book: book, rendering: .bookshelf)
                 .aspectRatio(2.0 / 3.0, contentMode: .fit)
                 .overlay {
                     if selection.isManaging && selected {
@@ -881,13 +881,7 @@ struct BookDetailSheet: View {
 
     var body: some View {
         if let book = matches.first {
-            Group {
-                if book.isRemote {
-                    RemoteShelfDetailView(book: book)
-                } else {
-                    BookDetailView(book: book)
-                }
-            }
+            BookDetailView(source: .shelf(book))
             .id(book.id)
         } else {
             Color.clear

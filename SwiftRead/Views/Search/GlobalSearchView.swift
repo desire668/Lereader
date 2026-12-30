@@ -116,7 +116,7 @@ struct GlobalSearchView: View {
                     .presentationDragIndicator(.visible)
             }
             .sheet(item: $detail) { target in
-                RemoteBookDetailView(book: target.book, source: target.source)
+                BookDetailView(source: .discover(target.book, target.source))
                     .environmentObject(appSettings)
             }
             .task {

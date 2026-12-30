@@ -115,9 +115,11 @@ final class CacheService: ObservableObject {
         // 2) 磁盘清理放后台。
         let scanner = self.scanner
         let limit = onlyExpired ? nil : CachePolicyDefaults.byteLimit(for: kind)
+        let protected: Set<String> = onlyExpired ? protectedPaths(for: kind) : []
         let report = await Task.detached(priority: .utility) {
             scanner.clean(kind: kind,
                           onlyExpired: onlyExpired,
+                          protectedPaths: protected,
                           byteLimit: limit)
         }.value
 
@@ -179,8 +181,12 @@ final class CacheService: ObservableObject {
             // 1) 删过期文件；
             // 2) 超过容量上限时按 LRU 淘汰（只对配了上限的分类）。
             let limit = CachePolicyDefaults.byteLimit(for: kind)
+            let protected = protectedPaths(for: kind)
             let report = await Task.detached(priority: .utility) {
-                scanner.clean(kind: kind, onlyExpired: true, byteLimit: limit)
+                scanner.clean(kind: kind,
+                              onlyExpired: true,
+                              protectedPaths: protected,
+                              byteLimit: limit)
             }.value
             if report.filesDeleted > 0 {
                 await clearMemoryCache(for: kind)
@@ -243,6 +249,16 @@ final class CacheService: ObservableObject {
 
     // MARK: - 内部
 
+    /// 自动清理时需要跳过的文件：小说正文只保护当前阅读的那一章。
+    private func protectedPaths(for kind: CacheKind) -> Set<String> {
+        switch kind {
+        case .remoteChapters:
+            return RemoteChapterReadProtection.shared.protectedPaths()
+        default:
+            return []
+        }
+    }
+
     /// 清理前的准备工作：停止相关下载与预取，避免边删边下。
     private func prepareForCleanup(_ kind: CacheKind) async {
         switch kind {
@@ -265,6 +281,7 @@ final class CacheService: ObservableObject {
         switch kind {
         case .comicPages:
             ComicImageMemoryCache.shared.removeAll()
+            ComicChapterCache.shared.removeAllMemory()
         case .sourceImages:
             BookSourceImageLoader.shared.clearMemory()
             CoverImageCache.clear()

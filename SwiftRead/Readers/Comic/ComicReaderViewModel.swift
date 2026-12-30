@@ -122,7 +122,9 @@ final class ComicReaderViewModel: ObservableObject {
         let chapterKey = chapters.indices.contains(currentChapter)
             ? ComicSourceKind.stableChapterKey(chapters[currentChapter])
             : ""
-        return "\(link.sourceURL)|\(comicKey)|\(chapterKey)"
+        return ComicChapterCache.key(sourceURL: link.sourceURL,
+                                     comicKey: comicKey,
+                                     chapterKey: chapterKey)
     }
 
     var chapterTitle: String {
@@ -217,7 +219,9 @@ final class ComicReaderViewModel: ObservableObject {
         let chapterKey = chapters.indices.contains(index)
             ? ComicSourceKind.stableChapterKey(chapters[index])
             : ""
-        return "\(link.sourceURL)|\(comicKey)|\(chapterKey)"
+        return ComicChapterCache.key(sourceURL: link.sourceURL,
+                                     comicKey: comicKey,
+                                     chapterKey: chapterKey)
     }
 
     /// 停止预取（关书 / 切章 / 进后台时调用）。
@@ -325,39 +329,46 @@ final class ComicReaderViewModel: ObservableObject {
     // MARK: - 章节
 
     /// 加载指定章节的图片。
-    func loadChapter(at index: Int, restoreImageIndex: Int = 0) async {
+    ///
+    /// 章节清单命中缓存时同步套用，不进入「正在加载本章图片」状态；
+    /// 图片本身再由各页从磁盘缓存直接读取。
+    func loadChapter(at index: Int,
+                     restoreImageIndex: Int = 0,
+                     forceRefreshContent: Bool = false) async {
         guard chapters.indices.contains(index) else { return }
         let previousChapter = currentChapter
         currentChapter = index
-        isLoadingChapter = true
         errorMessage = nil
         lockedNotice = nil
         isLocked = false
         previewUnlocked = false
-        imageURLs = []
-        imageHeaders = [:]
-        currentImage = 0
         scrollRatio = 0
 
         let chapter = chapters[index]
-        let result = await contentService.content(for: chapter, book: link.remoteBook, source: source)
+        if !forceRefreshContent,
+           let cached = contentService.cachedContent(for: chapter,
+                                                     book: link.remoteBook,
+                                                     source: source) {
+            isLoadingChapter = false
+            apply(content: cached, restoreImageIndex: restoreImageIndex)
+            return
+        }
+
+        isLoadingChapter = true
+        imageURLs = []
+        imageHeaders = [:]
+        currentImage = 0
+
+        let result = await contentService.content(for: chapter,
+                                                  book: link.remoteBook,
+                                                  source: source,
+                                                  forceRefresh: forceRefreshContent)
         // 快速切章时旧结果可能后到：章节已变则丢弃。
         guard currentChapter == index else { return }
         isLoadingChapter = false
 
         if let content = result.content {
-            imageURLs = content.imageURLs
-            imageHeaders = content.imageHeaders ?? [:]
-            isLocked = content.isLocked
-            if content.isLocked {
-                lockedNotice = content.lockedNotice ?? ComicContentService.defaultLockedNotice
-            }
-            currentImage = min(max(restoreImageIndex, 0), max(content.imageURLs.count - 1, 0))
-            saveProgress(immediate: true)
-            // 图片地址拿到就预取：本章前几张 + 下一话前几张。
-            // 切章要重置节流窗口，否则新章会因为「上次已覆盖」而跳过预取。
-            prefetchCoveredUntil = 0
-            startPrefetch(force: true)
+            apply(content: content, restoreImageIndex: restoreImageIndex)
             return
         }
 
@@ -374,6 +385,30 @@ final class ComicReaderViewModel: ObservableObject {
             if previousChapter != index { currentChapter = index }
             return
         }
+    }
+
+    private func apply(content: ComicChapterContent, restoreImageIndex: Int) {
+        imageURLs = content.imageURLs
+        imageHeaders = content.imageHeaders ?? [:]
+        isLocked = content.isLocked
+        lockedNotice = content.isLocked
+            ? (content.lockedNotice ?? ComicContentService.defaultLockedNotice)
+            : nil
+        currentImage = min(max(restoreImageIndex, 0), max(content.imageURLs.count - 1, 0))
+        prewarmCurrentImage()
+        saveProgress(immediate: true)
+        // 图片地址拿到就预取：本章前几张 + 下一话前几张。
+        // 切章要重置节流窗口，否则新章会因为「上次已覆盖」而跳过预取。
+        prefetchCoveredUntil = 0
+        startPrefetch(force: true)
+    }
+
+    /// 把当前这张图从磁盘读入内存，让 `ComicPageView` 首帧直接命中内存缓存。
+    private func prewarmCurrentImage() {
+        guard imageURLs.indices.contains(currentImage) else { return }
+        _ = ComicImageLoader.shared.diskCachedImage(for: imageURLs[currentImage],
+                                                    chapterKey: chapterCacheKey,
+                                                    imageDecodeRule: imageDecodeRule)
     }
 
     /// 重试当前章（网络类失败才值得重试）。
@@ -416,7 +451,9 @@ final class ComicReaderViewModel: ObservableObject {
         let key = chapterCacheKey
         await ComicImageLoader.shared.cancelAll(chapterKey: key)
         ComicImageMemoryCache.shared.removeChapter(chapterKey: key)
-        await loadChapter(at: currentChapter, restoreImageIndex: currentImage)
+        await loadChapter(at: currentChapter,
+                          restoreImageIndex: currentImage,
+                          forceRefreshContent: true)
     }
 
     /// 刷新目录：重新读站点详情，成功校验后直接替换目录，不要求用户确认差异。

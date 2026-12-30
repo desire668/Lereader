@@ -5,8 +5,15 @@ import SwiftUI
 ///
 /// 本地书与远程书共用这一份布局，差异数据由调用方传入；
 /// 类型选择控件只由远程书提供，本地书没有对应的既有控件。
+enum BookDetailHeaderCover {
+    case book(Book)
+    case remote(urlString: String, sourceID: UUID?, referer: String?)
+}
+
 struct BookDetailHeader<TypeControl: View>: View {
-    let book: Book
+    let cover: BookDetailHeaderCover
+    let title: String
+    let author: String
     let statusText: String
     var formatText: String?
     let summary: String?
@@ -22,16 +29,16 @@ struct BookDetailHeader<TypeControl: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 14) {
-                cover
+                coverView
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(book.title)
+                    Text(title)
                         .font(.system(size: 20, weight: .semibold))
                         .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
 
                     HStack(spacing: 6) {
-                        Text(book.displayAuthor)
+                        Text(author)
                             .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -65,7 +72,7 @@ struct BookDetailHeader<TypeControl: View>: View {
     }
 
     @ViewBuilder
-    private var cover: some View {
+    private var coverView: some View {
         if let onCoverTap {
             Button(action: onCoverTap) {
                 coverContent
@@ -78,20 +85,29 @@ struct BookDetailHeader<TypeControl: View>: View {
     }
 
     /// 原始封面按比例完整展示；没有封面时复用书架默认占位图。
+    @ViewBuilder
     private var coverContent: some View {
-        Group {
-            if let image = CoverImageCache.image(for: book) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-            } else {
-                BookCoverView(book: book)
-                    .frame(width: coverWidth, height: coverWidth * 1.45)
+        switch cover {
+        case .book(let book):
+            Group {
+                if let image = CoverImageCache.image(for: book) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                } else {
+                    BookCoverView(book: book)
+                        .frame(width: coverWidth, height: coverWidth * 1.45)
+                }
             }
+            .frame(width: coverWidth)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
+        case .remote(let urlString, let sourceID, let referer):
+            RemoteCoverView(urlString: urlString, sourceID: sourceID, referer: referer)
+                .frame(width: coverWidth, height: coverWidth * 1.45)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
         }
-        .frame(width: coverWidth)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
     }
 
     private var summaryBlock: some View {

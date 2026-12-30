@@ -41,6 +41,10 @@ protocol BookDocument: AnyObject {
     /// 批量查询章节正文缓存状态（目录灰显用）。索引 -> 是否已缓存。
     /// 实现方保证只做内存/文件属性读取，不做网络请求；本地书全部返回 true。
     func chapterCacheStates(for indexes: [Int]) async -> [Int: Bool]
+    /// 标记当前正在阅读的章节，供缓存自动清理跳过该章。
+    func setActiveReadingChapter(_ index: Int)
+    /// 退出阅读器时注销当前章节保护。
+    func clearActiveReadingChapter()
 }
 
 extension BookDocument {
@@ -61,4 +65,6 @@ extension BookDocument {
     func chapterCacheStates(for indexes: [Int]) async -> [Int: Bool] {
         Dictionary(uniqueKeysWithValues: indexes.map { ($0, true) })
     }
+    func setActiveReadingChapter(_ index: Int) {}
+    func clearActiveReadingChapter() {}
 }

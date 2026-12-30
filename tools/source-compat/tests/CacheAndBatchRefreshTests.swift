@@ -230,19 +230,84 @@ extension UnitTests {
             try? FileManager.default.removeItem(at: box.root)
         }
 
+        // ---- 测试 I：漫画章节清单缓存 ----
+        print("\n—— 测试 I：漫画章节清单缓存 ——")
+        do {
+            let box = cacheSandbox("I")
+            let key = ComicChapterCache.key(sourceURL: "https://comic.example",
+                                            comicKey: "b1",
+                                            chapterKey: "c1")
+            let content = ComicChapterContent(sourceId: "https://comic.example",
+                                              comicId: "b1",
+                                              chapterId: "c1",
+                                              chapterName: "第一话",
+                                              imageURLs: ["https://img.example/1.jpg"])
+            let cache = ComicChapterCache(root: box.caches.appendingPathComponent("ComicPages"),
+                                          ttl: 7 * 24 * 3600)
+            cache.store(content, forKey: key)
+            let reopened = ComicChapterCache(root: box.caches.appendingPathComponent("ComicPages"),
+                                             ttl: 7 * 24 * 3600)
+            check("重启后章节清单仍命中",
+                  "\(reopened.cachedContent(forKey: key)?.imageURLs.count ?? 0)", "1")
+
+            let file = ComicCacheLayout.chapterManifestURL(
+                root: box.caches.appendingPathComponent("ComicPages"),
+                chapterKey: key)
+            let old = Date().addingTimeInterval(-8 * 24 * 3600)
+            try? FileManager.default.setAttributes([.modificationDate: old],
+                                                   ofItemAtPath: file.path)
+            let expiredReader = ComicChapterCache(root: box.caches.appendingPathComponent("ComicPages"),
+                                                  ttl: 7 * 24 * 3600)
+            check("超过 7 天章节清单过期",
+                  "\(expiredReader.cachedContent(forKey: key) == nil)", "true")
+            check("过期清单文件已删除",
+                  "\(FileManager.default.fileExists(atPath: file.path))", "false")
+
+            let locked = ComicChapterContent(sourceId: "https://comic.example",
+                                             comicId: "b1",
+                                             chapterId: "c2",
+                                             chapterName: "第二话",
+                                             imageURLs: ["https://img.example/2.jpg"],
+                                             isLocked: true,
+                                             lockedNotice: "需登录")
+            let lockedKey = ComicChapterCache.key(sourceURL: "https://comic.example",
+                                                  comicKey: "b1",
+                                                  chapterKey: "c2")
+            reopened.store(locked, forKey: lockedKey)
+            check("受限章节不写入清单缓存",
+                  "\(reopened.cachedContent(forKey: lockedKey) == nil)", "true")
+            try? FileManager.default.removeItem(at: box.root)
+        }
+
+        // ---- 测试 J：当前阅读章节保护登记 ----
+        print("\n—— 测试 J：当前阅读章节保护登记 ——")
+        do {
+            let owner = UUID()
+            let path = FileManager.default.temporaryDirectory
+                .appendingPathComponent("reading-chapter-\(UUID().uuidString).txt").path
+            let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+            RemoteChapterReadProtection.shared.set(path: path, owner: owner)
+            check("登记当前阅读章节",
+                  "\(RemoteChapterReadProtection.shared.protectedPaths().contains(normalized))", "true")
+            RemoteChapterReadProtection.shared.clear(owner: owner)
+            check("关闭阅读后注销保护",
+                  "\(RemoteChapterReadProtection.shared.protectedPaths().contains(normalized))", "false")
+        }
+
         // ---- 分类与策略完整性 ----
         print("\n—— 缓存分类与策略 ——")
         check("每个分类都有默认策略",
               "\(CacheKind.allCases.allSatisfy { _ in true })", "true")
-        check("漫画图片有 30 天 TTL",
-              "\(CachePolicyDefaults.policy(for: .comicPages).timeToLive ?? 0)", "2592000.0")
+        check("漫画图片有 7 天 TTL",
+              "\(CachePolicyDefaults.policy(for: .comicPages).timeToLive ?? 0)", "604800.0")
         check("章节正文保持 7 天 TTL",
               "\(CachePolicyDefaults.policy(for: .remoteChapters).timeToLive ?? 0)", "604800.0")
         check("书源图片有 30 天 TTL",
               "\(CachePolicyDefaults.policy(for: .sourceImages).timeToLive ?? 0)", "2592000.0")
         check("URL 缓存不设 TTL",
               "\(CachePolicyDefaults.policy(for: .urlCache).timeToLive == nil)", "true")
-        check("漫画有容量上限", "\(CachePolicyDefaults.byteLimit(for: .comicPages) != nil)", "true")
+        check("漫画容量上限为 1 GB",
+              "\(CachePolicyDefaults.byteLimit(for: .comicPages) ?? 0)", "1073741824")
         check("章节无容量上限（离线阅读保护）",
               "\(CachePolicyDefaults.byteLimit(for: .remoteChapters) == nil)", "true")
         check("所有分类都可再生成",

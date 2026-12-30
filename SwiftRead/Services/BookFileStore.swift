@@ -65,9 +65,8 @@ enum BookFileStore {
             RemoteChapterCacheDisk.remove(link: link)
             // 漫画图片缓存按「书源 + 漫画 ID」分目录，删书时一并清掉，
             // 否则长漫画的几十上百张图会长期占着磁盘。
-            if let comicID = ComicSourceKind.comicID(fromBookURL: link.bookURL) {
-                ComicImageLoader.shared.removeDiskCache(sourceURL: link.sourceURL, comicID: comicID)
-            }
+            let comicID = ComicSourceKind.stableComicKey(bookURL: link.bookURL)
+            ComicImageLoader.shared.removeDiskCache(sourceURL: link.sourceURL, comicID: comicID)
         }
     }
 

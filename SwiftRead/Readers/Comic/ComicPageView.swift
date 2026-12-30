@@ -306,6 +306,31 @@ struct ComicPageView: View {
     // 缩放状态：不持久化、不记忆；放大后保持，直到页面失活或缩回 1 倍。
     @State private var zoom = ComicZoomState.identity
 
+    init(url: String,
+         chapterKey: String,
+         sourceID: UUID?,
+         referer: String?,
+         headers: [String: String]? = nil,
+         imageDecodeRule: String = "",
+         displayWidth: CGFloat,
+         fitHeight: CGFloat? = nil,
+         isActive: Bool = true) {
+        self.url = url
+        self.chapterKey = chapterKey
+        self.sourceID = sourceID
+        self.referer = referer
+        self.headers = headers
+        self.imageDecodeRule = imageDecodeRule
+        self.displayWidth = displayWidth
+        self.fitHeight = fitHeight
+        self.isActive = isActive
+        // 阅读器在进入章节时已把当前图读入内存；这里同步取一次，
+        // 让首帧直接显示图片，而不是先渲染占位再由 .task 替换。
+        if let cached = ComicImageLoader.shared.cachedImage(for: url, chapterKey: chapterKey) {
+            _image = State(initialValue: cached)
+        }
+    }
+
     var body: some View {
         ZStack {
             Color.black

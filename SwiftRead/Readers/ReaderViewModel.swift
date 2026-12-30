@@ -67,7 +67,12 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var previousSnapshot: PageSnapshot?
     @Published private(set) var chapterPageCount = 0
     @Published private(set) var progress: Double = 0
-    @Published var currentChapter = 0
+    @Published var currentChapter = 0 {
+        didSet {
+            guard oldValue != currentChapter else { return }
+            document?.setActiveReadingChapter(currentChapter)
+        }
+    }
     @Published var currentPage = 0
     @Published var showChrome = false
     @Published var searchHighlight: NSRange?
@@ -273,6 +278,7 @@ final class ReaderViewModel: ObservableObject {
                     preserveStoredChapterKey = book.isRemote && !book.remoteChapterKey.isEmpty
                 }
             }
+            document.setActiveReadingChapter(currentChapter)
             if book.isRemote, context != nil, book.remoteChapterCount != chapters.count {
                 book.remoteChapterCount = chapters.count
                 try? context?.save()
@@ -316,6 +322,7 @@ final class ReaderViewModel: ObservableObject {
         chapterTasks.removeAll()
 
         layoutGeneration &+= 1
+        document?.clearActiveReadingChapter()
         document = nil
         contents.removeAll()
         styledContents.removeAll()
@@ -358,6 +365,7 @@ final class ReaderViewModel: ObservableObject {
             } else {
                 pendingAnchor = nil
             }
+            document.setActiveReadingChapter(currentChapter)
             loadAnnotations()
             isLoading = false
             await relayout(anchor: pendingAnchor, chapter: currentChapter)
@@ -371,6 +379,7 @@ final class ReaderViewModel: ObservableObject {
     func close() {
         neighborTask?.cancel()
         cancelChapterPreload()
+        document?.clearActiveReadingChapter()
         saveTask?.cancel()
         settingsCancellable?.cancel()
         for task in chapterTasks.values { task.cancel() }

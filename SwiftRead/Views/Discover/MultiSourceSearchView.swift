@@ -87,7 +87,7 @@ struct MultiSourceSearchView: View {
                 }
             }
             .sheet(item: $detail) { target in
-                RemoteBookDetailView(book: target.book, source: target.source)
+                BookDetailView(source: .discover(target.book, target.source))
                     .environmentObject(appSettings)
             }
             .onChange(of: store.sources) { _, _ in

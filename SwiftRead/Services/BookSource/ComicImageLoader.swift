@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import CryptoKit
 
 /// 漫画图片的内存缓存。
 ///
@@ -102,8 +101,7 @@ actor ComicImageLoader {
     private var prefetchGeneration = 0
 
     init(directory: URL? = nil) {
-        let caches = FileManager.default.cachesDirectory
-        self.directory = directory ?? caches.appendingPathComponent("ComicPages", isDirectory: true)
+        self.directory = directory ?? ComicCacheLayout.root()
         try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
     }
 
@@ -196,14 +194,16 @@ actor ComicImageLoader {
     /// 清空某本书的磁盘缓存（删书 / 清缓存用）。
     nonisolated func removeDiskCache(sourceURL: String, comicID: String) {
         let folder = directory
-            .appendingPathComponent(Self.digest("\(sourceURL)|\(comicID)"), isDirectory: true)
+            .appendingPathComponent(ComicCacheLayout.digest("\(sourceURL)|\(comicID)"), isDirectory: true)
         try? FileManager.default.removeItem(at: folder)
+        ComicChapterCache.shared.removeMemory(sourceURL: sourceURL, comicID: comicID)
     }
 
     func clearMemory() { memory.removeAll() }
 
     nonisolated func clearAll() {
         memory.removeAll()
+        ComicChapterCache.shared.removeAllMemory()
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -407,18 +407,16 @@ actor ComicImageLoader {
 
     private nonisolated func bookFolder(chapterKey: String) -> URL {
         // chapterKey 形如 `sourceURL|comicID|chapterID`，按前两段分书目录，便于整本清理。
-        let parts = chapterKey.components(separatedBy: "|")
-        let bookKey = parts.prefix(2).joined(separator: "|")
-        return directory.appendingPathComponent(Self.digest(bookKey), isDirectory: true)
+        ComicCacheLayout.bookFolder(root: directory, chapterKey: chapterKey)
     }
 
     /// 磁盘键带上 imageDecode 规则指纹：规则新增 / 变化后不会命中旧的未还原缓存。
     private nonisolated func diskURL(chapterKey: String, url: String,
                                      imageDecodeRule: String) -> URL {
         let rule = imageDecodeRule.trimmingCharacters(in: .whitespacesAndNewlines)
-        let signature = rule.isEmpty ? "" : "|decode:" + String(Self.digest(rule).prefix(16))
+        let signature = rule.isEmpty ? "" : "|decode:" + String(ComicCacheLayout.digest(rule).prefix(16))
         return bookFolder(chapterKey: chapterKey)
-            .appendingPathComponent(Self.digest(Self.memoryKey(chapterKey: chapterKey, url: url) + signature))
+            .appendingPathComponent(ComicCacheLayout.digest(Self.memoryKey(chapterKey: chapterKey, url: url) + signature))
     }
 
     private nonisolated func readDisk(chapterKey: String, url: String,
@@ -441,10 +439,6 @@ actor ComicImageLoader {
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
         try? data.write(to: file, options: .atomic)
-    }
-
-    private nonisolated static func digest(_ text: String) -> String {
-        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - 缓存命中统计（仅调试）
@@ -584,11 +578,5 @@ private final class ComicImageSlotWaiter: @unchecked Sendable {
         self.continuation = nil
         lock.unlock()
         continuation?.resume(throwing: error)
-    }
-}
-
-private extension FileManager {
-    var cachesDirectory: URL {
-        urls(for: .cachesDirectory, in: .userDomainMask)[0]
     }
 }
