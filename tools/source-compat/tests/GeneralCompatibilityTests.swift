@@ -1322,5 +1322,96 @@ extension UnitTests {
               LegadoRuleEngine.value("@text", in: m23RegexDoc.select("select option"),
                                      context: m23RegexCtx),
               "咬合\n咬合(2)")
+
+        print("M23 JSON 列表、变量与多规则")
+        let m23ListJSON = #"{"data":{"list":[{"id":1,"title":"甲"},{"id":2,"title":"乙"}]}}"#
+        let m23ListDoc = HTMLDocument.parse(m23ListJSON)
+        let m23ListValues = LegadoRuleEngine.values("$.data.list.*", in: m23ListDoc,
+                                                    context: m23Ctx, text: m23ListJSON)
+        check("M23 JSONPath .* 通配", "\(m23ListValues.count)", "2")
+        check("M23 @JSon 前缀不区分大小写",
+              BookSourceService.normalizedJSONPath("@JSon:$.data.*"),
+              "$.data.*")
+
+        let m23JSONChapterBase = URL(string: "https://m23.example/")!
+        let m23JSONPutSource = m23Source("JSON 变量源", url: "https://m23-json-put.example")
+        let m23JSONPutCtx = LegadoRuleContext(
+            source: m23JSONPutSource,
+            baseURL: URL(string: m23JSONPutSource.sourceURL),
+            book: ["bookUrl": "https://m23-json-put.example/book/42"])
+        let m23JSONPutChapter = BookSourceService.shared.makeChapter(
+            fromJSON: ["title": "妖神记", "comic_id": "42"],
+            nameRule: "$.title@put:{bid:$.comic_id}",
+            urlRule: "https://m23-json-put.example/ch?comic_id=@get:{bid}",
+            context: m23JSONPutCtx,
+            base: m23JSONChapterBase)
+        check("M23 JSON 字段 @put 主规则", m23JSONPutChapter?.name ?? "", "妖神记")
+        check("M23 JSON 字段 @put 写入书籍变量",
+              BookSourceVariableStore.shared.bookVariable(
+                "bid", for: m23JSONPutSource.sourceURL,
+                bookKey: "https://m23-json-put.example/book/42") ?? "",
+              "42")
+        check("M23 内联 @get 展开",
+              m23JSONPutChapter?.url ?? "",
+              "https://m23-json-put.example/ch?comic_id=42")
+
+        let m23JSONFallback = BookSourceService.shared.makeChapter(
+            fromJSON: ["attributes": ["intro": "备用"]],
+            nameRule: "$.attributes.title||$.attributes.intro",
+            urlRule: "https://m23.example/ch/1",
+            context: m23Ctx,
+            base: m23JSONChapterBase)
+        check("M23 JSON 字段 || 回退", m23JSONFallback?.name ?? "", "备用")
+        let m23JSONMerge = BookSourceService.shared.makeChapter(
+            fromJSON: ["attributes": ["title": "甲", "intro": "乙"]],
+            nameRule: "$.attributes.title&&$.attributes.intro",
+            urlRule: "https://m23.example/ch/2",
+            context: m23Ctx,
+            base: m23JSONChapterBase)
+        check("M23 JSON 字段 && 合并", m23JSONMerge?.name ?? "", "甲\n乙")
+        let m23JSONCase = BookSourceService.shared.makeChapter(
+            fromJSON: ["attributes": ["title": "新人漫画"]],
+            nameRule: "@JSon:$.attributes.title",
+            urlRule: "https://m23.example/ch/3",
+            context: m23Ctx,
+            base: m23JSONChapterBase)
+        check("M23 JSON 字段 @JSon 取值", m23JSONCase?.name ?? "", "新人漫画")
+
+        let m23PerBookPayload = #"{"data":{"list":[{"comic_id":"11","title":"甲"},{"comic_id":"22","title":"乙"}]}}"#
+        let m23PerBookURL = "data:application/json;base64,"
+            + Data(m23PerBookPayload.utf8).base64EncodedString()
+        let m23PerBookSourceURL = "https://m23-perbook-\(UUID().uuidString).example"
+        let m23PerBookRaw: [String: Any] = [
+            "bookSourceName": "列表变量隔离",
+            "bookSourceUrl": m23PerBookSourceURL,
+            "bookSourceType": 2,
+            "enabled": true,
+            "ruleExplore": [
+                "bookList": "$.data.list.*",
+                "name": "@js:java.put('comic_id', result.comic_id); result.title",
+                "bookUrl": "\(m23PerBookSourceURL)/book/{{$.comic_id}}"
+            ]
+        ]
+        let m23PerBookSource = BookSource(
+            id: UUID(), name: "列表变量隔离", group: "",
+            sourceURL: m23PerBookSourceURL, type: 2, enabled: true,
+            enabledExplore: true, exploreURL: "", searchURL: "",
+            header: "", comment: "", weight: 0, lastUpdateTime: 0,
+            importedAt: Date(), collectionName: nil,
+            rawJSON: try! JSONSerialization.data(withJSONObject: m23PerBookRaw))
+        let m23PerBookBooks = (try? await BookSourceService.shared.books(
+            in: BookSourceCategory(name: "全部", url: m23PerBookURL),
+            source: m23PerBookSource, page: 1, forceRefresh: true)) ?? []
+        check("M23 列表 JSON 通配建书", "\(m23PerBookBooks.count)", "2")
+        check("M23 列表项 @put 写入第一本书",
+              BookSourceVariableStore.shared.bookVariable(
+                "comic_id", for: m23PerBookSourceURL,
+                bookKey: "\(m23PerBookSourceURL)/book/11") ?? "",
+              "11")
+        check("M23 列表项 @put 写入第二本书",
+              BookSourceVariableStore.shared.bookVariable(
+                "comic_id", for: m23PerBookSourceURL,
+                bookKey: "\(m23PerBookSourceURL)/book/22") ?? "",
+              "22")
     }
 }

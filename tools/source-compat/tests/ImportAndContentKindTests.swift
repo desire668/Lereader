@@ -434,6 +434,38 @@ extension UnitTests {
         check("下一话关闭取 0",
               "\(ComicPrefetchWindow.nextChapter(total: 80, count: 0))", "0")
 
+        // 自动续章判定
+        check("章尾可自动续章",
+              "\(ComicChapterAdvancePolicy.canAutoAdvance(from: 0, currentChapter: 0, currentImage: 9, imageCount: 10, hasNextChapter: true, isAutoAdvancing: false))",
+              "true")
+        check("未到章尾不能自动续章",
+              "\(ComicChapterAdvancePolicy.canAutoAdvance(from: 0, currentChapter: 0, currentImage: 3, imageCount: 10, hasNextChapter: true, isAutoAdvancing: false))",
+              "false")
+        check("旧章节回调不能自动续章",
+              "\(ComicChapterAdvancePolicy.canAutoAdvance(from: 0, currentChapter: 1, currentImage: 9, imageCount: 10, hasNextChapter: true, isAutoAdvancing: false))",
+              "false")
+        check("续章进行中不能重复续章",
+              "\(ComicChapterAdvancePolicy.canAutoAdvance(from: 0, currentChapter: 0, currentImage: 9, imageCount: 10, hasNextChapter: true, isAutoAdvancing: true))",
+              "false")
+        check("最后一话不能自动续章",
+              "\(ComicChapterAdvancePolicy.canAutoAdvance(from: 0, currentChapter: 0, currentImage: 9, imageCount: 10, hasNextChapter: false, isAutoAdvancing: false))",
+              "false")
+        check("空章节不能自动续章",
+              "\(ComicChapterAdvancePolicy.canAutoAdvance(from: 0, currentChapter: 0, currentImage: 0, imageCount: 0, hasNextChapter: true, isAutoAdvancing: false))",
+              "false")
+        check("章首可自动回上一话",
+              "\(ComicChapterAdvancePolicy.canAutoAdvanceBackward(from: 1, currentChapter: 1, imageCount: 10, hasPreviousChapter: true, isAutoAdvancing: false))",
+              "true")
+        check("旧章节回调不能自动回上一话",
+              "\(ComicChapterAdvancePolicy.canAutoAdvanceBackward(from: 0, currentChapter: 1, imageCount: 10, hasPreviousChapter: true, isAutoAdvancing: false))",
+              "false")
+        check("续章进行中不能回上一话",
+              "\(ComicChapterAdvancePolicy.canAutoAdvanceBackward(from: 1, currentChapter: 1, imageCount: 10, hasPreviousChapter: true, isAutoAdvancing: true))",
+              "false")
+        check("第一话不能回上一话",
+              "\(ComicChapterAdvancePolicy.canAutoAdvanceBackward(from: 0, currentChapter: 0, imageCount: 10, hasPreviousChapter: false, isAutoAdvancing: false))",
+              "false")
+
         print("\n—— M19 内容类型识别 ——")
 
         let comicList: [String: String] = [

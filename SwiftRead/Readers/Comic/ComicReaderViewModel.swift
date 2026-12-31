@@ -143,6 +143,9 @@ final class ComicReaderViewModel: ObservableObject {
 
     /// 预缓存任务：切章时取消，避免旧章节继续占带宽。
     private var prefetchTask: Task<Void, Never>?
+    /// 已经发起过预取的章节缓存键，切章时按 key 取消旧章节预取，
+    /// 避免用全局取消误伤新章节或下一话。
+    private var prefetchedChapterKeys: Set<String> = []
     /// 上次预取覆盖到的图片下标上界。
     ///
     /// 用来做节流：每翻一张就重启预取会把任务反复取消又重建，
@@ -160,19 +163,27 @@ final class ComicReaderViewModel: ObservableObject {
     func startPrefetch(force: Bool = false) {
         let count = ReaderPerformanceStore.shared.settings.comicPrefetchCount
         guard count > 0, !isLocked, !imageURLs.isEmpty else {
+            prefetchedChapterKeys.removeAll()
             ComicImageLoader.shared.cancelPrefetch()
             return
         }
         // 节流：当前页还没走出上次的预取窗口就不重算。
         if !force, currentImage < prefetchCoveredUntil { return }
 
-        // 取消上一批：切章或翻页后旧的那批已经没意义。
-        prefetchTask?.cancel()
-        ComicImageLoader.shared.cancelPrefetch()
-        let prefetchNext = ReaderPerformanceStore.shared.settings.comicPrefetchNextChapter
         let key = chapterCacheKey
         let sourceID = link.sourceID
         let referer = link.bookURL.isEmpty ? link.sourceURL : link.bookURL
+
+        // 翻页只更新本章的预取窗口，不能取消下一话预取；
+        // 切章（force）才取消旧的下一话任务与旧章节预取。
+        if force {
+            prefetchTask?.cancel()
+            for oldKey in prefetchedChapterKeys where oldKey != key {
+                ComicImageLoader.shared.cancelPrefetch(chapterKey: oldKey)
+            }
+            prefetchedChapterKeys = [key]
+        }
+        prefetchedChapterKeys.insert(key)
 
         // 本章：当前页之后的几张（往前翻过的不用预取，已经缓存了）。
         let window = ComicPrefetchWindow.sameChapter(currentImage: currentImage,
@@ -188,7 +199,9 @@ final class ComicReaderViewModel: ObservableObject {
                                          extraHeaders: imageHeaders,
                                          imageDecodeRule: imageDecodeRule)
 
-        guard prefetchNext, hasNextChapter else { return }
+        guard force,
+              ReaderPerformanceStore.shared.settings.comicPrefetchNextChapter,
+              hasNextChapter else { return }
         let nextIndex = currentChapter + 1
         let nextChapter = chapters[nextIndex]
         let nextKey = nextChapterCacheKey(at: nextIndex)
@@ -204,6 +217,7 @@ final class ComicReaderViewModel: ObservableObject {
             let take = ComicPrefetchWindow.nextChapter(total: content.imageURLs.count, count: count)
             guard take > 0 else { return }
             let head = Array(content.imageURLs.prefix(take))
+            self.prefetchedChapterKeys.insert(nextKey)
             ComicImageLoader.shared.prefetch(urls: head,
                                              chapterKey: nextKey,
                                              sourceID: sourceID,
@@ -228,6 +242,7 @@ final class ComicReaderViewModel: ObservableObject {
     func stopPrefetch() {
         prefetchTask?.cancel()
         prefetchTask = nil
+        prefetchedChapterKeys.removeAll()
         ComicImageLoader.shared.cancelPrefetch()
     }
 
@@ -395,6 +410,11 @@ final class ComicReaderViewModel: ObservableObject {
             ? (content.lockedNotice ?? ComicContentService.defaultLockedNotice)
             : nil
         currentImage = min(max(restoreImageIndex, 0), max(content.imageURLs.count - 1, 0))
+        if mode == .vertical, content.imageURLs.count > 1 {
+            scrollRatio = Double(currentImage) / Double(content.imageURLs.count - 1)
+        } else {
+            scrollRatio = 0
+        }
         prewarmCurrentImage()
         saveProgress(immediate: true)
         // 图片地址拿到就预取：本章前几张 + 下一话前几张。
@@ -418,7 +438,8 @@ final class ComicReaderViewModel: ObservableObject {
 
     func goToPreviousChapter() async {
         guard hasPreviousChapter else { return }
-        await loadChapter(at: currentChapter - 1, restoreImageIndex: 0)
+        // 回到上一话时停在最后一张，继续向上滚动/翻页就能自然接上。
+        await loadChapter(at: currentChapter - 1, restoreImageIndex: Int.max)
     }
 
     func goToNextChapter() async {
@@ -537,9 +558,6 @@ final class ComicReaderViewModel: ObservableObject {
         if target < 0 {
             guard hasPreviousChapter else { return }
             await goToPreviousChapter()
-            // 跨到上一章时停在最后一张。
-            currentImage = max(imageURLs.count - 1, 0)
-            saveProgress(immediate: true)
             return
         }
         if target >= imageURLs.count {
@@ -552,7 +570,8 @@ final class ComicReaderViewModel: ObservableObject {
     }
 
     /// 纵向模式：视图把当前可见图片序号与滚动比例回传。
-    func updateVerticalProgress(imageIndex: Int, ratio: Double) {
+    func updateVerticalProgress(chapter: Int, imageIndex: Int, ratio: Double) {
+        guard chapter == currentChapter, !imageURLs.isEmpty else { return }
         let clamped = min(max(imageIndex, 0), max(imageURLs.count - 1, 0))
         let changedImage = clamped != currentImage
         currentImage = clamped
@@ -568,6 +587,9 @@ final class ComicReaderViewModel: ObservableObject {
     func jumpToImage(_ index: Int) {
         guard imageURLs.indices.contains(index) else { return }
         currentImage = index
+        if mode == .vertical, imageURLs.count > 1 {
+            scrollRatio = Double(index) / Double(imageURLs.count - 1)
+        }
         saveProgress(immediate: true)
     }
 
@@ -576,11 +598,32 @@ final class ComicReaderViewModel: ObservableObject {
     /// 条漫是连续往下读的，滚到底再让用户去找「下一话」按钮是多余的打断。
     /// 用 `isAutoAdvancing` 挡住重入：滚动到底会连续触发多次 onAppear，
     /// 不设闸门会一次性跳好几话。
-    func autoAdvanceToNextChapterIfNeeded() async {
-        guard hasNextChapter, !isAutoAdvancing else { return }
+    func autoAdvanceToNextChapterIfNeeded(from chapter: Int) async {
+        guard ComicChapterAdvancePolicy.canAutoAdvance(
+            from: chapter,
+            currentChapter: currentChapter,
+            currentImage: currentImage,
+            imageCount: imageURLs.count,
+            hasNextChapter: hasNextChapter,
+            isAutoAdvancing: isAutoAdvancing
+        ) else { return }
         isAutoAdvancing = true
         defer { isAutoAdvancing = false }
         await goToNextChapter()
+    }
+
+    /// 纵向模式在章首继续下拉 / 分页模式滑过前导哨兵时回到上一话末尾。
+    func autoAdvanceToPreviousChapterIfNeeded(from chapter: Int) async {
+        guard ComicChapterAdvancePolicy.canAutoAdvanceBackward(
+            from: chapter,
+            currentChapter: currentChapter,
+            imageCount: imageURLs.count,
+            hasPreviousChapter: hasPreviousChapter,
+            isAutoAdvancing: isAutoAdvancing
+        ) else { return }
+        isAutoAdvancing = true
+        defer { isAutoAdvancing = false }
+        await goToPreviousChapter()
     }
 
     /// 自动续章进行中（防止重复触发）。

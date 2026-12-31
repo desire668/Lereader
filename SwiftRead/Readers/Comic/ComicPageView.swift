@@ -292,6 +292,8 @@ struct ComicPageView: View {
     var isActive: Bool = true
 
     @State private var image: UIImage?
+    /// 当前 `image` 对应的地址，避免章节/刷新后沿用上一张图的状态。
+    @State private var loadedURL: String?
     @State private var failed = false
     @State private var failureText: String?
     @State private var isLoading = false
@@ -328,6 +330,7 @@ struct ComicPageView: View {
         // 让首帧直接显示图片，而不是先渲染占位再由 .task 替换。
         if let cached = ComicImageLoader.shared.cachedImage(for: url, chapterKey: chapterKey) {
             _image = State(initialValue: cached)
+            _loadedURL = State(initialValue: url)
         }
     }
 
@@ -381,6 +384,12 @@ struct ComicPageView: View {
             // 而 LazyVStack 一次可能构造几十个视图。
             if knownRatio == nil {
                 knownRatio = ComicPageAspectMemory.shared.ratio(for: chapterKey)
+            }
+            if loadedURL != url {
+                image = nil
+                loadedURL = nil
+                failed = false
+                failureText = nil
             }
             await load()
         }
@@ -467,6 +476,9 @@ struct ComicPageView: View {
             // 1) 内存缓存：命中时首帧直接出图。
             if let cached = ComicImageLoader.shared.cachedImage(for: url, chapterKey: chapterKey) {
                 image = cached
+                loadedURL = url
+                failed = false
+                failureText = nil
                 rememberRatio(cached)
                 return
             }
@@ -477,6 +489,9 @@ struct ComicPageView: View {
             if let disk = ComicImageLoader.shared.diskCachedImage(for: url, chapterKey: chapterKey,
                                                                   imageDecodeRule: imageDecodeRule) {
                 image = disk
+                loadedURL = url
+                failed = false
+                failureText = nil
                 rememberRatio(disk)
                 return
             }
@@ -492,6 +507,7 @@ struct ComicPageView: View {
         switch outcome {
         case .image(let loaded):
             image = loaded
+            loadedURL = url
             rememberRatio(loaded)
             failed = false
             failureText = nil
@@ -531,6 +547,7 @@ struct ComicVerticalReader: View {
 
     var body: some View {
         ScrollViewReader { proxy in
+            let chapter = vm.currentChapter
             ScrollView(.vertical, showsIndicators: false) {
                 // spacing 必须为 0：条漫是连续长图，任何间距都会在图片之间
                 // 露出页面背景，形成肉眼可见的「一张一张卡片」的缝。
@@ -550,7 +567,8 @@ struct ComicVerticalReader: View {
                                 // 以「出现的最靠后的项」作为当前页，滚动时能持续跟进。
                                 if index >= visibleIndex {
                                     visibleIndex = index
-                                    vm.updateVerticalProgress(imageIndex: index,
+                                    vm.updateVerticalProgress(chapter: chapter,
+                                                              imageIndex: index,
                                                               ratio: ratio(for: index))
                                 }
                             }
@@ -563,7 +581,22 @@ struct ComicVerticalReader: View {
                 .background(alignment: .topLeading) {
                     // 零尺寸探针：只用来找到外层 UIScrollView，把点击识别器
                     // 装到滚动视图上（见 ComicTapGesture.swift）。
-                    ComicScrollTapBridge(guardState: scrollGuard, onTap: onTap)
+                    ComicScrollTapBridge(guardState: scrollGuard,
+                                         onTap: onTap,
+                                         onPullDown: {
+                                             guard vm.currentChapter == chapter,
+                                                   vm.hasPreviousChapter else { return }
+                                             Task {
+                                                 await vm.autoAdvanceToPreviousChapterIfNeeded(from: chapter)
+                                             }
+                                         },
+                                         onReachBottom: {
+                                             guard vm.currentChapter == chapter,
+                                                   vm.hasNextChapter else { return }
+                                             Task {
+                                                 await vm.autoAdvanceToNextChapterIfNeeded(from: chapter)
+                                             }
+                                         })
                         .frame(width: 1, height: 1)
                         .allowsHitTesting(false)
                 }
@@ -574,10 +607,10 @@ struct ComicVerticalReader: View {
                 // 恢复到上次读到的图片：用 ScrollViewReader 精确定位，
                 // 比记录像素偏移更可靠（图片高度是异步加载后才确定的）。
                 let target = max(vm.currentImage, 0)
+                visibleIndex = target
                 guard target > 0 else { return }
                 DispatchQueue.main.async {
                     proxy.scrollTo(target, anchor: .top)
-                    visibleIndex = target
                 }
             }
             .onChange(of: vm.currentChapter) { _, _ in
@@ -622,13 +655,9 @@ struct ComicVerticalReader: View {
     @ViewBuilder
     private var chapterFooter: some View {
         if vm.hasNextChapter {
-            // 零高度触发器：仍然会 onAppear，但不参与布局。
-            Color.clear
-                .frame(height: 0)
-                .onAppear {
-                    guard visibleIndex >= vm.imageURLs.count - 1 else { return }
-                    Task { await vm.autoAdvanceToNextChapterIfNeeded() }
-                }
+            // 零高度占位：续章由滚动视图在用户真正滑到底部时触发，
+            // 不能在 onAppear 触发——回上一话时定位到末尾会立刻被误判成读到底。
+            Color.clear.frame(height: 0)
         } else {
             Text("已经是最后一话")
                 .font(.system(size: 12))
@@ -663,6 +692,7 @@ struct ComicPagedReader: View {
     @State private var scrolledID: Int?
 
     var body: some View {
+        let chapter = vm.currentChapter
         ScrollView(horizontal ? .horizontal : .vertical, showsIndicators: false) {
             if horizontal {
                 LazyHStack(spacing: 0) {
@@ -691,10 +721,16 @@ struct ComicPagedReader: View {
         .scrollIndicators(.hidden)
         .onChange(of: scrolledID) { _, newValue in
             guard let newValue else { return }
+            // 前导哨兵页（索引 == -1）：滑到第一张之前，自动回上一话末尾。
+            if newValue < 0 {
+                scrolledID = vm.currentImage
+                Task { await vm.autoAdvanceToPreviousChapterIfNeeded(from: chapter) }
+                return
+            }
             // 尾部哨兵页（索引 == 图片数）：用户滑过最后一张，自动进下一话。
             if newValue >= vm.imageURLs.count {
                 scrolledID = vm.currentImage
-                Task { await vm.autoAdvanceToNextChapterIfNeeded() }
+                Task { await vm.autoAdvanceToNextChapterIfNeeded(from: chapter) }
                 return
             }
             guard newValue != vm.currentImage else { return }
@@ -711,6 +747,18 @@ struct ComicPagedReader: View {
 
     @ViewBuilder
     private var pages: some View {
+        // 前导哨兵：让「滑到第一张之前」成为一个可停靠的页位，衔接上一话。
+        if vm.hasPreviousChapter {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在加载上一话…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            .frame(width: size.width, height: size.height)
+            .id(-1)
+        }
+
         ForEach(Array(vm.imageURLs.enumerated()), id: \.offset) { index, url in
             ComicPageView(url: url,
                           chapterKey: vm.chapterCacheKey,

@@ -94,11 +94,16 @@ actor ComicImageLoader {
     private var inflight: [String: Task<Outcome, Never>] = [:]
     private var activeCount = 0
     private var waiters: [ComicImageSlotWaiter] = []
-    /// 预取代际号。每次取消 +1，正在跑的预取循环发现代数变了就退出。
+    /// 预取代际号。取消某一章的预取只递增该章的代次，取消全部才递增全局代次。
     ///
-    /// 不用 `Task` 句柄：预取由 `nonisolated` 方法起独立任务，
-    /// 句柄拿不到 actor 内；用代数做「取消信号」更简单也更可靠。
-    private var prefetchGeneration = 0
+    /// 不能再用一个全局代次：翻页更新本章预取窗口时若把全局代次递增，
+    /// 会把正在进行的下一话预取一起打断，导致自动续章时前几张图其实没有缓存。
+    private struct PrefetchEpoch: Equatable {
+        let global: Int
+        let chapter: Int
+    }
+    private var prefetchGlobalEpoch = 0
+    private var prefetchChapterEpochs: [String: Int] = [:]
 
     init(directory: URL? = nil) {
         self.directory = directory ?? ComicCacheLayout.root()
@@ -488,9 +493,15 @@ actor ComicImageLoader {
         guard !urls.isEmpty else { return }
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
+            // 同一个 key 只保留最新一批预取：在 actor 内原子地递增并取新代次，
+            // 避免「先异步取消、再启动」时新旧任务顺序颠倒。
+            let epoch = await self.beginPrefetch(chapterKey: chapterKey)
             // 已在内存 / 磁盘的直接跳过，不浪费流量。
             var pending: [String] = []
             for url in urls where !url.isEmpty {
+                if await self.isPrefetchCurrent(chapterKey: chapterKey, epoch: epoch) == false {
+                    return
+                }
                 if await self.hasCached(url: url, chapterKey: chapterKey,
                                         imageDecodeRule: imageDecodeRule) { continue }
                 if pending.contains(url) { continue }
@@ -502,17 +513,40 @@ actor ComicImageLoader {
                                    sourceID: sourceID,
                                    referer: referer,
                                    extraHeaders: extraHeaders,
-                                   imageDecodeRule: imageDecodeRule)
+                                   imageDecodeRule: imageDecodeRule,
+                                   epoch: epoch)
         }
     }
 
-    /// 取消进行中的预取（切章 / 关书时调用，避免旧章节继续占带宽）。
-    nonisolated func cancelPrefetch() {
-        Task { await self.bumpPrefetchGeneration() }
+    /// 取消进行中的预取。
+    ///
+    /// 传 `chapterKey` 只取消该章的预取，不打断下一话预取；
+    /// 不传则取消全部（切章 / 关书 / 清缓存时调用）。
+    nonisolated func cancelPrefetch(chapterKey: String? = nil) {
+        Task { await self.bumpPrefetchEpoch(chapterKey: chapterKey) }
     }
 
-    private func bumpPrefetchGeneration() {
-        prefetchGeneration &+= 1
+    private func bumpPrefetchEpoch(chapterKey: String?) {
+        if let chapterKey {
+            prefetchChapterEpochs[chapterKey, default: 0] &+= 1
+        } else {
+            prefetchGlobalEpoch &+= 1
+        }
+    }
+
+    private func prefetchEpoch(for chapterKey: String) -> PrefetchEpoch {
+        PrefetchEpoch(global: prefetchGlobalEpoch,
+                      chapter: prefetchChapterEpochs[chapterKey] ?? 0)
+    }
+
+    private func beginPrefetch(chapterKey: String) -> PrefetchEpoch {
+        prefetchChapterEpochs[chapterKey, default: 0] &+= 1
+        return prefetchEpoch(for: chapterKey)
+    }
+
+    private func isPrefetchCurrent(chapterKey: String, epoch: PrefetchEpoch) -> Bool {
+        prefetchGlobalEpoch == epoch.global
+            && (prefetchChapterEpochs[chapterKey] ?? 0) == epoch.chapter
     }
 
     /// 是否已有缓存（内存或磁盘）。
@@ -529,12 +563,12 @@ actor ComicImageLoader {
                              sourceID: UUID?,
                              referer: String?,
                              extraHeaders: [String: [String: String]]?,
-                             imageDecodeRule: String) async {
-        let generation = prefetchGeneration
+                             imageDecodeRule: String,
+                             epoch: PrefetchEpoch) async {
         for url in urls {
             if Task.isCancelled { return }
             // 期间发生过取消（切章 / 关书）：立刻停，别再占带宽。
-            if prefetchGeneration != generation { return }
+            guard isPrefetchCurrent(chapterKey: chapterKey, epoch: epoch) else { return }
             _ = await image(for: url, chapterKey: chapterKey,
                             sourceID: sourceID, referer: referer,
                             extraHeaders: extraHeaders?[url],

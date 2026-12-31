@@ -105,9 +105,16 @@ final class ComicTapGestureRecognizer: UIGestureRecognizer {
 struct ComicScrollTapBridge: UIViewRepresentable {
     let guardState: ComicScrollGuard
     let onTap: () -> Void
+    /// 章首继续下拉超过阈值时回调（纵向模式用于衔接上一话）。
+    var onPullDown: (() -> Void)? = nil
+    /// 用户向下滚动到底部时回调（纵向模式用于衔接下一话）。
+    var onReachBottom: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(guardState: guardState, onTap: onTap)
+        Coordinator(guardState: guardState,
+                    onTap: onTap,
+                    onPullDown: onPullDown,
+                    onReachBottom: onReachBottom)
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -132,6 +139,8 @@ struct ComicScrollTapBridge: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.onTap = onTap
+        context.coordinator.onPullDown = onPullDown
+        context.coordinator.onReachBottom = onReachBottom
         if let probe = uiView as? ComicScrollProbeView {
             _ = context.coordinator.installIfNeeded(from: probe)
         }
@@ -143,15 +152,26 @@ struct ComicScrollTapBridge: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate, @unchecked Sendable {
         var onTap: () -> Void
+        var onPullDown: (() -> Void)?
+        var onReachBottom: (() -> Void)?
 
         private let guardState: ComicScrollGuard
         private weak var scrollView: UIScrollView?
         private var tapRecognizer: ComicTapGestureRecognizer?
         private var offsetObservation: NSKeyValueObservation?
+        private var pullDownTriggered = false
+        private var bottomTriggered = false
+        private var lastContentOffsetY: CGFloat?
+        private let pullDownThreshold: CGFloat = 60
 
-        init(guardState: ComicScrollGuard, onTap: @escaping () -> Void) {
+        init(guardState: ComicScrollGuard,
+             onTap: @escaping () -> Void,
+             onPullDown: (() -> Void)? = nil,
+             onReachBottom: (() -> Void)? = nil) {
             self.guardState = guardState
             self.onTap = onTap
+            self.onPullDown = onPullDown
+            self.onReachBottom = onReachBottom
         }
 
         /// 返回是否已装到滚动视图上。
@@ -166,6 +186,9 @@ struct ComicScrollTapBridge: UIViewRepresentable {
         func uninstall() {
             offsetObservation?.invalidate()
             offsetObservation = nil
+            pullDownTriggered = false
+            bottomTriggered = false
+            lastContentOffsetY = nil
             if let tapRecognizer, let scrollView {
                 scrollView.removeGestureRecognizer(tapRecognizer)
             }
@@ -188,8 +211,37 @@ struct ComicScrollTapBridge: UIViewRepresentable {
             scrollView.addGestureRecognizer(recognizer)
             tapRecognizer = recognizer
 
-            offsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
-                self?.guardState.noteScrollActivity()
+            offsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self, weak scrollView] _, _ in
+                guard let self, let scrollView else { return }
+                self.guardState.noteScrollActivity()
+                let offsetY = scrollView.contentOffset.y
+                let deltaY = self.lastContentOffsetY.map { offsetY - $0 } ?? 0
+                self.lastContentOffsetY = offsetY
+                let userScrolling = scrollView.isDragging || scrollView.isDecelerating
+                // 顶部继续下拉：contentOffset.y + 顶部 inset 为负。
+                let pull = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+                if userScrolling, deltaY < 0, pull < -self.pullDownThreshold {
+                    if !self.pullDownTriggered {
+                        self.pullDownTriggered = true
+                        self.onPullDown?()
+                    }
+                } else if pull > -10 {
+                    self.pullDownTriggered = false
+                }
+                // 底部继续下滑：只有用户向下滚动（offset 增大）才续下一话；
+                // 程序化定位到上一话末尾，或用户向上滑回上一话内容时不会误触发。
+                let maxOffset = scrollView.contentSize.height
+                    - scrollView.bounds.height
+                    + scrollView.adjustedContentInset.bottom
+                let bottomGap = maxOffset - offsetY
+                if userScrolling, deltaY > 0, bottomGap <= 2 {
+                    if !self.bottomTriggered {
+                        self.bottomTriggered = true
+                        self.onReachBottom?()
+                    }
+                } else if bottomGap > 80 {
+                    self.bottomTriggered = false
+                }
             }
         }
 

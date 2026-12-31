@@ -28,6 +28,37 @@ enum ComicPrefetchWindow {
     }
 }
 
+/// 自动续章判定。
+///
+/// 除了「有下一话」，还必须确认：
+/// - 回调来自当前章节（切章后旧视图的 onAppear 不能再次触发续章）；
+/// - 当前确实停在章尾图片（避免旧滚动偏移导致一进入下一话又续到下一话）；
+/// - 没有正在进行的续章任务。
+enum ComicChapterAdvancePolicy {
+    static func canAutoAdvance(from chapter: Int,
+                               currentChapter: Int,
+                               currentImage: Int,
+                               imageCount: Int,
+                               hasNextChapter: Bool,
+                               isAutoAdvancing: Bool) -> Bool {
+        guard hasNextChapter, !isAutoAdvancing,
+              chapter == currentChapter,
+              imageCount > 0 else { return false }
+        return currentImage >= imageCount - 1
+    }
+
+    static func canAutoAdvanceBackward(from chapter: Int,
+                                       currentChapter: Int,
+                                       imageCount: Int,
+                                       hasPreviousChapter: Bool,
+                                       isAutoAdvancing: Bool) -> Bool {
+        guard hasPreviousChapter, !isAutoAdvancing,
+              chapter == currentChapter,
+              imageCount > 0 else { return false }
+        return true
+    }
+}
+
 /// 漫画图片请求的请求头与重试策略。
 ///
 /// 图片和章节页往往不是同一套请求配置：图床可能跨域、只认 `Referer`、

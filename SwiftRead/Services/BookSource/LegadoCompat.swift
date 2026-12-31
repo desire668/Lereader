@@ -620,6 +620,13 @@ enum LegadoJSONPath {
                     if !name.isEmpty { tokens.append(.recursive(name)) }
                     continue
                 }
+                // `.*` 是 Legado 书源常见的通配写法，和 `[*]` 等价。
+                let next = body.index(after: index)
+                if next < body.endIndex, body[next] == "*" {
+                    tokens.append(.wildcard)
+                    index = body.index(after: next)
+                    continue
+                }
             } else if ch == "[" {
                 if !buffer.isEmpty { tokens.append(.key(buffer)); buffer = "" }
                 guard let close = body[index...].firstIndex(of: "]") else { break }

@@ -183,12 +183,15 @@ struct ComicReaderView: View {
             case .vertical:
                 ComicVerticalReader(vm: vm, size: size, insets: insets,
                                     scrollGuard: scrollGuard, onTap: toggleChrome)
+                    .id(vm.chapterCacheKey)
             case .single:
                 ComicPagedReader(vm: vm, horizontal: false, size: size, insets: insets,
                                  scrollGuard: scrollGuard, onTap: toggleChrome)
+                    .id(vm.chapterCacheKey)
             case .horizontal:
                 ComicPagedReader(vm: vm, horizontal: true, size: size, insets: insets,
                                  scrollGuard: scrollGuard, onTap: toggleChrome)
+                    .id(vm.chapterCacheKey)
             }
         }
     }
@@ -576,6 +579,10 @@ struct ComicReaderView: View {
         .animation(.easeInOut(duration: 0.24), value: glass)
         .onChange(of: vm.currentImage) { _, _ in syncSlider() }
         .onChange(of: vm.imageURLs.count) { _, _ in syncSlider() }
+        .onChange(of: vm.currentChapter) { _, _ in
+            isSliding = false
+            syncSlider()
+        }
         .onAppear { syncSlider() }
     }
 

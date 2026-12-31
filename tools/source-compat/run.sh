@@ -28,6 +28,8 @@ cp "$ROOT/SwiftRead/Services/BookSource/"{BookSourceWeights,BookSourceHealth,Boo
 cp "$ROOT/SwiftRead/Services/BookSource/"{WebContextRule,WebCookieJar,WebContextCookieStore,WebContextSecurityPolicy,WebContextRuleSurvey,WebBridgeProtocol,WebContextPrelude,WebContextService,WebContextSession,WebContextPool,WebJavaScriptBridge,SourceBrowserSupport}.swift "$WORK/"
 cp "$ROOT/SwiftRead/Models/ComicChapterContent.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{ComicSourceKind,ComicImageListExtractor,ComicImageRequestPolicy,ComicContentService}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/ComicChapterCache.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Cache/CachePolicy.swift" "$WORK/"
 cp "$ROOT/tools/source-compat/Harness.swift" "$WORK/"
 
 swiftc -O -o "$WORK/harness" "$WORK"/*.swift

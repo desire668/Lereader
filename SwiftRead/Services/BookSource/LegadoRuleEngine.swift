@@ -1560,6 +1560,13 @@ enum LegadoRuleEngine {
                         return array[index]
                     }
                 }
+            } else if token == "*" {
+                var next: [Any] = []
+                for item in current {
+                    if let array = item as? [Any] { next.append(contentsOf: array) }
+                    else if let dict = item as? [String: Any] { next.append(contentsOf: dict.values) }
+                }
+                current = next
             } else {
                 current = current.compactMap { ($0 as? [String: Any])?[token] }
             }
