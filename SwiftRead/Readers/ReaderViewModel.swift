@@ -91,6 +91,8 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var purificationEnabled: Bool
     /// 当前书籍的段评开关。
     @Published private(set) var paragraphCommentsEnabled: Bool
+    /// 开启段评后的单次结果提示。
+    @Published var paragraphCommentAlert: ParagraphCommentLoadNotice?
     /// 当前章节匹配成功的段评锚点（章节纯文本坐标）。
     @Published private(set) var paragraphCommentAnchors: [ParagraphCommentAnchor] = []
     /// 阅读设置面板的统一数据适配层（与设置 Tab 共用同一模型）。
@@ -265,6 +267,11 @@ final class ReaderViewModel: ObservableObject {
                 if self.currentSnapshot != nil {
                     self.refreshCurrentPage()
                 }
+            }
+            .store(in: &paragraphCommentCancellables)
+        paragraphComments.$completionNotice
+            .sink { [weak self] notice in
+                self?.paragraphCommentAlert = notice
             }
             .store(in: &paragraphCommentCancellables)
     }

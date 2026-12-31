@@ -12,9 +12,9 @@ struct ParagraphCommentMatchResult: Equatable, Sendable {
         let sourceRatio = Double(matchedSourceCount) / Double(sourceCount)
         let readerRatio = Double(matchedReaderCount) / Double(readerCount)
         if sourceCount <= 2 {
-            return readerRatio >= 0.5
+            return matchedSourceCount == sourceCount
         }
-        return matchedSourceCount >= 3 && sourceRatio >= 0.45 && readerRatio >= 0.45
+        return matchedSourceCount >= 3 && sourceRatio >= 0.6 && readerRatio >= 0.15
     }
 }
 
@@ -57,28 +57,32 @@ enum ParagraphCommentMatcher {
         let reader = readerParagraphs
             .map { (paragraph: $0, fingerprint: TextFingerprint($0.text)) }
 
-        let pairs = align(source: source,
-                          reader: reader,
-                          includeChapterTitle: includeChapterTitle)
+        let groups = align(source: source,
+                           reader: reader,
+                           includeChapterTitle: includeChapterTitle)
         let summaryBySegment = Dictionary(grouping: section.summaries, by: \.segmentID)
         var anchors: [ParagraphCommentAnchor] = []
-        for pair in pairs {
-            let sourceItem = source[pair.sourceIndex].paragraph
+        for group in groups {
+            let sourceItem = source[group.sourceIndex].paragraph
             guard let summaries = summaryBySegment[sourceItem.segmentID] else { continue }
             let count = summaries.reduce(0) { $0 + $1.count }
             guard count > 0 else { continue }
-            let readerItem = reader[pair.readerIndex].paragraph
+            let firstReader = reader[group.readerStart].paragraph
+            let lastReader = reader[group.readerEnd - 1].paragraph
+            let range = NSRange(location: firstReader.range.location,
+                                length: NSMaxRange(lastReader.range) - firstReader.range.location)
             anchors.append(ParagraphCommentAnchor(segmentID: sourceItem.segmentID,
-                                                  location: readerItem.range.location,
-                                                  length: readerItem.range.length,
-                                                  paragraphText: readerItem.text,
+                                                  location: range.location,
+                                                  length: range.length,
+                                                  paragraphText: sourceItem.text
+                                                    .trimmingCharacters(in: .whitespacesAndNewlines),
                                                   count: count,
                                                   isHot: summaries.contains(where: \.isHot)))
         }
         return ParagraphCommentMatchResult(
             anchors: anchors.sorted { $0.location < $1.location },
-            matchedSourceCount: pairs.count,
-            matchedReaderCount: Set(pairs.map(\.readerIndex)).count,
+            matchedSourceCount: groups.count,
+            matchedReaderCount: groups.reduce(0) { $0 + ($1.readerEnd - $1.readerStart) },
             sourceCount: source.count,
             readerCount: reader.count)
     }
@@ -88,9 +92,23 @@ enum ParagraphCommentMatcher {
         let text: String
     }
 
-    private struct AlignedPair {
+    private struct AlignedGroup {
         let sourceIndex: Int
-        let readerIndex: Int
+        let readerStart: Int
+        let readerEnd: Int
+    }
+
+    private struct ReaderGroup {
+        let start: Int
+        let end: Int
+        let range: NSRange
+        let fingerprint: TextFingerprint
+    }
+
+    private struct BackPointer {
+        let previousSource: Int
+        let previousReader: Int
+        let groupLength: Int
     }
 
     private static func splitReaderParagraphs(_ text: String) -> [ReaderParagraph] {
@@ -128,7 +146,7 @@ enum ParagraphCommentMatcher {
 
     private static func align(source: [(paragraph: QidianSourceParagraph, fingerprint: TextFingerprint)],
                               reader: [(paragraph: ReaderParagraph, fingerprint: TextFingerprint)],
-                              includeChapterTitle: Bool) -> [AlignedPair] {
+                              includeChapterTitle: Bool) -> [AlignedGroup] {
         let sourceCount = source.count
         let readerCount = reader.count
         guard sourceCount > 0, readerCount > 0 else { return [] }
@@ -137,76 +155,120 @@ enum ParagraphCommentMatcher {
         let negativeInfinity = -Double.greatestFiniteMagnitude
         var scores = Array(repeating: Array(repeating: negativeInfinity, count: readerCount + 1),
                            count: sourceCount + 1)
-        var moves = Array(repeating: Array(repeating: Int8(0), count: readerCount + 1),
-                          count: sourceCount + 1)
+        var backPointers = Array(
+            repeating: Array(repeating: BackPointer(previousSource: 0,
+                                                    previousReader: 0,
+                                                    groupLength: 0),
+                             count: readerCount + 1),
+            count: sourceCount + 1)
         scores[0][0] = 0
-        for index in 1...sourceCount {
-            scores[index][0] = scores[index - 1][0] - gapPenalty
-            moves[index][0] = 1
+
+        let maximumGroupLength = min(24, readerCount)
+        let groupsByStart: [[ReaderGroup]] = (0..<readerCount).map { start in
+            var groups: [ReaderGroup] = []
+            var normalized = ""
+            let limit = min(maximumGroupLength, readerCount - start)
+            for length in 1...limit {
+                let item = reader[start + length - 1]
+                normalized += item.fingerprint.normalized
+                let range = NSRange(
+                    location: reader[start].paragraph.range.location,
+                    length: NSMaxRange(item.paragraph.range)
+                        - reader[start].paragraph.range.location)
+                groups.append(ReaderGroup(start: start,
+                                          end: start + length,
+                                          range: range,
+                                          fingerprint: TextFingerprint(normalized: normalized)))
+            }
+            return groups
         }
-        for index in 1...readerCount {
-            scores[0][index] = scores[0][index - 1] - gapPenalty
-            moves[0][index] = 2
-        }
 
-        for sourceIndex in 1...sourceCount {
-            let sourceItem = source[sourceIndex - 1]
-            for readerIndex in 1...readerCount {
-                let readerItem = reader[readerIndex - 1]
-                var best = scores[sourceIndex - 1][readerIndex] - gapPenalty
-                var move: Int8 = 1
+        for sourceIndex in 0...sourceCount {
+            for readerIndex in 0...readerCount {
+                let current = scores[sourceIndex][readerIndex]
+                guard current > negativeInfinity / 2 else { continue }
 
-                let skipReader = scores[sourceIndex][readerIndex - 1] - gapPenalty
-                if skipReader > best {
-                    best = skipReader
-                    move = 2
-                }
-
-                let expectedIndex = expectedReaderIndex(for: sourceItem.paragraph.segmentID,
-                                                        includeChapterTitle: includeChapterTitle)
-                let similarity: Double
-                if sourceItem.paragraph.segmentID == 0 && !includeChapterTitle {
-                    similarity = 0
-                } else {
-                    similarity = self.similarity(sourceItem.fingerprint, readerItem.fingerprint)
-                }
-                let distance = expectedIndex.map { abs($0 - (readerIndex - 1)) }
-                let threshold = distance == 0 ? 0.70 : 0.82
-                if similarity >= threshold {
-                    let proximity = distance.map { max(0, 0.06 - Double(min($0, 6)) * 0.01) } ?? 0
-                    let matched = scores[sourceIndex - 1][readerIndex - 1]
-                        + similarity + proximity
-                    if matched >= best {
-                        best = matched
-                        move = 3
+                if sourceIndex < sourceCount {
+                    let skipped = current - gapPenalty
+                    if skipped > scores[sourceIndex + 1][readerIndex] {
+                        scores[sourceIndex + 1][readerIndex] = skipped
+                        backPointers[sourceIndex + 1][readerIndex] =
+                            BackPointer(previousSource: sourceIndex,
+                                        previousReader: readerIndex,
+                                        groupLength: 0)
                     }
                 }
-                scores[sourceIndex][readerIndex] = best
-                moves[sourceIndex][readerIndex] = move
+                if readerIndex < readerCount {
+                    let skipped = current - gapPenalty
+                    if skipped > scores[sourceIndex][readerIndex + 1] {
+                        scores[sourceIndex][readerIndex + 1] = skipped
+                        backPointers[sourceIndex][readerIndex + 1] =
+                            BackPointer(previousSource: sourceIndex,
+                                        previousReader: readerIndex,
+                                        groupLength: 0)
+                    }
+                }
+
+                guard sourceIndex < sourceCount, readerIndex < readerCount else { continue }
+                let sourceItem = source[sourceIndex]
+                let expectedIndex = expectedReaderIndex(
+                    for: sourceItem.paragraph.segmentID,
+                    includeChapterTitle: includeChapterTitle)
+                for group in groupsByStart[readerIndex] {
+                    let similarity: Double
+                    if sourceItem.paragraph.segmentID == 0 && !includeChapterTitle {
+                        similarity = 0
+                    } else {
+                        similarity = self.similarity(sourceItem.fingerprint, group.fingerprint)
+                    }
+                    let groupLength = group.end - group.start
+                    let threshold: Double
+                    if groupLength > 1 {
+                        threshold = 0.84
+                    } else if expectedIndex == group.start {
+                        threshold = 0.70
+                    } else {
+                        threshold = 0.82
+                    }
+                    guard similarity >= threshold else { continue }
+                    let proximity: Double
+                    if groupLength > 1 {
+                        proximity = 0.02
+                    } else {
+                        let distance = expectedIndex.map { abs($0 - group.start) }
+                        proximity = distance.map {
+                            max(0, 0.06 - Double(min($0, 6)) * 0.01)
+                        } ?? 0
+                    }
+                    let matched = current + similarity + proximity
+                    if matched > scores[sourceIndex + 1][group.end] {
+                        scores[sourceIndex + 1][group.end] = matched
+                        backPointers[sourceIndex + 1][group.end] =
+                            BackPointer(previousSource: sourceIndex,
+                                        previousReader: readerIndex,
+                                        groupLength: groupLength)
+                    }
+                }
             }
         }
 
-        var pairs: [AlignedPair] = []
+        var groups: [AlignedGroup] = []
         var sourceIndex = sourceCount
         var readerIndex = readerCount
         while sourceIndex > 0 || readerIndex > 0 {
-            let move = moves[sourceIndex][readerIndex]
-            switch move {
-            case 3:
-                pairs.append(AlignedPair(sourceIndex: sourceIndex - 1,
-                                         readerIndex: readerIndex - 1))
-                sourceIndex -= 1
-                readerIndex -= 1
-            case 1:
-                sourceIndex -= 1
-            case 2:
-                readerIndex -= 1
-            default:
-                sourceIndex = 0
-                readerIndex = 0
+            let pointer = backPointers[sourceIndex][readerIndex]
+            if pointer.groupLength > 0 {
+                groups.append(AlignedGroup(sourceIndex: sourceIndex - 1,
+                                           readerStart: readerIndex - pointer.groupLength,
+                                           readerEnd: readerIndex))
+            } else if pointer.previousSource == sourceIndex,
+                      pointer.previousReader == readerIndex {
+                break
             }
+            sourceIndex = pointer.previousSource
+            readerIndex = pointer.previousReader
         }
-        return pairs.reversed()
+        return groups.reversed()
     }
 
     private static func expectedReaderIndex(for segmentID: Int,
@@ -223,7 +285,10 @@ enum ParagraphCommentMatcher {
         let length: Int
 
         init(_ raw: String) {
-            let value = ParagraphCommentMatcher.normalize(raw)
+            self.init(normalized: ParagraphCommentMatcher.normalize(raw))
+        }
+
+        init(normalized value: String) {
             self.normalized = value
             let characters = Array(value)
             self.length = characters.count

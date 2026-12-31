@@ -50,3 +50,8 @@ struct ParagraphCommentSnapshot: Codable, Equatable, Sendable {
         fetchedAt = Date()
     }
 }
+
+struct ParagraphCommentLoadNotice: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let message: String
+}

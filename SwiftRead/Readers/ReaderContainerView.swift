@@ -247,6 +247,11 @@ struct ReaderContainerView: View {
                 .presentationBackground(vm.theme.background)
                 .presentationDragIndicator(.visible)
         }
+        .alert(item: $vm.paragraphCommentAlert) { notice in
+            Alert(title: Text("提示"),
+                  message: Text(notice.message),
+                  dismissButton: .default(Text("好")))
+        }
     }
 
     // MARK: - 内容
@@ -585,10 +590,16 @@ struct ReaderContainerView: View {
                                      set: { vm.setPurificationEnabled($0) })) {
                     Label("替换净化", systemImage: "wand.and.stars")
                 }
-                Toggle(isOn: Binding(get: { vm.paragraphCommentsEnabled },
-                                     set: { vm.setParagraphCommentsEnabled($0) })) {
-                    Label("段评", systemImage: "text.bubble")
+                Button {
+                    vm.setParagraphCommentsEnabled(!vm.paragraphCommentsEnabled)
+                } label: {
+                    Label {
+                        Text("段评")
+                    } icon: {
+                        Image(uiImage: paragraphCommentMenuIcon)
+                    }
                 }
+                .accessibilityValue(vm.paragraphCommentsEnabled ? "已开启" : "已关闭")
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 16, weight: .semibold))
@@ -603,6 +614,13 @@ struct ReaderContainerView: View {
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .animation(.easeInOut(duration: 0.24), value: glass)
+    }
+
+    private var paragraphCommentMenuIcon: UIImage {
+        let name = vm.paragraphCommentsEnabled ? "text.bubble.fill" : "text.bubble"
+        guard let image = UIImage(systemName: name) else { return UIImage() }
+        guard vm.paragraphCommentsEnabled else { return image }
+        return image.withTintColor(UIColor(vm.theme.accent), renderingMode: .alwaysOriginal)
     }
 
     private var bottomBar: some View {

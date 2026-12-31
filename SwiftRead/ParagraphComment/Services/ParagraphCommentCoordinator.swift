@@ -7,6 +7,7 @@ final class ParagraphCommentCoordinator: ObservableObject {
     @Published private(set) var anchors: [ParagraphCommentAnchor] = []
     @Published private(set) var isLoading = false
     @Published private(set) var lastError: String?
+    @Published private(set) var completionNotice: ParagraphCommentLoadNotice?
 
     private let bookID: UUID
     private let settings: ParagraphCommentSettingsStore
@@ -19,6 +20,7 @@ final class ParagraphCommentCoordinator: ObservableObject {
     private var activeChapterTitle = ""
     private var generation = 0
     private var loadTask: Task<Void, Never>?
+    private var shouldAnnounceLoad = false
 
     init(bookID: UUID,
          settings: ParagraphCommentSettingsStore = ParagraphCommentSettingsStore(),
@@ -40,7 +42,11 @@ final class ParagraphCommentCoordinator: ObservableObject {
         guard enabled != isEnabled else { return }
         isEnabled = enabled
         settings.setEnabled(enabled, bookID: bookID)
-        if !enabled {
+        completionNotice = nil
+        if enabled {
+            shouldAnnounceLoad = true
+        } else {
+            shouldAnnounceLoad = false
             cancelCurrentLoad(clearAnchors: true)
         }
     }
@@ -125,6 +131,7 @@ final class ParagraphCommentCoordinator: ObservableObject {
                 guard let reference else {
                     self.activeReference = nil
                     self.setAnchors([])
+                    self.announce("未找到匹配的起点章节")
                     self.finishLoading(generation: currentGeneration)
                     return
                 }
@@ -144,6 +151,7 @@ final class ParagraphCommentCoordinator: ObservableObject {
                 self.lastError = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
                 self.setAnchors([])
+                self.announce(self.lastError ?? "段评加载失败")
                 self.finishLoading(generation: currentGeneration)
             }
         }
@@ -199,6 +207,7 @@ final class ParagraphCommentCoordinator: ObservableObject {
                 lastError = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
                 setAnchors([])
+                announce(lastError ?? "段评加载失败")
             }
             finishLoading(generation: expectedGeneration)
         }
@@ -220,10 +229,19 @@ final class ParagraphCommentCoordinator: ObservableObject {
         }.value
         guard generation == expectedGeneration,
               activeReference == reference else { return }
-        if requiresValidation && !result.isReliableMapping {
+        if !snapshot.section.enableReview || snapshot.section.summaries.isEmpty {
             setAnchors([])
+            announce("本章暂无段评")
+        } else if requiresValidation && !result.isReliableMapping {
+            setAnchors([])
+            announce("未找到匹配的起点章节")
         } else {
             setAnchors(result.anchors)
+            if result.anchors.isEmpty {
+                announce("本章暂无段评")
+            } else {
+                announce("已加载 \(result.anchors.count) 段段评")
+            }
         }
         activeChapterTitle = chapterTitle
         lastError = nil
@@ -260,6 +278,12 @@ final class ParagraphCommentCoordinator: ObservableObject {
     private func setAnchors(_ newValue: [ParagraphCommentAnchor]) {
         guard anchors != newValue else { return }
         anchors = newValue
+    }
+
+    private func announce(_ message: String) {
+        guard shouldAnnounceLoad else { return }
+        shouldAnnounceLoad = false
+        completionNotice = ParagraphCommentLoadNotice(message: message)
     }
 
     private static func fingerprint(text: String,

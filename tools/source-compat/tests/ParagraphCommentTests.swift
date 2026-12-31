@@ -334,6 +334,38 @@ extension UnitTests {
             readerText: "同一段原文",
             includeChapterTitle: false)
         check("同一段多条评论显示总数", "\(multi.first?.count ?? 0)", "11")
+
+        let splitSource = [
+            QidianSourceParagraph(segmentID: 1, text: "第一句。第二句。第三句。"),
+            QidianSourceParagraph(segmentID: 2, text: "第二段。")
+        ]
+        let splitReader = "第一句。\n第二句。\n第三句。\n第二段。"
+        let splitResult = ParagraphCommentMatcher.matchWithDiagnostics(
+            section: ParagraphCommentSection(summaries: [
+                .init(segmentID: 1, count: 5),
+                .init(segmentID: 2, count: 3)
+            ]),
+            sourceParagraphs: splitSource,
+            readerText: splitReader,
+            includeChapterTitle: false)
+        check("起点整段对第三方拆行可匹配", "\(splitResult.anchors.map(\.count))", "[5, 3]")
+        check("拆行映射通过可靠性校验", "\(splitResult.isReliableMapping)", "true")
+        let thirdReaderRange = (splitReader as NSString).range(of: "第三句。")
+        check("拆行段评落在整段末尾",
+              "\(splitResult.anchors.first.map { $0.location + $0.length } ?? 0)",
+              "\(NSMaxRange(thirdReaderRange))")
+
+        let mergedReader = "第一句。\n第二句。\n第三句。\n第二段。\n额外章节一。\n额外章节二。\n额外章节三。"
+        let mergedResult = ParagraphCommentMatcher.matchWithDiagnostics(
+            section: ParagraphCommentSection(summaries: [
+                .init(segmentID: 1, count: 5),
+                .init(segmentID: 2, count: 3)
+            ]),
+            sourceParagraphs: splitSource,
+            readerText: mergedReader,
+            includeChapterTitle: false)
+        check("书源合并后续章节时仍可信", "\(mergedResult.isReliableMapping)", "true")
+        check("合并章节不污染额外段落", "\(mergedResult.anchors.count)", "2")
     }
 
     private static func runCacheTests() async {
@@ -489,6 +521,20 @@ extension UnitTests {
         }
         let callsAfterCache = await transport.chapterCallCount()
         check("重新开启优先命中缓存", "\(callsAfterCache)", "1")
+        check("开启后显示加载提示", "\(coordinator.completionNotice?.message ?? "")", "已加载 1 段段评")
+        let noticeID = coordinator.completionNotice?.id
+        coordinator.load(link: link,
+                         bookTitle: "测试书",
+                         author: "",
+                         chapterIndex: 0,
+                         chapterHref: reference.chapterPageURL.absoluteString,
+                         chapterTitle: "第三章 魔门作风（刷新）",
+                         includeChapterTitle: false,
+                         readerText: "当吕阳走出静室的时候。")
+        for _ in 0..<30 where coordinator.anchors.isEmpty {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        check("开启提示只触发一次", "\(coordinator.completionNotice?.id == noticeID)", "true")
     }
 
     private static func runConfigurationTests() {
