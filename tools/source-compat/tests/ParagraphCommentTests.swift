@@ -549,7 +549,10 @@ extension UnitTests {
         check("五位数计数气泡仍适配段首缩进",
               "\(ParagraphCommentStyle.rounded.size(for: 11917).width <= 38)",
               "true")
-        check("配置默认样式", "\(ParagraphCommentConfiguration.standard.style)", "rounded")
+        check("气泡样式选项数量", "\(ParagraphCommentStyle.allCases.count)", "3")
+        check("气泡样式名称",
+              ParagraphCommentStyle.allCases.map(\.title).joined(separator: ","),
+              "圆角,胶囊,对话")
         check("配置默认分页大小", "\(ParagraphCommentConfiguration.standard.pageSize)", "20")
 
         let indentStart = CGRect(x: 38, y: 20, width: 12, height: 22)

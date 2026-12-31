@@ -73,7 +73,7 @@ struct PageUnitView: View {
                                  onMenuDismiss: onMenuDismiss,
                                  onSelectionChanged: onSelectionChanged,
                                  commentMarkers: snapshot.paragraphCommentMarkers,
-                                 commentStyle: ParagraphCommentConfiguration.standard.style,
+                                 commentStyle: settings.paragraphCommentStyle,
                                  onCommentTap: onCommentTap)
                         .frame(width: pageSize.width, height: pageSize.height)
                     Spacer(minLength: 0)

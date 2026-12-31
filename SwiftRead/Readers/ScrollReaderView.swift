@@ -33,7 +33,7 @@ struct ScrollReaderView: View {
                                    onTap: toggleChrome,
                                    onImageTap: onImageTap,
                                    commentMarkers: vm.chapterParagraphCommentMarkers,
-                                   commentStyle: ParagraphCommentConfiguration.standard.style,
+                                   commentStyle: vm.settings.paragraphCommentStyle,
                                    onCommentTap: onCommentTap,
                                    onPurify: onPurifyRequest,
                                    onMenuRequest: onSelectionMenuRequest,

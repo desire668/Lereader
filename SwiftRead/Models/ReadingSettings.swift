@@ -361,6 +361,8 @@ struct ReadingSettings: Codable, Equatable, Sendable {
     var transitionType: PageTransitionType = .curl
     var readingMode: ReadingMode = .paged
     var themeID: String = "sepia"
+    /// 段评气泡样式，仅影响正文叠加层，不参与分页计算。
+    var paragraphCommentStyle: ParagraphCommentStyle = .rounded
 
     /// 长按文本选择开关。
     var textSelectionEnabled: Bool = true
@@ -409,6 +411,7 @@ struct ReadingSettings: Codable, Equatable, Sendable {
         case leftMargin, rightMargin, topMargin, bottomMargin, horizontalMargin, verticalMargin
         case alignment, justifyEnabled
         case transitionType, readingMode, themeID
+        case paragraphCommentStyle
         case textSelectionEnabled, dictionaryEnabled
         case tapZones
         case showHeader, showFooter, showPageNumber, showChapterTitle
@@ -451,6 +454,8 @@ struct ReadingSettings: Codable, Equatable, Sendable {
         transitionType = try c.decodeIfPresent(PageTransitionType.self, forKey: .transitionType) ?? .curl
         readingMode = try c.decodeIfPresent(ReadingMode.self, forKey: .readingMode) ?? .paged
         themeID = try c.decodeIfPresent(String.self, forKey: .themeID) ?? "sepia"
+        paragraphCommentStyle = try c.decodeIfPresent(ParagraphCommentStyle.self,
+                                                      forKey: .paragraphCommentStyle) ?? .rounded
         textSelectionEnabled = try c.decodeIfPresent(Bool.self, forKey: .textSelectionEnabled) ?? true
         dictionaryEnabled = try c.decodeIfPresent(Bool.self, forKey: .dictionaryEnabled) ?? true
         tapZones = try c.decodeIfPresent(TapZoneSettings.self, forKey: .tapZones) ?? .default

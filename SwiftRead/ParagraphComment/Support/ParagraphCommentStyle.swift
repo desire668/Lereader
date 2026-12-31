@@ -8,6 +8,14 @@ enum ParagraphCommentStyle: String, Codable, CaseIterable, Identifiable, Sendabl
 
     var id: String { rawValue }
 
+    var title: String {
+        switch self {
+        case .rounded: return "圆角"
+        case .capsule: return "胶囊"
+        case .dialogue: return "对话"
+        }
+    }
+
     var height: CGFloat {
         switch self {
         case .rounded: return 18
@@ -57,7 +65,6 @@ enum ParagraphCommentStyle: String, Codable, CaseIterable, Identifiable, Sendabl
 }
 
 struct ParagraphCommentConfiguration: Codable, Equatable, Sendable {
-    var style: ParagraphCommentStyle = .rounded
     var cacheTTL: TimeInterval = 12 * 60 * 60
     var pageSize: Int = 20
     var maximumMemorySnapshots: Int = 32

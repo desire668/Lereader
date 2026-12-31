@@ -809,7 +809,7 @@ final class ReaderViewModel: ObservableObject {
         // 版本必须包含页面尺寸：旋转后分页范围与正文区域都变了，
         // 若版本相同，UIPageViewController 会认为「还是同一页」而不重建宿主，
         // 继续显示旧尺寸切出来的正文 —— 表现为横屏丢行、返回上一页又正常。
-        let version = "\(chapter)-\(page)|\(settings.layoutSignature)|\(Int(pageSize.width))x\(Int(pageSize.height))|\(theme.id)|\(chapterHighlights.count)|\(highlightKey)|\(searchKey)|\(purificationVersion)|r\(contentRevision)|pc\(commentKey)"
+        let version = "\(chapter)-\(page)|\(settings.layoutSignature)|\(Int(pageSize.width))x\(Int(pageSize.height))|\(theme.id)|\(chapterHighlights.count)|\(highlightKey)|\(searchKey)|\(purificationVersion)|r\(contentRevision)|pc\(commentKey)|cs\(settings.paragraphCommentStyle.rawValue)"
         return PageSnapshot(chapterIndex: chapter,
                             chapterCount: chapters.count,
                             pageIndex: page,

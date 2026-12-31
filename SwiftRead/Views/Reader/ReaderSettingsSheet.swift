@@ -467,6 +467,14 @@ struct ReaderSettingsSheet: View {
                 }
             }
 
+            section("段评气泡") {
+                HStack(spacing: 10) {
+                    ForEach(ParagraphCommentStyle.allCases) { style in
+                        bubbleStyleChip(style)
+                    }
+                }
+            }
+
             section("夜间与外观") {
                 toggleRow(title: "跟随系统深色模式",
                           isOn: Binding(get: { vm.settings.followsSystemAppearance },
@@ -559,6 +567,36 @@ struct ReaderSettingsSheet: View {
                 }
             }
         }
+    }
+
+    private func bubbleStyleChip(_ style: ParagraphCommentStyle) -> some View {
+        let selected = vm.settings.paragraphCommentStyle == style
+        return Button {
+            vm.applySettings { $0.paragraphCommentStyle = style }
+        } label: {
+            VStack(spacing: 8) {
+                ParagraphCommentBubble(count: 128, style: style, theme: vm.theme)
+                    .frame(height: 24)
+                Text(style.title)
+                    .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(selected ? vm.accent.opacity(0.16) : vm.theme.textColor.opacity(0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(selected ? vm.accent : Color.clear, lineWidth: 1.2)
+            )
+            .foregroundStyle(selected ? vm.accent : vm.theme.secondaryColor)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(style.title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var displayedThemeID: String {
