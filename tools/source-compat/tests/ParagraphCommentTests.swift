@@ -130,14 +130,63 @@ private actor TestBookMappingTransport: QidianBookMappingTransport {
     }
 }
 
+private actor TestFanqieBookMappingTransport: FanqieBookMappingTransport {
+    var candidates: [ParagraphCommentBookCandidate] = []
+    var catalog: ParagraphCommentBookCatalog?
+    var searchCalls = 0
+    var catalogCalls = 0
+
+    func setCandidates(_ candidates: [ParagraphCommentBookCandidate]) {
+        self.candidates = candidates
+    }
+
+    func setCatalog(_ catalog: ParagraphCommentBookCatalog) {
+        self.catalog = catalog
+    }
+
+    func searchBooks(query: String, timeout: TimeInterval) async throws -> [ParagraphCommentBookCandidate] {
+        searchCalls += 1
+        return candidates
+    }
+
+    func loadCatalog(bookID: String,
+                     title: String,
+                     author: String,
+                     timeout: TimeInterval) async throws -> ParagraphCommentBookCatalog {
+        catalogCalls += 1
+        guard let catalog else { throw ParagraphCommentAPIError.invalidResponse }
+        return catalog
+    }
+}
+
+private actor TestParagraphCommentMappingResolver: ParagraphCommentBookMappingResolving {
+    let result: ParagraphCommentReference?
+
+    init(result: ParagraphCommentReference? = nil) {
+        self.result = result
+    }
+
+    func resolveChapter(bookTitle: String,
+                        author: String,
+                        chapterTitle: String,
+                        chapterIndex: Int,
+                        timeout: TimeInterval) async throws -> ParagraphCommentReference? {
+        result
+    }
+
+    func cancelAll() async {}
+}
+
 extension UnitTests {
     @MainActor
     static func runParagraphCommentTests() async {
         print("\n—— 段评：API / 匹配 / 缓存 / 状态 ——")
         await runAPITests()
+        runFanqieProtocolTests()
         runMatcherTests()
         await runCacheTests()
         await runStateTests()
+        await runFanqieDetectionTests()
         await runDetailStateTests()
         await runBookMappingTests()
         runConfigurationTests()
@@ -247,6 +296,135 @@ extension UnitTests {
             let calls = await transport.chapterCallCount()
             check("同章节并发摘要只请求一次", "\(calls)", "1")
         }
+    }
+
+    private static func runFanqieProtocolTests() {
+        print("\n—— 番茄协议 / 签名 / 解析 ——")
+        let sm3 = FanqieSM3.hash(Data("abc".utf8)).map { String(format: "%02x", $0) }.joined()
+        check("SM3 与标准向量一致", sm3,
+              "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0")
+        check("Ladon 签名与参考实现一致",
+              FanqieCrypto.encryptLadon(khronos: 1_700_000_000,
+                                        random4: Data([1, 2, 3, 4])),
+              "AQIDBKM7Y7bWnOIUXmTybD6/MpE3JPGNck2f59CGav2m8lR+")
+        check("Argus 签名与参考实现一致",
+              FanqieCrypto.encryptArgus(query: "a=1&b=2",
+                                        timestamp: 1_700_000_000,
+                                        deviceID: "1234567890",
+                                        randValue: 123_456_789),
+              "8oHL+riIqJzBdbkZ88a6AUP+QKFPUHX/Hh7suO3YVZcXTqSfA/s9ctC2UFPUSOPr11awQcKOtWnOw2mtU66aTp/sMoqS7P/rwGzfl3G7ECrkf/nHYCUy2eJkw+4t4gKZKkwCv/u00SLn3Jd6KidTQ6mHOy5N1F7G3bHzmWn33gR5XQWkDGRaQxmDos4gLw2l2K0AS1p84wJOVnjNfQGeo4Kp9Qa8uSZKd8x6rF2rQx7HXia9nVZDVoDvzng1ZBWNNK8=")
+
+        do {
+            let json = """
+            {"code":0,"data":{"data":{"0":{"count":2554,"hot":"0"},"1":{"count":364,"hot":"1"}}}}
+            """
+            let section = try FanqieCommentResponseParser.decodeSummary(Data(json.utf8))
+            check("番茄段评统计段落数", "\(section.summaries.count)", "2")
+            check("番茄段评索引偏移 +1", "\(section.count(for: 1))\(section.count(for: 2))",
+                  "2554364")
+            check("番茄段评热门标记", "\(section.summaries[1].isHot)", "true")
+        } catch {
+            check("番茄段评统计解析", "\(error)", "success")
+        }
+
+        do {
+            let json = """
+            {"code":0,"data":{"common_list_info":{"cursor":"20","has_more":true,"total":42},"data_list":[{"comment":{"comment_id":"7269817237559935744","common":{"content":{"text":"在看亿遍"},"create_timestamp":1692636381,"user_info":{"base_info":{"user_id":"1","user_name":"玖小羡","user_avatar":"http://avatar"},"user_tag":{"is_author":true}}},"stat":{"digg_count":4,"reply_count":16}}}]}}
+            """
+            let page = try FanqieCommentResponseParser.decodeList(Data(json.utf8))
+            check("番茄评论列表解析", "\(page.comments.count)", "1")
+            check("番茄评论正文", page.comments.first?.content ?? "", "在看亿遍")
+            check("番茄评论作者标记", "\(page.comments.first?.isAuthor ?? false)", "true")
+            check("番茄评论点赞回复", "\(page.comments.first?.likeCount ?? 0):\(page.comments.first?.replyCount ?? 0)", "4:16")
+            check("番茄评论游标分页", "\(page.total):\(page.isEnd):\(page.nextCursor ?? "")", "42:false:20")
+        } catch {
+            check("番茄评论列表解析", "\(error)", "success")
+        }
+
+        let html = """
+        <h1 idx="10000">第1章 标题</h1><p idx="0">第一段</p><p></p><p idx="1">第二段 &amp; 测试</p>
+        """
+        let paragraphs = FanqieContentService.extractParagraphs(html: html)
+        check("番茄正文段落提取", "\(paragraphs.count)", "2")
+        check("番茄正文段评索引", paragraphs.map(\.segmentID).map(String.init).joined(separator: ","), "1,2")
+        check("番茄正文实体解码", paragraphs.last?.text ?? "", "第二段 & 测试")
+
+        do {
+            let data = Data(#"{"bookID":"1","chapterID":"2"}"#.utf8)
+            let reference = try JSONDecoder().decode(ParagraphCommentReference.self, from: data)
+            check("旧缓存引用默认起点", reference.provider.rawValue, "qidian")
+        } catch {
+            check("旧缓存引用解码", "\(error)", "success")
+        }
+    }
+
+    @MainActor
+    private static func runFanqieDetectionTests() async {
+        print("\n—— 起点 / 番茄自动检测与回退 ——")
+        let link = RemoteBookLink(sourceID: UUID(),
+                                  sourceURL: "https://fanqienovel.com",
+                                  sourceName: "番茄",
+                                  bookURL: "https://fanqienovel.com/page/6569998018232192008",
+                                  bookName: "测试书")
+        let resolved = ParagraphCommentReference.resolve(
+            link: link,
+            chapterHref: "https://fanqienovel.com/reader/6570539844882137603")
+        check("番茄章节自动识别",
+              "\(resolved?.provider.rawValue ?? ""):\(resolved?.bookID ?? ""):\(resolved?.chapterID ?? "")",
+              "fanqie:6569998018232192008:6570539844882137603")
+
+        let suite = "paragraph-fanqie-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ParagraphCommentSettingsStore(defaults: defaults, keyPrefix: "pf.")
+        let bookID = UUID()
+        store.setEnabled(true, bookID: bookID)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paragraph-fanqie-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = ParagraphCommentCache(root: root)
+        let qidianReference = ParagraphCommentReference(provider: .qidian,
+                                                        bookID: "1043182343",
+                                                        chapterID: "824380554")
+        let fanqieReference = ParagraphCommentReference(provider: .fanqie,
+                                                        bookID: "6569998018232192008",
+                                                        chapterID: "6570539844882137603")
+        let qidianTransport = TestQidianCommentTransport()
+        let fanqieTransport = TestQidianCommentTransport()
+        await qidianTransport.setChapterPayload(
+            QidianChapterCommentPayload(
+                section: ParagraphCommentSection(summaries: [.init(segmentID: 1, count: 2)]),
+                sourceParagraphs: [.init(segmentID: 1, text: "起点完全不同的正文")]),
+            reference: qidianReference)
+        await fanqieTransport.setChapterPayload(
+            QidianChapterCommentPayload(
+                section: ParagraphCommentSection(summaries: [.init(segmentID: 2, count: 3)]),
+                sourceParagraphs: [.init(segmentID: 1, text: "第一段正文。"),
+                                   .init(segmentID: 2, text: "第二段正文。")]),
+            reference: fanqieReference)
+        let service = ParagraphCommentService(transports: [.qidian: qidianTransport,
+                                                           .fanqie: fanqieTransport])
+        let coordinator = ParagraphCommentCoordinator(
+            bookID: bookID,
+            settings: store,
+            cache: cache,
+            service: service,
+            mappingService: TestParagraphCommentMappingResolver(result: qidianReference),
+            fanqieMappingService: TestParagraphCommentMappingResolver(result: fanqieReference))
+        coordinator.load(link: nil,
+                         bookTitle: "测试书",
+                         author: "测试作者",
+                         chapterIndex: 0,
+                         chapterHref: nil,
+                         chapterTitle: "第一章",
+                         includeChapterTitle: false,
+                         readerText: "第一段正文。\n第二段正文。")
+        for _ in 0..<50 where coordinator.anchors.isEmpty {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        check("起点不可靠时回退番茄段评", "\(coordinator.anchors.count)", "1")
+        check("回退后记录番茄来源", coordinator.currentReference?.provider.rawValue ?? "", "fanqie")
+        check("段评锚点计数正确", "\(coordinator.anchors.first?.count ?? 0)", "3")
     }
 
     private static func runMatcherTests() {
@@ -442,7 +620,8 @@ extension UnitTests {
                                                            settings: store,
                                                            cache: recursiveCache,
                                                            service: recursiveService,
-                                                           mappingService: TestBookMappingResolver())
+                                                           mappingService: TestBookMappingResolver(),
+                                                           fanqieMappingService: TestBookMappingResolver())
         var refreshes = 0
         var recursionCancellables = Set<AnyCancellable>()
         localCoordinator.$anchors

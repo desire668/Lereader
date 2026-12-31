@@ -211,15 +211,18 @@ struct ParagraphCommentListData: Decodable {
     }
 }
 
-struct QidianChapterCommentPayload: Equatable, Sendable {
+struct ParagraphCommentChapterPayload: Equatable, Sendable {
     let section: ParagraphCommentSection
     let sourceParagraphs: [QidianSourceParagraph]
 }
+
+typealias QidianChapterCommentPayload = ParagraphCommentChapterPayload
 
 enum ParagraphCommentAPIError: LocalizedError, Equatable {
     case invalidResponse
     case httpStatus(Int)
     case api(code: Int, message: String)
+    case unsupportedProvider
     case csrfRequired
     case browserVerificationRequired
     case timeout
@@ -235,6 +238,8 @@ enum ParagraphCommentAPIError: LocalizedError, Equatable {
         case .api(_, let message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "段评服务暂时不可用" : trimmed
+        case .unsupportedProvider:
+            return "未找到匹配的起点或番茄章节"
         case .csrfRequired:
             return "段评服务需要浏览器验证"
         case .browserVerificationRequired:

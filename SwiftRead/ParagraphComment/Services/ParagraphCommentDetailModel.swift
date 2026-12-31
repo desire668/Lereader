@@ -16,6 +16,7 @@ final class ParagraphCommentDetailModel: ObservableObject {
     private let service: QidianCommentService
     private let pageSize: Int
     private var currentPage = 0
+    private var currentCursor: String?
     private var hasLoaded = false
     private var loadTask: Task<Void, Never>?
 
@@ -54,12 +55,14 @@ final class ParagraphCommentDetailModel: ObservableObject {
         let segmentID = marker.segmentID
         let page = max(1, currentPage)
         let pageSize = self.pageSize
+        let cursor = currentCursor
         let service = self.service
         Task {
             await service.cancelComments(reference,
                                          segmentID: segmentID,
                                          page: page,
-                                         pageSize: pageSize)
+                                         pageSize: pageSize,
+                                         cursor: cursor)
         }
     }
 
@@ -76,6 +79,7 @@ final class ParagraphCommentDetailModel: ObservableObject {
         let cache = self.cache
         let service = self.service
         let pageSize = self.pageSize
+        let cursor = replacing ? nil : currentCursor
         loadTask = Task { [weak self] in
             if let cached = await cache.load(bookID: marker.bookID,
                                              reference: marker.reference)?.snapshot,
@@ -89,7 +93,8 @@ final class ParagraphCommentDetailModel: ObservableObject {
                 let result = try await service.loadComments(marker.reference,
                                                             segmentID: marker.segmentID,
                                                             page: page,
-                                                            pageSize: pageSize)
+                                                            pageSize: pageSize,
+                                                            cursor: cursor)
                 try Task.checkCancellation()
                 await cache.updatePage(result,
                                        bookID: marker.bookID,
@@ -119,6 +124,7 @@ final class ParagraphCommentDetailModel: ObservableObject {
             }
         }
         currentPage = pageNumber
+        currentCursor = result.nextCursor
         total = max(result.total, comments.count)
         canLoadMore = !result.isEnd && !result.comments.isEmpty
         isLoading = false

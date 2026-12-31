@@ -8,7 +8,7 @@ protocol QidianBookMappingTransport: Sendable {
                      timeout: TimeInterval) async throws -> QidianBookCatalog
 }
 
-protocol QidianBookMappingResolving: Sendable {
+protocol ParagraphCommentBookMappingResolving: Sendable {
     func resolveChapter(bookTitle: String,
                         author: String,
                         chapterTitle: String,
@@ -16,6 +16,8 @@ protocol QidianBookMappingResolving: Sendable {
                         timeout: TimeInterval) async throws -> QidianChapterReference?
     func cancelAll() async
 }
+
+typealias QidianBookMappingResolving = ParagraphCommentBookMappingResolving
 
 actor QidianBookMappingService: QidianBookMappingResolving {
     static let shared = QidianBookMappingService(transport: QidianWebBookMappingTransport())

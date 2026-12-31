@@ -12,6 +12,7 @@ struct ParagraphComment: Codable, Hashable, Identifiable, Sendable {
     let replyCount: Int
     let isEssence: Bool
     let isRise: Bool
+    let isAuthor: Bool
 
     init(id: String,
          userID: String? = nil,
@@ -23,7 +24,8 @@ struct ParagraphComment: Codable, Hashable, Identifiable, Sendable {
          avatarURL: String? = nil,
          replyCount: Int = 0,
          isEssence: Bool = false,
-         isRise: Bool = false) {
+         isRise: Bool = false,
+         isAuthor: Bool = false) {
         self.id = id
         self.userID = userID
         self.nickname = nickname
@@ -35,6 +37,7 @@ struct ParagraphComment: Codable, Hashable, Identifiable, Sendable {
         self.replyCount = max(0, replyCount)
         self.isEssence = isEssence
         self.isRise = isRise
+        self.isAuthor = isAuthor
     }
 
     init(from decoder: Decoder) throws {
@@ -57,6 +60,7 @@ struct ParagraphComment: Codable, Hashable, Identifiable, Sendable {
         self.replyCount = max(0, ParagraphCommentDecoding.int(container, .rootReviewReplyCount) ?? 0)
         self.isEssence = ParagraphCommentDecoding.bool(container, .essenceStatus) ?? false
         self.isRise = ParagraphCommentDecoding.bool(container, .riseStatus) ?? false
+        self.isAuthor = ParagraphCommentDecoding.bool(container, .isAuthor) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -72,11 +76,13 @@ struct ParagraphComment: Codable, Hashable, Identifiable, Sendable {
         try container.encode(replyCount, forKey: .rootReviewReplyCount)
         try container.encode(isEssence, forKey: .essenceStatus)
         try container.encode(isRise, forKey: .riseStatus)
+        try container.encode(isAuthor, forKey: .isAuthor)
     }
 
     private enum CodingKeys: String, CodingKey {
         case reviewId, userId, avatar, nickName, content, level, createTime
         case ipAddress, likeCount, rootReviewReplyCount, essenceStatus, riseStatus
+        case isAuthor
     }
 
     var displayName: String {
@@ -86,6 +92,7 @@ struct ParagraphComment: Codable, Hashable, Identifiable, Sendable {
 
     var tags: [String] {
         var result: [String] = []
+        if isAuthor { result.append("作者") }
         if isEssence { result.append("精华") }
         if isRise { result.append("狂飙") }
         return result
@@ -127,14 +134,21 @@ struct ParagraphCommentPage: Codable, Equatable, Sendable {
     var total: Int
     var isEnd: Bool
     var comments: [ParagraphComment]
+    var nextCursor: String?
 
-    init(total: Int = 0, isEnd: Bool = true, comments: [ParagraphComment] = []) {
+    init(total: Int = 0,
+         isEnd: Bool = true,
+         comments: [ParagraphComment] = [],
+         nextCursor: String? = nil) {
         self.total = max(0, total)
         self.isEnd = isEnd
         self.comments = comments
+        self.nextCursor = nextCursor
     }
 }
 
+/// 与段评平台无关的源文段落。起点把标题记为 0、正文从 1 开始；
+/// 番茄在接入层同样补一个标题段，使现有匹配器无需区分平台。
 struct QidianSourceParagraph: Codable, Equatable, Sendable {
     let segmentID: Int
     let text: String
@@ -146,6 +160,8 @@ struct QidianSourceParagraph: Codable, Equatable, Sendable {
         self.isTitle = isTitle
     }
 }
+
+typealias ParagraphCommentSourceParagraph = QidianSourceParagraph
 
 struct ParagraphCommentAnchor: Equatable, Sendable {
     let segmentID: Int
@@ -160,7 +176,7 @@ struct ParagraphCommentAnchor: Equatable, Sendable {
 
 struct ParagraphCommentMarker: Identifiable, Equatable, Sendable {
     let bookID: UUID
-    let reference: QidianChapterReference
+    let reference: ParagraphCommentReference
     let segmentID: Int
     let localLocation: Int
     let localLength: Int

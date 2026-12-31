@@ -1,32 +1,63 @@
 import Foundation
 
-protocol QidianCommentTransport: Sendable {
-    func loadChapter(_ reference: QidianChapterReference,
+protocol ParagraphCommentTransport: Sendable {
+    func loadChapter(_ reference: ParagraphCommentReference,
                      timeout: TimeInterval) async throws -> QidianChapterCommentPayload
-    func loadComments(_ reference: QidianChapterReference,
+    func loadComments(_ reference: ParagraphCommentReference,
                       segmentID: Int,
+                      page: Int,
+                      pageSize: Int,
+                      timeout: TimeInterval) async throws -> ParagraphCommentPage
+    func loadComments(_ reference: ParagraphCommentReference,
+                      segmentID: Int,
+                      cursor: String?,
                       page: Int,
                       pageSize: Int,
                       timeout: TimeInterval) async throws -> ParagraphCommentPage
 }
 
-actor QidianCommentService {
-    static let shared = QidianCommentService(transport: QidianWebCommentTransport())
+extension ParagraphCommentTransport {
+    func loadComments(_ reference: ParagraphCommentReference,
+                      segmentID: Int,
+                      cursor: String?,
+                      page: Int,
+                      pageSize: Int,
+                      timeout: TimeInterval) async throws -> ParagraphCommentPage {
+        try await loadComments(reference,
+                               segmentID: segmentID,
+                               page: page,
+                               pageSize: pageSize,
+                               timeout: timeout)
+    }
+}
+
+typealias QidianCommentTransport = ParagraphCommentTransport
+
+actor ParagraphCommentService {
+    static let shared = ParagraphCommentService(transports: [
+        .qidian: QidianWebCommentTransport(),
+        .fanqie: FanqieWebCommentTransport()
+    ])
 
     private struct InFlight<Value: Sendable> {
         let token: UUID
         let task: Task<Value, Error>
     }
 
-    private let transport: any QidianCommentTransport
+    private let transports: [ParagraphCommentProvider: any ParagraphCommentTransport]
     private var chapterTasks: [String: InFlight<QidianChapterCommentPayload>] = [:]
     private var pageTasks: [String: InFlight<ParagraphCommentPage>] = [:]
 
-    init(transport: any QidianCommentTransport) {
-        self.transport = transport
+    init(transport: any ParagraphCommentTransport,
+         provider: ParagraphCommentProvider = .qidian) {
+        self.transports = [provider: transport]
     }
 
-    func loadChapter(_ reference: QidianChapterReference,
+    init(transports: [ParagraphCommentProvider: any ParagraphCommentTransport]) {
+        self.transports = transports
+    }
+
+    func loadChapter(_ reference: ParagraphCommentReference,
                      timeout: TimeInterval = 15) async throws -> QidianChapterCommentPayload {
         let key = reference.key
         if let existing = chapterTasks[key] {
@@ -36,7 +67,9 @@ actor QidianCommentService {
         }
 
         let token = UUID()
-        let transport = self.transport
+        guard let transport = transports[reference.provider] else {
+            throw ParagraphCommentAPIError.unsupportedProvider
+        }
         let task = Task {
             try await transport.loadChapter(reference, timeout: timeout)
         }
@@ -52,14 +85,15 @@ actor QidianCommentService {
         }
     }
 
-    func loadComments(_ reference: QidianChapterReference,
+    func loadComments(_ reference: ParagraphCommentReference,
                       segmentID: Int,
                       page: Int,
                       pageSize: Int,
+                      cursor: String? = nil,
                       timeout: TimeInterval = 15) async throws -> ParagraphCommentPage {
         let safePage = max(1, page)
         let safeSize = max(1, pageSize)
-        let key = "\(reference.key)|\(segmentID)|\(safePage)|\(safeSize)"
+        let key = "\(reference.key)|\(segmentID)|\(safePage)|\(safeSize)|\(cursor ?? "")"
         if let existing = pageTasks[key] {
             let value = try await existing.task.value
             try Task.checkCancellation()
@@ -67,10 +101,13 @@ actor QidianCommentService {
         }
 
         let token = UUID()
-        let transport = self.transport
+        guard let transport = transports[reference.provider] else {
+            throw ParagraphCommentAPIError.unsupportedProvider
+        }
         let task = Task {
             try await transport.loadComments(reference,
                                              segmentID: segmentID,
+                                             cursor: cursor,
                                              page: safePage,
                                              pageSize: safeSize,
                                              timeout: timeout)
@@ -87,15 +124,16 @@ actor QidianCommentService {
         }
     }
 
-    func cancelChapter(_ reference: QidianChapterReference) {
+    func cancelChapter(_ reference: ParagraphCommentReference) {
         chapterTasks.removeValue(forKey: reference.key)?.task.cancel()
     }
 
-    func cancelComments(_ reference: QidianChapterReference,
+    func cancelComments(_ reference: ParagraphCommentReference,
                         segmentID: Int,
                         page: Int,
-                        pageSize: Int) {
-        let key = "\(reference.key)|\(segmentID)|\(max(1, page))|\(max(1, pageSize))"
+                        pageSize: Int,
+                        cursor: String? = nil) {
+        let key = "\(reference.key)|\(segmentID)|\(max(1, page))|\(max(1, pageSize))|\(cursor ?? "")"
         pageTasks.removeValue(forKey: key)?.task.cancel()
     }
 
@@ -106,6 +144,8 @@ actor QidianCommentService {
         pageTasks.removeAll()
     }
 }
+
+typealias QidianCommentService = ParagraphCommentService
 
 enum QidianCommentResponseParser {
     static func decodeSummary(_ data: Data) throws -> ParagraphCommentSection {

@@ -19,6 +19,10 @@ struct QidianBookCatalog: Codable, Equatable, Sendable {
     let chapters: [QidianCatalogChapter]
 }
 
+typealias ParagraphCommentBookCandidate = QidianBookCandidate
+typealias ParagraphCommentCatalogChapter = QidianCatalogChapter
+typealias ParagraphCommentBookCatalog = QidianBookCatalog
+
 enum QidianBookSelector {
     static func select(from candidates: [QidianBookCandidate],
                        bookTitle: String,

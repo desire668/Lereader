@@ -19,13 +19,13 @@ struct ParagraphCommentSection: Codable, Equatable, Sendable {
 }
 
 struct ParagraphCommentSnapshot: Codable, Equatable, Sendable {
-    var reference: QidianChapterReference
+    var reference: ParagraphCommentReference
     var section: ParagraphCommentSection
     var sourceParagraphs: [QidianSourceParagraph]
     var pages: [String: ParagraphCommentPage]
     var fetchedAt: Date
 
-    init(reference: QidianChapterReference,
+    init(reference: ParagraphCommentReference,
          section: ParagraphCommentSection,
          sourceParagraphs: [QidianSourceParagraph],
          pages: [String: ParagraphCommentPage] = [:],

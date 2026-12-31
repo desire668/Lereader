@@ -87,8 +87,13 @@ actor ParagraphCommentCache {
     }
 
     func fileURL(bookID: UUID, reference: QidianChapterReference) -> URL {
-        root.appendingPathComponent(bookID.uuidString, isDirectory: true)
-            .appendingPathComponent("\(reference.bookID)_\(reference.chapterID).json")
+        let folder = root.appendingPathComponent(bookID.uuidString, isDirectory: true)
+        switch reference.provider {
+        case .qidian:
+            return folder.appendingPathComponent("\(reference.bookID)_\(reference.chapterID).json")
+        case .fanqie:
+            return folder.appendingPathComponent("fanqie_\(reference.bookID)_\(reference.chapterID).json")
+        }
     }
 
     private func cacheKey(bookID: UUID, reference: QidianChapterReference) -> String {

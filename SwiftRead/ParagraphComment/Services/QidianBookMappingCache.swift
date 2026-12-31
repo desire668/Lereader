@@ -49,25 +49,26 @@ actor QidianBookMappingCache {
         write(candidate, to: candidateURL(queryKey: queryKey))
     }
 
-    func loadCatalog(bookID: String) -> QidianBookCatalog? {
-        if var entry = catalogs[bookID] {
+    func loadCatalog(bookID: String, namespace: String = "qidian") -> QidianBookCatalog? {
+        let key = "\(namespace)|\(bookID)"
+        if var entry = catalogs[key] {
             if isExpired(entry.accessedAt) {
-                catalogs.removeValue(forKey: bookID)
+                catalogs.removeValue(forKey: key)
                 return nil
             }
             entry.accessedAt = now()
-            catalogs[bookID] = entry
+            catalogs[key] = entry
             return entry.value
         }
-        let url = catalogURL(bookID: bookID)
+        let url = catalogURL(bookID: bookID, namespace: namespace)
         guard let loaded = read(QidianBookCatalog.self, from: url) else { return nil }
-        catalogs[bookID] = Entry(value: loaded, accessedAt: now())
+        catalogs[key] = Entry(value: loaded, accessedAt: now())
         return loaded
     }
 
-    func saveCatalog(_ catalog: QidianBookCatalog) {
-        catalogs[catalog.bookID] = Entry(value: catalog, accessedAt: now())
-        write(catalog, to: catalogURL(bookID: catalog.bookID))
+    func saveCatalog(_ catalog: QidianBookCatalog, namespace: String = "qidian") {
+        catalogs["\(namespace)|\(catalog.bookID)"] = Entry(value: catalog, accessedAt: now())
+        write(catalog, to: catalogURL(bookID: catalog.bookID, namespace: namespace))
     }
 
     func removeAllMemory() {
@@ -79,8 +80,9 @@ actor QidianBookMappingCache {
         root.appendingPathComponent("book-\(stableHash(queryKey)).json")
     }
 
-    private func catalogURL(bookID: String) -> URL {
-        root.appendingPathComponent("catalog-\(bookID).json")
+    private func catalogURL(bookID: String, namespace: String) -> URL {
+        let prefix = namespace == "qidian" ? "catalog" : "\(namespace)-catalog"
+        return root.appendingPathComponent("\(prefix)-\(bookID).json")
     }
 
     private func isExpired(_ accessedAt: Date) -> Bool {

@@ -12,10 +12,11 @@ final class ParagraphCommentCoordinator: ObservableObject {
     private let bookID: UUID
     private let settings: ParagraphCommentSettingsStore
     private let cache: ParagraphCommentCache
-    private let service: QidianCommentService
-    private let mappingService: any QidianBookMappingResolving
+    private let service: ParagraphCommentService
+    private let mappingService: any ParagraphCommentBookMappingResolving
+    private let fanqieMappingService: any ParagraphCommentBookMappingResolving
 
-    private var activeReference: QidianChapterReference?
+    private var activeReference: ParagraphCommentReference?
     private var activeFingerprint = ""
     private var activeChapterTitle = ""
     private var generation = 0
@@ -25,17 +26,19 @@ final class ParagraphCommentCoordinator: ObservableObject {
     init(bookID: UUID,
          settings: ParagraphCommentSettingsStore = ParagraphCommentSettingsStore(),
          cache: ParagraphCommentCache = .shared,
-         service: QidianCommentService = .shared,
-         mappingService: any QidianBookMappingResolving = QidianBookMappingService.shared) {
+         service: ParagraphCommentService = .shared,
+         mappingService: any ParagraphCommentBookMappingResolving = QidianBookMappingService.shared,
+         fanqieMappingService: any ParagraphCommentBookMappingResolving = FanqieBookMappingService.shared) {
         self.bookID = bookID
         self.settings = settings
         self.cache = cache
         self.service = service
         self.mappingService = mappingService
+        self.fanqieMappingService = fanqieMappingService
         self.isEnabled = settings.isEnabled(bookID: bookID)
     }
 
-    var currentReference: QidianChapterReference? { activeReference }
+    var currentReference: ParagraphCommentReference? { activeReference }
     var currentChapterTitle: String { activeChapterTitle }
 
     func setEnabled(_ enabled: Bool) {
@@ -100,84 +103,180 @@ final class ParagraphCommentCoordinator: ObservableObject {
         lastError = nil
         isLoading = true
 
-        if let link,
-           let reference = QidianChapterReference.resolve(link: link,
-                                                          chapterHref: chapterHref) {
-            activeReference = reference
-            loadTask = Task { [weak self] in
-                await self?.loadSnapshot(reference: reference,
-                                         chapterTitle: chapterTitle,
-                                         includeChapterTitle: includeChapterTitle,
-                                         readerText: readerText,
-                                         generation: currentGeneration,
-                                         requiresValidation: false,
-                                         forceRefresh: forceRefresh)
-            }
-            return
-        }
-
-        let mappingService = self.mappingService
         loadTask = Task { [weak self] in
-            do {
-                try Task.checkCancellation()
-                let reference = try await mappingService.resolveChapter(
-                    bookTitle: bookTitle,
-                    author: author,
-                    chapterTitle: chapterTitle,
-                    chapterIndex: chapterIndex,
-                    timeout: 20)
-                try Task.checkCancellation()
-                guard let self, self.generation == currentGeneration else { return }
-                guard let reference else {
-                    self.activeReference = nil
+            guard let self else { return }
+            let candidates = await self.resolveCandidates(
+                link: link,
+                bookTitle: bookTitle,
+                author: author,
+                chapterIndex: chapterIndex,
+                chapterHref: chapterHref,
+                chapterTitle: chapterTitle,
+                timeout: 20)
+            guard !Task.isCancelled, self.generation == currentGeneration else { return }
+            guard !candidates.isEmpty else {
+                self.activeReference = nil
+                self.setAnchors([])
+                self.announce("未找到匹配的起点或番茄章节")
+                self.finishLoading(generation: currentGeneration)
+                return
+            }
+
+            var lastFailure: Error?
+            for (index, candidate) in candidates.enumerated() {
+                guard !Task.isCancelled, self.generation == currentGeneration else { return }
+                do {
+                    let attempt = try await self.loadSnapshot(
+                        reference: candidate.reference,
+                        chapterTitle: chapterTitle,
+                        includeChapterTitle: includeChapterTitle,
+                        readerText: readerText,
+                        generation: currentGeneration,
+                        requiresValidation: candidate.requiresValidation,
+                        forceRefresh: forceRefresh)
+                    guard !Task.isCancelled, self.generation == currentGeneration else { return }
+                    let inconclusive = candidate.requiresValidation
+                        && (!attempt.hasSummaries || !attempt.result.isReliableMapping)
+                    if inconclusive, index + 1 < candidates.count {
+                        self.activeReference = nil
+                        continue
+                    }
+                    self.decide(attempt,
+                                requiresValidation: candidate.requiresValidation)
+                    self.finishLoading(generation: currentGeneration)
+                    return
+                } catch is CancellationError {
+                    self.finishLoading(generation: currentGeneration)
+                    return
+                } catch {
+                    lastFailure = error
+                    if index + 1 < candidates.count { continue }
+                    self.lastError = (error as? LocalizedError)?.errorDescription
+                        ?? error.localizedDescription
                     self.setAnchors([])
-                    self.announce("未找到匹配的起点章节")
+                    self.announce(self.lastError ?? "段评加载失败")
                     self.finishLoading(generation: currentGeneration)
                     return
                 }
-                self.activeReference = reference
-                await self.loadSnapshot(reference: reference,
-                                        chapterTitle: chapterTitle,
-                                        includeChapterTitle: includeChapterTitle,
-                                        readerText: readerText,
-                                        generation: currentGeneration,
-                                        requiresValidation: true,
-                                        forceRefresh: forceRefresh)
-            } catch is CancellationError {
-                guard let self else { return }
-                self.finishLoading(generation: currentGeneration)
-            } catch {
-                guard let self, self.generation == currentGeneration else { return }
-                self.lastError = (error as? LocalizedError)?.errorDescription
-                    ?? error.localizedDescription
-                self.setAnchors([])
-                self.announce(self.lastError ?? "段评加载失败")
-                self.finishLoading(generation: currentGeneration)
             }
+            if let lastFailure {
+                self.lastError = (lastFailure as? LocalizedError)?.errorDescription
+                    ?? lastFailure.localizedDescription
+            } else {
+                self.lastError = "未找到匹配的起点或番茄章节"
+            }
+            self.setAnchors([])
+            self.announce(self.lastError ?? "段评加载失败")
+            self.finishLoading(generation: currentGeneration)
         }
     }
 
-    private func loadSnapshot(reference: QidianChapterReference,
+    private struct Candidate {
+        let reference: ParagraphCommentReference
+        let requiresValidation: Bool
+    }
+
+    private struct SnapshotAttempt {
+        let result: ParagraphCommentMatchResult
+        let hasSummaries: Bool
+    }
+
+    private func resolveCandidates(link: RemoteBookLink?,
+                                   bookTitle: String,
+                                   author: String,
+                                   chapterIndex: Int,
+                                   chapterHref: String?,
+                                   chapterTitle: String,
+                                   timeout: TimeInterval) async -> [Candidate] {
+        if let link,
+           let direct = ParagraphCommentReference.resolve(link: link,
+                                                          chapterHref: chapterHref) {
+            return [Candidate(reference: direct, requiresValidation: false)]
+        }
+
+        let qidianService = mappingService
+        let fanqieService = fanqieMappingService
+        async let qidianTask = Self.optionalResolve(qidianService,
+                                                    bookTitle: bookTitle,
+                                                    author: author,
+                                                    chapterTitle: chapterTitle,
+                                                    chapterIndex: chapterIndex,
+                                                    timeout: timeout)
+        async let fanqieTask = Self.optionalResolve(fanqieService,
+                                                    bookTitle: bookTitle,
+                                                    author: author,
+                                                    chapterTitle: chapterTitle,
+                                                    chapterIndex: chapterIndex,
+                                                    timeout: timeout)
+        let (qidian, fanqie) = await (qidianTask, fanqieTask)
+        var references: [ParagraphCommentReference] = []
+        let hint = hintedProvider(link: link)
+        if hint == .fanqie {
+            if let fanqie { references.append(fanqie) }
+            if let qidian { references.append(qidian) }
+        } else {
+            if let qidian { references.append(qidian) }
+            if let fanqie { references.append(fanqie) }
+        }
+        var seen = Set<String>()
+        return references
+            .filter { seen.insert($0.key).inserted }
+            .map { Candidate(reference: $0, requiresValidation: true) }
+    }
+
+    private nonisolated static func optionalResolve(
+        _ service: any ParagraphCommentBookMappingResolving,
+        bookTitle: String,
+        author: String,
+        chapterTitle: String,
+        chapterIndex: Int,
+        timeout: TimeInterval) async -> ParagraphCommentReference? {
+        do {
+            try Task.checkCancellation()
+            return try await service.resolveChapter(bookTitle: bookTitle,
+                                                    author: author,
+                                                    chapterTitle: chapterTitle,
+                                                    chapterIndex: chapterIndex,
+                                                    timeout: timeout)
+        } catch is CancellationError {
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
+    private func hintedProvider(link: RemoteBookLink?) -> ParagraphCommentProvider? {
+        guard let link else { return nil }
+        for raw in [link.sourceURL, link.bookURL] {
+            guard let host = URL(string: raw)?.host?.lowercased() else { continue }
+            if host == "qidian.com" || host.hasSuffix(".qidian.com") { return .qidian }
+            if host == "fanqienovel.com" || host.hasSuffix(".fanqienovel.com") { return .fanqie }
+        }
+        if link.sourceName.contains("番茄") { return .fanqie }
+        if link.sourceName.contains("起点") { return .qidian }
+        return nil
+    }
+
+    private func loadSnapshot(reference: ParagraphCommentReference,
                               chapterTitle: String,
                               includeChapterTitle: Bool,
                               readerText: String,
                               generation expectedGeneration: Int,
                               requiresValidation: Bool,
-                              forceRefresh: Bool) async {
+                              forceRefresh: Bool) async throws -> SnapshotAttempt {
         var usedStaleCache = false
         if !forceRefresh,
            let cached = await cache.load(bookID: bookID, reference: reference) {
             usedStaleCache = cached.isExpired
-            await apply(snapshot: cached.snapshot,
-                        reference: reference,
-                        chapterTitle: chapterTitle,
-                        includeChapterTitle: includeChapterTitle,
-                        readerText: readerText,
-                        generation: expectedGeneration,
-                        requiresValidation: requiresValidation)
+            let attempt = await apply(snapshot: cached.snapshot,
+                                      reference: reference,
+                                      chapterTitle: chapterTitle,
+                                      includeChapterTitle: includeChapterTitle,
+                                      readerText: readerText,
+                                      generation: expectedGeneration,
+                                      requiresValidation: requiresValidation)
             if !cached.isExpired {
-                finishLoading(generation: expectedGeneration)
-                return
+                return attempt
             }
         }
 
@@ -191,35 +290,40 @@ final class ParagraphCommentCoordinator: ObservableObject {
                 sourceParagraphs: payload.sourceParagraphs,
                 fetchedAt: Date())
             await cache.save(snapshot, bookID: bookID, reference: reference)
-            await apply(snapshot: snapshot,
-                        reference: reference,
-                        chapterTitle: chapterTitle,
-                        includeChapterTitle: includeChapterTitle,
-                        readerText: readerText,
-                        generation: expectedGeneration,
-                        requiresValidation: requiresValidation)
-            finishLoading(generation: expectedGeneration)
+            return await apply(snapshot: snapshot,
+                               reference: reference,
+                               chapterTitle: chapterTitle,
+                               includeChapterTitle: includeChapterTitle,
+                               readerText: readerText,
+                               generation: expectedGeneration,
+                               requiresValidation: requiresValidation)
         } catch is CancellationError {
-            finishLoading(generation: expectedGeneration)
+            throw CancellationError()
         } catch {
-            guard generation == expectedGeneration else { return }
+            guard generation == expectedGeneration else { throw CancellationError() }
             if !usedStaleCache {
-                lastError = (error as? LocalizedError)?.errorDescription
-                    ?? error.localizedDescription
-                setAnchors([])
-                announce(lastError ?? "段评加载失败")
+                throw error
             }
-            finishLoading(generation: expectedGeneration)
+            if let cached = await cache.load(bookID: bookID, reference: reference)?.snapshot {
+                return await apply(snapshot: cached,
+                                   reference: reference,
+                                   chapterTitle: chapterTitle,
+                                   includeChapterTitle: includeChapterTitle,
+                                   readerText: readerText,
+                                   generation: expectedGeneration,
+                                   requiresValidation: requiresValidation)
+            }
+            throw error
         }
     }
 
     private func apply(snapshot: ParagraphCommentSnapshot,
-                       reference: QidianChapterReference,
+                       reference: ParagraphCommentReference,
                        chapterTitle: String,
                        includeChapterTitle: Bool,
                        readerText: String,
                        generation expectedGeneration: Int,
-                       requiresValidation: Bool) async {
+                       requiresValidation: Bool) async -> SnapshotAttempt {
         let result = await Task.detached(priority: .utility) {
             ParagraphCommentMatcher.matchWithDiagnostics(
                 section: snapshot.section,
@@ -227,24 +331,35 @@ final class ParagraphCommentCoordinator: ObservableObject {
                 readerText: readerText,
                 includeChapterTitle: includeChapterTitle)
         }.value
-        guard generation == expectedGeneration,
-              activeReference == reference else { return }
-        if !snapshot.section.enableReview || snapshot.section.summaries.isEmpty {
-            setAnchors([])
-            announce("本章暂无段评")
-        } else if requiresValidation && !result.isReliableMapping {
-            setAnchors([])
-            announce("未找到匹配的起点章节")
-        } else {
-            setAnchors(result.anchors)
-            if result.anchors.isEmpty {
-                announce("本章暂无段评")
-            } else {
-                announce("已加载 \(result.anchors.count) 段段评")
-            }
+        let hasSummaries = snapshot.section.enableReview && !snapshot.section.summaries.isEmpty
+        guard generation == expectedGeneration else {
+            return SnapshotAttempt(result: result, hasSummaries: hasSummaries)
         }
+        activeReference = reference
         activeChapterTitle = chapterTitle
         lastError = nil
+        if hasSummaries, !requiresValidation || result.isReliableMapping {
+            setAnchors(result.anchors)
+        } else {
+            setAnchors([])
+        }
+        return SnapshotAttempt(result: result, hasSummaries: hasSummaries)
+    }
+
+    private func decide(_ attempt: SnapshotAttempt, requiresValidation: Bool) {
+        if !attempt.hasSummaries {
+            setAnchors([])
+            announce("本章暂无段评")
+        } else if requiresValidation && !attempt.result.isReliableMapping {
+            setAnchors([])
+            announce("未找到匹配的起点或番茄章节")
+        } else if attempt.result.anchors.isEmpty {
+            setAnchors([])
+            announce("本章暂无段评")
+        } else {
+            setAnchors(attempt.result.anchors)
+            announce("已加载 \(attempt.result.anchors.count) 段段评")
+        }
     }
 
     private func finishLoading(generation expectedGeneration: Int) {
