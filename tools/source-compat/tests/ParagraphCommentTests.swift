@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import Combine
 
 private actor TestQidianCommentTransport: QidianCommentTransport {
     var chapterPayloads: [String: QidianChapterCommentPayload] = [:]
@@ -82,6 +83,53 @@ private final class TestClock: @unchecked Sendable {
     }
 }
 
+private actor TestBookMappingResolver: QidianBookMappingResolving {
+    let result: QidianChapterReference?
+
+    init(result: QidianChapterReference? = nil) {
+        self.result = result
+    }
+
+    func resolveChapter(bookTitle: String,
+                        author: String,
+                        chapterTitle: String,
+                        chapterIndex: Int,
+                        timeout: TimeInterval) async throws -> QidianChapterReference? {
+        result
+    }
+
+    func cancelAll() async {}
+}
+
+private actor TestBookMappingTransport: QidianBookMappingTransport {
+    var candidates: [QidianBookCandidate] = []
+    var catalog: QidianBookCatalog?
+    var searchCalls = 0
+    var catalogCalls = 0
+
+    func setCandidates(_ candidates: [QidianBookCandidate]) {
+        self.candidates = candidates
+    }
+
+    func setCatalog(_ catalog: QidianBookCatalog) {
+        self.catalog = catalog
+    }
+
+    func searchBooks(query: String, timeout: TimeInterval) async throws -> [QidianBookCandidate] {
+        searchCalls += 1
+        return candidates
+    }
+
+    func loadCatalog(bookID: String,
+                     title: String,
+                     author: String,
+                     timeout: TimeInterval) async throws -> QidianBookCatalog {
+        catalogCalls += 1
+        guard let catalog else { throw ParagraphCommentAPIError.invalidResponse }
+        return catalog
+    }
+}
+
 extension UnitTests {
     @MainActor
     static func runParagraphCommentTests() async {
@@ -91,6 +139,7 @@ extension UnitTests {
         await runCacheTests()
         await runStateTests()
         await runDetailStateTests()
+        await runBookMappingTests()
         runConfigurationTests()
     }
 
@@ -350,6 +399,45 @@ extension UnitTests {
                                                      keyPrefix: "pc.")
         check("退出重进状态保持", "\(reloaded.isEnabled(bookID: firstBook))", "true")
 
+        let recursiveRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paragraph-recursion-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: recursiveRoot) }
+        let recursiveTransport = TestQidianCommentTransport()
+        let recursiveCache = ParagraphCommentCache(root: recursiveRoot)
+        let recursiveService = QidianCommentService(transport: recursiveTransport)
+        store.setEnabled(true, bookID: secondBook)
+        let localCoordinator = ParagraphCommentCoordinator(bookID: secondBook,
+                                                           settings: store,
+                                                           cache: recursiveCache,
+                                                           service: recursiveService,
+                                                           mappingService: TestBookMappingResolver())
+        var refreshes = 0
+        var recursionCancellables = Set<AnyCancellable>()
+        localCoordinator.$anchors
+            .dropFirst()
+            .sink { _ in
+                refreshes += 1
+                localCoordinator.load(link: nil,
+                                      bookTitle: "本地书",
+                                      author: "",
+                                      chapterIndex: 0,
+                                      chapterHref: nil,
+                                      chapterTitle: "本地章节",
+                                      includeChapterTitle: false,
+                                      readerText: "本地正文")
+            }
+            .store(in: &recursionCancellables)
+        localCoordinator.load(link: nil,
+                              bookTitle: "本地书",
+                              author: "",
+                              chapterIndex: 0,
+                              chapterHref: nil,
+                              chapterTitle: "本地章节",
+                              includeChapterTitle: false,
+                              readerText: "本地正文")
+        check("未支持书籍不递归刷新", "\(refreshes <= 1)", "true")
+        check("未支持书籍不显示气泡", "\(localCoordinator.anchors.isEmpty)", "true")
+
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("paragraph-coordinator-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -371,6 +459,8 @@ extension UnitTests {
                                   bookURL: "https://www.qidian.com/book/1043182343/",
                                   bookName: "测试书")
         coordinator.load(link: link,
+                         bookTitle: "测试书",
+                         author: "",
                          chapterIndex: 0,
                          chapterHref: reference.chapterPageURL.absoluteString,
                          chapterTitle: "第三章 魔门作风",
@@ -387,6 +477,8 @@ extension UnitTests {
         check("关闭状态按书籍保存", "\(store.isEnabled(bookID: firstBook))", "false")
         coordinator.setEnabled(true)
         coordinator.load(link: link,
+                         bookTitle: "测试书",
+                         author: "",
                          chapterIndex: 0,
                          chapterHref: reference.chapterPageURL.absoluteString,
                          chapterTitle: "第三章 魔门作风",
@@ -407,7 +499,10 @@ extension UnitTests {
         check("三种样式尺寸不同", "\(rounded != capsule && capsule != dialogue)", "true")
         check("胶囊更小", "\(capsule.height < rounded.height)", "true")
         check("对话气泡有尾部", "\(ParagraphCommentStyle.dialogue.tailHeight > 0)", "true")
-        check("三位数计数压缩", "\(ParagraphCommentStyle.label(for: 128))", "99+")
+        check("评论总数完整显示", "\(ParagraphCommentStyle.label(for: 5250))", "5250")
+        check("五位数计数气泡仍适配段首缩进",
+              "\(ParagraphCommentStyle.rounded.size(for: 11917).width <= 38)",
+              "true")
         check("配置默认样式", "\(ParagraphCommentConfiguration.standard.style)", "rounded")
         check("配置默认分页大小", "\(ParagraphCommentConfiguration.standard.pageSize)", "20")
 
@@ -430,6 +525,15 @@ extension UnitTests {
             bubbleSize: capsule)
         check("段末行尾空白可放气泡且不遮字",
               "\((endOrigin?.x ?? 0) >= endRect.maxX)",
+              "true")
+
+        let bothOrigin = ParagraphCommentBubblePlacement.origin(
+            startRect: indentStart,
+            endRect: endRect,
+            textWidth: 320,
+            bubbleSize: rounded)
+        check("段末与段首都可放时优先段末",
+              "\((bothOrigin?.x ?? 0) >= endRect.maxX)",
               "true")
 
         let cramped = ParagraphCommentBubblePlacement.origin(
@@ -548,5 +652,62 @@ extension UnitTests {
         }
         check("失败状态提供错误提示", "\(errorModel.errorMessage != nil)", "true")
         check("失败后允许重试", "\(errorModel.comments.isEmpty)", "true")
+    }
+
+    private static func runBookMappingTests() async {
+        print("\n—— 本地 / 第三方书籍起点映射 ——")
+        let candidates = [
+            QidianBookCandidate(bookID: "1010868264", title: "诡秘之主", author: "爱潜水的乌贼"),
+            QidianBookCandidate(bookID: "1048814518", title: "诡秘之主：星之彩", author: "森火地岩"),
+            QidianBookCandidate(bookID: "1047654482", title: "星河之主", author: "烽仙")
+        ]
+        let selected = QidianBookSelector.select(from: candidates,
+                                                 bookTitle: "诡秘之主",
+                                                 author: "爱潜水的乌贼")
+        check("按书名作者选择正确起点书", "\(selected?.bookID ?? "")", "1010868264")
+        check("错误作者不强行匹配",
+              "\(QidianBookSelector.select(from: candidates, bookTitle: "诡秘之主", author: "不存在") == nil)",
+              "true")
+
+        let catalog = QidianBookCatalog(
+            bookID: "1010868264",
+            title: "诡秘之主",
+            author: "爱潜水的乌贼",
+            chapters: [
+                .init(chapterID: "402733549", title: "第一章 绯红", index: 0),
+                .init(chapterID: "402760766", title: "第二章 情况", index: 1),
+                .init(chapterID: "402761081", title: "第三章 梅丽莎（第一更求推荐票）", index: 2)
+            ])
+        let first = QidianChapterTitleMatcher.select(from: catalog,
+                                                      chapterTitle: "第一章 绯红",
+                                                      chapterIndex: 0)
+        check("本地章节标题匹配起点目录", "\(first?.chapterID ?? "")", "402733549")
+        let numbered = QidianChapterTitleMatcher.select(from: catalog,
+                                                        chapterTitle: "第3章 梅丽莎",
+                                                        chapterIndex: 2)
+        check("阿拉伯数字章节号可匹配中文序号", "\(numbered?.chapterID ?? "")", "402761081")
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qidian-mapping-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = TestBookMappingTransport()
+        await transport.setCandidates(candidates)
+        await transport.setCatalog(catalog)
+        let mappingCache = QidianBookMappingCache(root: root)
+        let service = QidianBookMappingService(transport: transport, cache: mappingCache)
+        let resolved = try? await service.resolveChapter(bookTitle: "诡秘之主",
+                                                         author: "爱潜水的乌贼",
+                                                         chapterTitle: "第一章 绯红",
+                                                         chapterIndex: 0)
+        check("映射服务生成起点章节标识",
+              "\(resolved?.bookID ?? ""):\(resolved?.chapterID ?? "")",
+              "1010868264:402733549")
+        _ = try? await service.resolveChapter(bookTitle: "诡秘之主",
+                                              author: "爱潜水的乌贼",
+                                              chapterTitle: "第一章 绯红",
+                                              chapterIndex: 0)
+        let searches = await transport.searchCalls
+        let catalogs = await transport.catalogCalls
+        check("书籍映射与目录缓存复用", "\(searches):\(catalogs)", "1:1")
     }
 }

@@ -1,16 +1,56 @@
 import Foundation
 
+struct ParagraphCommentMatchResult: Equatable, Sendable {
+    let anchors: [ParagraphCommentAnchor]
+    let matchedSourceCount: Int
+    let matchedReaderCount: Int
+    let sourceCount: Int
+    let readerCount: Int
+
+    var isReliableMapping: Bool {
+        guard sourceCount > 0, readerCount > 0, matchedSourceCount > 0 else { return false }
+        let sourceRatio = Double(matchedSourceCount) / Double(sourceCount)
+        let readerRatio = Double(matchedReaderCount) / Double(readerCount)
+        if sourceCount <= 2 {
+            return readerRatio >= 0.5
+        }
+        return matchedSourceCount >= 3 && sourceRatio >= 0.45 && readerRatio >= 0.45
+    }
+}
+
 enum ParagraphCommentMatcher {
     static func match(section: ParagraphCommentSection,
                       sourceParagraphs: [QidianSourceParagraph],
                       readerText: String,
                       includeChapterTitle: Bool) -> [ParagraphCommentAnchor] {
+        matchWithDiagnostics(section: section,
+                             sourceParagraphs: sourceParagraphs,
+                             readerText: readerText,
+                             includeChapterTitle: includeChapterTitle).anchors
+    }
+
+    static func matchWithDiagnostics(section: ParagraphCommentSection,
+                                     sourceParagraphs: [QidianSourceParagraph],
+                                     readerText: String,
+                                     includeChapterTitle: Bool) -> ParagraphCommentMatchResult {
         guard section.enableReview,
               !section.summaries.isEmpty,
-              !sourceParagraphs.isEmpty else { return [] }
+              !sourceParagraphs.isEmpty else {
+            return ParagraphCommentMatchResult(anchors: [],
+                                               matchedSourceCount: 0,
+                                               matchedReaderCount: 0,
+                                               sourceCount: 0,
+                                               readerCount: 0)
+        }
 
         let readerParagraphs = splitReaderParagraphs(readerText)
-        guard !readerParagraphs.isEmpty else { return [] }
+        guard !readerParagraphs.isEmpty else {
+            return ParagraphCommentMatchResult(anchors: [],
+                                               matchedSourceCount: 0,
+                                               matchedReaderCount: 0,
+                                               sourceCount: sourceParagraphs.count,
+                                               readerCount: 0)
+        }
 
         let source = deduplicatedSource(sourceParagraphs)
             .map { (paragraph: $0, fingerprint: TextFingerprint($0.text)) }
@@ -35,7 +75,12 @@ enum ParagraphCommentMatcher {
                                                   count: count,
                                                   isHot: summaries.contains(where: \.isHot)))
         }
-        return anchors.sorted { $0.location < $1.location }
+        return ParagraphCommentMatchResult(
+            anchors: anchors.sorted { $0.location < $1.location },
+            matchedSourceCount: pairs.count,
+            matchedReaderCount: Set(pairs.map(\.readerIndex)).count,
+            sourceCount: source.count,
+            readerCount: reader.count)
     }
 
     private struct ReaderParagraph {

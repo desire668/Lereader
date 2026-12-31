@@ -204,6 +204,7 @@ struct PageTextView: UIViewRepresentable {
         private var longPressActive = false
         private var draggingStartHandle = false
         private var isDraggingHandle = false
+        private var commentOverlayRetryCount = 0
 
         init(_ parent: PageTextView) {
             self.parent = parent
@@ -222,6 +223,17 @@ struct PageTextView: UIViewRepresentable {
                 commentOverlay?.isHidden = true
                 return
             }
+            guard textView.bounds.width > 1, textView.bounds.height > 1 else {
+                guard commentOverlayRetryCount < 6 else { return }
+                commentOverlayRetryCount += 1
+                DispatchQueue.main.async { [weak self, weak textView] in
+                    guard let self, let textView else { return }
+                    self.updateCommentOverlay(in: textView,
+                                              scrollsWithContent: scrollsWithContent)
+                }
+                return
+            }
+            commentOverlayRetryCount = 0
             let overlay: ParagraphCommentOverlayView
             if let existing = commentOverlay {
                 overlay = existing

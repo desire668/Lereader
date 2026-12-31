@@ -273,7 +273,9 @@ final class CacheService: ObservableObject {
             break
         case .paragraphComments:
             await QidianCommentService.shared.cancelAll()
+            await QidianBookMappingService.shared.cancelAll()
             await ParagraphCommentCache.shared.removeAllMemory()
+            await QidianBookMappingCache.shared.removeAllMemory()
         case .sourceImages:
             break
         default:
@@ -294,6 +296,7 @@ final class CacheService: ObservableObject {
             URLCache.shared.removeAllCachedResponses()
         case .paragraphComments:
             await ParagraphCommentCache.shared.removeAllMemory()
+            await QidianBookMappingCache.shared.removeAllMemory()
         default:
             break
         }

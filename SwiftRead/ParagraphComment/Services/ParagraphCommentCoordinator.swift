@@ -12,6 +12,7 @@ final class ParagraphCommentCoordinator: ObservableObject {
     private let settings: ParagraphCommentSettingsStore
     private let cache: ParagraphCommentCache
     private let service: QidianCommentService
+    private let mappingService: any QidianBookMappingResolving
 
     private var activeReference: QidianChapterReference?
     private var activeFingerprint = ""
@@ -22,11 +23,13 @@ final class ParagraphCommentCoordinator: ObservableObject {
     init(bookID: UUID,
          settings: ParagraphCommentSettingsStore = ParagraphCommentSettingsStore(),
          cache: ParagraphCommentCache = .shared,
-         service: QidianCommentService = .shared) {
+         service: QidianCommentService = .shared,
+         mappingService: any QidianBookMappingResolving = QidianBookMappingService.shared) {
         self.bookID = bookID
         self.settings = settings
         self.cache = cache
         self.service = service
+        self.mappingService = mappingService
         self.isEnabled = settings.isEnabled(bookID: bookID)
     }
 
@@ -51,6 +54,8 @@ final class ParagraphCommentCoordinator: ObservableObject {
     }
 
     func load(link: RemoteBookLink?,
+              bookTitle: String,
+              author: String,
               chapterIndex: Int,
               chapterHref: String?,
               chapterTitle: String,
@@ -61,19 +66,15 @@ final class ParagraphCommentCoordinator: ObservableObject {
             clearMarkers()
             return
         }
-        guard let link,
-              let reference = QidianChapterReference.resolve(link: link,
-                                                             chapterHref: chapterHref) else {
-            cancelCurrentLoad(clearAnchors: true)
-            activeChapterTitle = chapterTitle
-            return
-        }
-
-        let fingerprint = Self.fingerprint(text: readerText,
-                                           includeChapterTitle: includeChapterTitle)
-        if !forceRefresh,
-           activeReference == reference,
-           activeFingerprint == fingerprint {
+        let contextKey = [
+            Self.fingerprint(text: readerText, includeChapterTitle: includeChapterTitle),
+            "\(chapterIndex)",
+            chapterTitle,
+            bookTitle,
+            author,
+            chapterHref ?? ""
+        ].joined(separator: "|")
+        if !forceRefresh, activeFingerprint == contextKey {
             return
         }
 
@@ -81,83 +82,125 @@ final class ParagraphCommentCoordinator: ObservableObject {
         generation &+= 1
         let currentGeneration = generation
         loadTask?.cancel()
-        if let previousReference, previousReference != reference {
+        if let previousReference {
             let service = self.service
             Task { await service.cancelChapter(previousReference) }
         }
 
-        activeReference = reference
-        activeFingerprint = fingerprint
+        activeReference = nil
+        activeFingerprint = contextKey
         activeChapterTitle = chapterTitle
-        anchors = []
+        setAnchors([])
         lastError = nil
         isLoading = true
 
-        let bookID = self.bookID
-        let cache = self.cache
-        let service = self.service
-
-        loadTask = Task { [weak self] in
-            var usedStaleCache = false
-            if !forceRefresh,
-               let cached = await cache.load(bookID: bookID, reference: reference) {
-                usedStaleCache = cached.isExpired
-                await self?.apply(snapshot: cached.snapshot,
-                                  reference: reference,
-                                  chapterTitle: chapterTitle,
-                                  includeChapterTitle: includeChapterTitle,
-                                  readerText: readerText,
-                                  generation: currentGeneration)
-                if !cached.isExpired {
-                    await MainActor.run {
-                        guard let self, self.generation == currentGeneration else { return }
-                        self.isLoading = false
-                        self.loadTask = nil
-                    }
-                    return
-                }
+        if let link,
+           let reference = QidianChapterReference.resolve(link: link,
+                                                          chapterHref: chapterHref) {
+            activeReference = reference
+            loadTask = Task { [weak self] in
+                await self?.loadSnapshot(reference: reference,
+                                         chapterTitle: chapterTitle,
+                                         includeChapterTitle: includeChapterTitle,
+                                         readerText: readerText,
+                                         generation: currentGeneration,
+                                         requiresValidation: false,
+                                         forceRefresh: forceRefresh)
             }
+            return
+        }
 
+        let mappingService = self.mappingService
+        loadTask = Task { [weak self] in
             do {
                 try Task.checkCancellation()
-                let payload = try await service.loadChapter(reference)
+                let reference = try await mappingService.resolveChapter(
+                    bookTitle: bookTitle,
+                    author: author,
+                    chapterTitle: chapterTitle,
+                    chapterIndex: chapterIndex,
+                    timeout: 20)
                 try Task.checkCancellation()
-                let snapshot = ParagraphCommentSnapshot(
-                    reference: reference,
-                    section: payload.section,
-                    sourceParagraphs: payload.sourceParagraphs,
-                    fetchedAt: Date())
-                await cache.save(snapshot, bookID: bookID, reference: reference)
-                await self?.apply(snapshot: snapshot,
-                                  reference: reference,
-                                  chapterTitle: chapterTitle,
-                                  includeChapterTitle: includeChapterTitle,
-                                  readerText: readerText,
-                                  generation: currentGeneration)
-                await MainActor.run {
-                    guard let self, self.generation == currentGeneration else { return }
-                    self.isLoading = false
-                    self.loadTask = nil
+                guard let self, self.generation == currentGeneration else { return }
+                guard let reference else {
+                    self.activeReference = nil
+                    self.setAnchors([])
+                    self.finishLoading(generation: currentGeneration)
+                    return
                 }
+                self.activeReference = reference
+                await self.loadSnapshot(reference: reference,
+                                        chapterTitle: chapterTitle,
+                                        includeChapterTitle: includeChapterTitle,
+                                        readerText: readerText,
+                                        generation: currentGeneration,
+                                        requiresValidation: true,
+                                        forceRefresh: forceRefresh)
             } catch is CancellationError {
-                await MainActor.run {
-                    guard let self, self.generation == currentGeneration else { return }
-                    self.isLoading = false
-                    self.loadTask = nil
-                }
+                guard let self else { return }
+                self.finishLoading(generation: currentGeneration)
             } catch {
-                let message = (error as? LocalizedError)?.errorDescription
+                guard let self, self.generation == currentGeneration else { return }
+                self.lastError = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
-                await MainActor.run {
-                    guard let self, self.generation == currentGeneration else { return }
-                    self.isLoading = false
-                    self.loadTask = nil
-                    if !usedStaleCache {
-                        self.lastError = message
-                        self.anchors = []
-                    }
-                }
+                self.setAnchors([])
+                self.finishLoading(generation: currentGeneration)
             }
+        }
+    }
+
+    private func loadSnapshot(reference: QidianChapterReference,
+                              chapterTitle: String,
+                              includeChapterTitle: Bool,
+                              readerText: String,
+                              generation expectedGeneration: Int,
+                              requiresValidation: Bool,
+                              forceRefresh: Bool) async {
+        var usedStaleCache = false
+        if !forceRefresh,
+           let cached = await cache.load(bookID: bookID, reference: reference) {
+            usedStaleCache = cached.isExpired
+            await apply(snapshot: cached.snapshot,
+                        reference: reference,
+                        chapterTitle: chapterTitle,
+                        includeChapterTitle: includeChapterTitle,
+                        readerText: readerText,
+                        generation: expectedGeneration,
+                        requiresValidation: requiresValidation)
+            if !cached.isExpired {
+                finishLoading(generation: expectedGeneration)
+                return
+            }
+        }
+
+        do {
+            try Task.checkCancellation()
+            let payload = try await service.loadChapter(reference)
+            try Task.checkCancellation()
+            let snapshot = ParagraphCommentSnapshot(
+                reference: reference,
+                section: payload.section,
+                sourceParagraphs: payload.sourceParagraphs,
+                fetchedAt: Date())
+            await cache.save(snapshot, bookID: bookID, reference: reference)
+            await apply(snapshot: snapshot,
+                        reference: reference,
+                        chapterTitle: chapterTitle,
+                        includeChapterTitle: includeChapterTitle,
+                        readerText: readerText,
+                        generation: expectedGeneration,
+                        requiresValidation: requiresValidation)
+            finishLoading(generation: expectedGeneration)
+        } catch is CancellationError {
+            finishLoading(generation: expectedGeneration)
+        } catch {
+            guard generation == expectedGeneration else { return }
+            if !usedStaleCache {
+                lastError = (error as? LocalizedError)?.errorDescription
+                    ?? error.localizedDescription
+                setAnchors([])
+            }
+            finishLoading(generation: expectedGeneration)
         }
     }
 
@@ -166,18 +209,30 @@ final class ParagraphCommentCoordinator: ObservableObject {
                        chapterTitle: String,
                        includeChapterTitle: Bool,
                        readerText: String,
-                       generation expectedGeneration: Int) async {
-        let matched = await Task.detached(priority: .utility) {
-            ParagraphCommentMatcher.match(section: snapshot.section,
-                                          sourceParagraphs: snapshot.sourceParagraphs,
-                                          readerText: readerText,
-                                          includeChapterTitle: includeChapterTitle)
+                       generation expectedGeneration: Int,
+                       requiresValidation: Bool) async {
+        let result = await Task.detached(priority: .utility) {
+            ParagraphCommentMatcher.matchWithDiagnostics(
+                section: snapshot.section,
+                sourceParagraphs: snapshot.sourceParagraphs,
+                readerText: readerText,
+                includeChapterTitle: includeChapterTitle)
         }.value
         guard generation == expectedGeneration,
               activeReference == reference else { return }
-        anchors = matched
+        if requiresValidation && !result.isReliableMapping {
+            setAnchors([])
+        } else {
+            setAnchors(result.anchors)
+        }
         activeChapterTitle = chapterTitle
         lastError = nil
+    }
+
+    private func finishLoading(generation expectedGeneration: Int) {
+        guard generation == expectedGeneration else { return }
+        isLoading = false
+        loadTask = nil
     }
 
     private func cancelCurrentLoad(clearAnchors: Bool) {
@@ -192,14 +247,19 @@ final class ParagraphCommentCoordinator: ObservableObject {
         activeReference = nil
         activeFingerprint = ""
         if clearAnchors {
-            anchors = []
+            setAnchors([])
             lastError = nil
         }
     }
 
     private func clearMarkers() {
-        anchors = []
+        setAnchors([])
         lastError = nil
+    }
+
+    private func setAnchors(_ newValue: [ParagraphCommentAnchor]) {
+        guard anchors != newValue else { return }
+        anchors = newValue
     }
 
     private static func fingerprint(text: String,

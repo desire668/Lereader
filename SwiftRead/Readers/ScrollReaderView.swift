@@ -170,12 +170,23 @@ private struct ScrollableTextView: UIViewRepresentable {
         var version = ""
         weak var commentOverlay: ParagraphCommentOverlayView?
         private var lastRatio: Double = -1
+        private var commentOverlayRetryCount = 0
 
         init(_ parent: ScrollableTextView) {
             self.parent = parent
         }
 
         func updateCommentOverlay(in textView: UITextView) {
+            guard textView.bounds.width > 1, textView.bounds.height > 1 else {
+                guard commentOverlayRetryCount < 6 else { return }
+                commentOverlayRetryCount += 1
+                DispatchQueue.main.async { [weak self, weak textView] in
+                    guard let self, let textView else { return }
+                    self.updateCommentOverlay(in: textView)
+                }
+                return
+            }
+            commentOverlayRetryCount = 0
             let overlay: ParagraphCommentOverlayView
             if let existing = commentOverlay {
                 overlay = existing

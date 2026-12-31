@@ -46,14 +46,13 @@ enum ParagraphCommentStyle: String, Codable, CaseIterable, Identifiable, Sendabl
 
     func size(for count: Int) -> CGSize {
         let label = ParagraphCommentStyle.label(for: count)
-        let textWidth = CGFloat(label.count) * fontSize * 0.62
+        let textWidth = CGFloat(label.count) * fontSize * 0.55
         return CGSize(width: ceil(textWidth + horizontalPadding * 2),
                       height: height)
     }
 
     static func label(for count: Int) -> String {
-        let value = max(0, count)
-        return value > 99 ? "99+" : "\(value)"
+        "\(max(0, count))"
     }
 }
 
@@ -74,13 +73,13 @@ enum ParagraphCommentBubblePlacement {
                        bubbleSize: CGSize,
                        gap: CGFloat = 3) -> CGPoint? {
         guard startRect.width > 0, bubbleSize.width > 0 else { return nil }
-        if startRect.minX >= bubbleSize.width + gap {
-            return CGPoint(x: startRect.minX - bubbleSize.width - gap,
-                           y: startRect.midY - bubbleSize.height / 2)
-        }
         if let endRect, textWidth - endRect.maxX >= bubbleSize.width + gap {
             return CGPoint(x: endRect.maxX + gap,
                            y: endRect.midY - bubbleSize.height / 2)
+        }
+        if startRect.minX >= bubbleSize.width + gap {
+            return CGPoint(x: startRect.minX - bubbleSize.width - gap,
+                           y: startRect.midY - bubbleSize.height / 2)
         }
         return nil
     }

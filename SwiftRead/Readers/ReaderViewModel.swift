@@ -1374,6 +1374,8 @@ final class ReaderViewModel: ObservableObject {
               chapters.indices.contains(currentChapter),
               let content = contents[currentChapter] else { return }
         paragraphComments.load(link: book.remoteLink,
+                               bookTitle: book.title,
+                               author: book.author,
                                chapterIndex: currentChapter,
                                chapterHref: chapters[currentChapter].href,
                                chapterTitle: chapters[currentChapter].title,
