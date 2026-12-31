@@ -13,6 +13,8 @@ enum CacheKind: String, CaseIterable, Identifiable, Sendable {
     case comicPages
     /// 远程章节正文（`Caches/RemoteChapters`）。
     case remoteChapters
+    /// 起点段评摘要、段落映射与已加载评论页（`Caches/ParagraphComments`）。
+    case paragraphComments
     /// 书源封面 / 书源图片（`Caches/RemoteCovers`）。
     case sourceImages
     /// EPUB 解压资源（`Application Support/EPUBCache`）。
@@ -31,6 +33,7 @@ enum CacheKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .comicPages: return "漫画图片缓存"
         case .remoteChapters: return "章节正文缓存"
+        case .paragraphComments: return "段评缓存"
         case .sourceImages: return "书源图片缓存"
         case .epubResources: return "EPUB 解析缓存"
         case .txtIndex: return "TXT 章节索引"
@@ -43,7 +46,7 @@ enum CacheKind: String, CaseIterable, Identifiable, Sendable {
     var group: CacheGroup {
         switch self {
         case .comicPages: return .comic
-        case .remoteChapters: return .novel
+        case .remoteChapters, .paragraphComments: return .novel
         case .sourceImages: return .shared
         case .epubResources, .txtIndex: return .novel
         case .urlCache, .temporary: return .other
@@ -144,6 +147,7 @@ enum CachePolicyDefaults {
         switch kind {
         case .comicPages: return .daysAfterLastAccess(7)
         case .remoteChapters: return .daysAfterLastAccess(7)
+        case .paragraphComments: return .hoursAfterLastAccess(12)
         case .sourceImages: return .daysAfterLastAccess(30)
         case .epubResources: return .daysAfterLastAccess(30)
         case .txtIndex: return .daysAfterLastAccess(30)

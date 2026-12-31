@@ -94,6 +94,9 @@ struct PageTextView: UIViewRepresentable {
     let onMenuRequest: (String, NSRange, CGRect?) -> Void
     let onMenuDismiss: () -> Void
     let onSelectionChanged: (Bool) -> Void
+    var commentMarkers: [ParagraphCommentMarker] = []
+    var commentStyle: ParagraphCommentStyle = .rounded
+    var onCommentTap: ((ParagraphCommentMarker) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -125,6 +128,10 @@ struct PageTextView: UIViewRepresentable {
 
         context.coordinator.textView = textView
         context.coordinator.overlay = overlay
+
+        let commentOverlay = ParagraphCommentOverlayView(frame: textView.bounds)
+        textView.addSubview(commentOverlay)
+        context.coordinator.commentOverlay = commentOverlay
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tap.delegate = context.coordinator
@@ -173,10 +180,13 @@ struct PageTextView: UIViewRepresentable {
             context.coordinator.clearSelection()
             context.coordinator.apply(attributed, to: textView)
         }
+        context.coordinator.updateCommentOverlay(in: textView, scrollsWithContent: false)
     }
 
     static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {
         coordinator.clearSelection()
+        coordinator.commentOverlay?.removeFromSuperview()
+        coordinator.commentOverlay = nil
         if ReaderActiveSelection.textView === uiView {
             ReaderActiveSelection.textView = nil
         }
@@ -187,6 +197,7 @@ struct PageTextView: UIViewRepresentable {
         var version: String = ""
         weak var textView: UITextView?
         weak var overlay: SelectionOverlayView?
+        weak var commentOverlay: ParagraphCommentOverlayView?
 
         private var selectedRange: NSRange?
         private var longPressAnchor: NSRange?
@@ -204,6 +215,29 @@ struct PageTextView: UIViewRepresentable {
             textView.attributedText = attributed
             textView.contentOffset = offset
             overlay?.frame = textView.bounds
+        }
+
+        func updateCommentOverlay(in textView: UITextView, scrollsWithContent: Bool) {
+            guard let onCommentTap = parent.onCommentTap else {
+                commentOverlay?.isHidden = true
+                return
+            }
+            let overlay: ParagraphCommentOverlayView
+            if let existing = commentOverlay {
+                overlay = existing
+            } else {
+                overlay = ParagraphCommentOverlayView(frame: textView.bounds)
+                textView.addSubview(overlay)
+                commentOverlay = overlay
+            }
+            textView.layoutIfNeeded()
+            overlay.configure(markers: parent.commentMarkers,
+                              theme: parent.theme,
+                              style: parent.commentStyle,
+                              textView: textView,
+                              scrollsWithContent: scrollsWithContent,
+                              onTap: onCommentTap)
+            textView.bringSubviewToFront(overlay)
         }
 
         // MARK: - 选区
@@ -429,6 +463,16 @@ struct PageTextView: UIViewRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldReceive touch: UITouch) -> Bool {
+            var view: UIView? = touch.view
+            while let current = view {
+                if current is ParagraphCommentOverlayView { return false }
+                view = current.superview
+            }
+            return true
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {

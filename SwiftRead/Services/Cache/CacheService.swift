@@ -254,6 +254,8 @@ final class CacheService: ObservableObject {
         switch kind {
         case .remoteChapters:
             return RemoteChapterReadProtection.shared.protectedPaths()
+        case .paragraphComments:
+            return []
         default:
             return []
         }
@@ -269,6 +271,9 @@ final class CacheService: ObservableObject {
         case .remoteChapters:
             // 正文缓存没有常驻下载任务，无需额外处理。
             break
+        case .paragraphComments:
+            await QidianCommentService.shared.cancelAll()
+            await ParagraphCommentCache.shared.removeAllMemory()
         case .sourceImages:
             break
         default:
@@ -287,6 +292,8 @@ final class CacheService: ObservableObject {
             CoverImageCache.clear()
         case .urlCache:
             URLCache.shared.removeAllCachedResponses()
+        case .paragraphComments:
+            await ParagraphCommentCache.shared.removeAllMemory()
         default:
             break
         }

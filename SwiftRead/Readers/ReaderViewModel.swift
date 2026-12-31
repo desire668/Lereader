@@ -24,6 +24,7 @@ struct PageSnapshot: Identifiable {
     let version: String
     /// 页面顶部留白：章节标题是本页首段且没有 Logo 时，用它实现「标题上边距」。
     var topInset: CGFloat = 0
+    var paragraphCommentMarkers: [ParagraphCommentMarker] = []
 
     var overallProgress: Double {
         let chapterFraction = Double(pageIndex) / Double(max(pageCount, 1))
@@ -88,6 +89,10 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var purificationVersion = "none"
     /// 替换净化开关（全局持久化）。
     @Published private(set) var purificationEnabled: Bool
+    /// 当前书籍的段评开关。
+    @Published private(set) var paragraphCommentsEnabled: Bool
+    /// 当前章节匹配成功的段评锚点（章节纯文本坐标）。
+    @Published private(set) var paragraphCommentAnchors: [ParagraphCommentAnchor] = []
     /// 阅读设置面板的统一数据适配层（与设置 Tab 共用同一模型）。
     private(set) var settingsModel: ReaderSettingsModel?
     /// 每章排版状态，供 UI 展示与失败重试。
@@ -100,6 +105,7 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var browserVerificationRequest: BrowserVerificationRequest?
 
     private(set) var document: BookDocument?
+    let paragraphComments: ParagraphCommentCoordinator
     private var context: ModelContext?
     private var themeManager: ThemeManager?
     private var appSettings: AppSettings?
@@ -150,12 +156,16 @@ final class ReaderViewModel: ObservableObject {
     private var sessionStart = Date()
     private var savedTime: TimeInterval = 0
     private var settingsCancellable: AnyCancellable?
+    private var paragraphCommentCancellables = Set<AnyCancellable>()
 
     init(book: Book,
          startChapter: Int? = nil,
          startChapterKey: String? = nil,
          startOffset: Int? = nil) {
         self.book = book
+        let paragraphComments = ParagraphCommentCoordinator(bookID: book.id)
+        self.paragraphComments = paragraphComments
+        self.paragraphCommentsEnabled = paragraphComments.isEnabled
         self.settings = ReadingSettings()
         self.initialChapter = startChapter
         self.initialChapterKey = startChapterKey
@@ -239,6 +249,24 @@ final class ReaderViewModel: ObservableObject {
                     self?.applyUnifiedSettings(newSettings)
                 }
             }
+        paragraphComments.$anchors
+            .sink { [weak self] anchors in
+                guard let self else { return }
+                self.paragraphCommentAnchors = anchors
+                if self.currentSnapshot != nil {
+                    self.refreshCurrentPage()
+                }
+            }
+            .store(in: &paragraphCommentCancellables)
+        paragraphComments.$isEnabled
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                self.paragraphCommentsEnabled = enabled
+                if self.currentSnapshot != nil {
+                    self.refreshCurrentPage()
+                }
+            }
+            .store(in: &paragraphCommentCancellables)
     }
 
     /// 打开设置面板前同步系统外观状态。
@@ -315,6 +343,8 @@ final class ReaderViewModel: ObservableObject {
     /// 旧来源的内容缓存已由 M16 提交流程清理，这里不会再读到旧正文。
     func reloadAfterSourceSwitch() async {
         guard book.isRemote else { return }
+        paragraphComments.resetForSourceChange()
+        paragraphCommentAnchors = []
         saveTask?.cancel()
         neighborTask?.cancel()
         cancelChapterPreload()
@@ -379,6 +409,7 @@ final class ReaderViewModel: ObservableObject {
     func close() {
         neighborTask?.cancel()
         cancelChapterPreload()
+        paragraphComments.cancel()
         document?.clearActiveReadingChapter()
         saveTask?.cancel()
         settingsCancellable?.cancel()
@@ -707,6 +738,7 @@ final class ReaderViewModel: ObservableObject {
     }
 
     private func refreshCurrentPage() {
+        loadParagraphCommentsIfNeeded()
         guard let ranges = pageRanges(for: currentChapter), !ranges.isEmpty else {
             // 正在准备或排版失败：保留上一页内容，避免闪成空白页。
             if currentSnapshot == nil {
@@ -759,12 +791,18 @@ final class ReaderViewModel: ObservableObject {
                                               theme: theme,
                                               highlights: chapterHighlights,
                                               searchHighlight: searchHighlight)
+        let commentMarkers = paragraphCommentMarkersForPage(chapter: chapter,
+                                                            pageRange: range,
+                                                            pageLength: attributed.length)
         let highlightKey = highlights.filter { $0.chapterIndex == chapter }.map { "\($0.location)-\($0.length)" }.joined(separator: ",")
         let searchKey = searchHighlight.map { "\($0.location)-\($0.length)" } ?? ""
+        let commentKey = commentMarkers.map {
+            "\($0.segmentID)-\($0.localLocation)-\($0.localLength)-\($0.count)"
+        }.joined(separator: ",")
         // 版本必须包含页面尺寸：旋转后分页范围与正文区域都变了，
         // 若版本相同，UIPageViewController 会认为「还是同一页」而不重建宿主，
         // 继续显示旧尺寸切出来的正文 —— 表现为横屏丢行、返回上一页又正常。
-        let version = "\(chapter)-\(page)|\(settings.layoutSignature)|\(Int(pageSize.width))x\(Int(pageSize.height))|\(theme.id)|\(chapterHighlights.count)|\(highlightKey)|\(searchKey)|\(purificationVersion)|r\(contentRevision)"
+        let version = "\(chapter)-\(page)|\(settings.layoutSignature)|\(Int(pageSize.width))x\(Int(pageSize.height))|\(theme.id)|\(chapterHighlights.count)|\(highlightKey)|\(searchKey)|\(purificationVersion)|r\(contentRevision)|pc\(commentKey)"
         return PageSnapshot(chapterIndex: chapter,
                             chapterCount: chapters.count,
                             pageIndex: page,
@@ -772,7 +810,8 @@ final class ReaderViewModel: ObservableObject {
                             chapterTitle: content.title,
                             attributed: attributed,
                             version: version,
-                            topInset: page == 0 ? firstPageTopInset(for: chapter) : 0)
+                            topInset: page == 0 ? firstPageTopInset(for: chapter) : 0,
+                            paragraphCommentMarkers: commentMarkers)
     }
 
     private func updateProgress() {
@@ -1308,6 +1347,7 @@ final class ReaderViewModel: ObservableObject {
     /// 滚动模式：返回当前章节带主题颜色的富文本与起始字符偏移。
     func loadScrollChapter() async -> (content: NSAttributedString, offset: Int)? {
         guard await prepareChapter(currentChapter), let styled = styledContents[currentChapter] else { return nil }
+        loadParagraphCommentsIfNeeded()
         let mutable = NSMutableAttributedString(attributedString: styled)
         PageComposer.applyColors(mutable, theme: theme)
         let offset = pendingAnchor
@@ -1316,6 +1356,82 @@ final class ReaderViewModel: ObservableObject {
     }
 
     // MARK: - 替换净化
+
+    /// 阅读页更多菜单中的「段评」开关：按书籍独立持久化，关闭只隐藏气泡并取消请求，不清缓存。
+    func setParagraphCommentsEnabled(_ enabled: Bool) {
+        paragraphComments.setEnabled(enabled)
+        paragraphCommentsEnabled = paragraphComments.isEnabled
+        if enabled {
+            loadParagraphCommentsIfNeeded()
+        } else {
+            paragraphCommentAnchors = []
+            if currentSnapshot != nil { refreshCurrentPage() }
+        }
+    }
+
+    private func loadParagraphCommentsIfNeeded() {
+        guard paragraphComments.isEnabled,
+              chapters.indices.contains(currentChapter),
+              let content = contents[currentChapter] else { return }
+        paragraphComments.load(link: book.remoteLink,
+                               chapterIndex: currentChapter,
+                               chapterHref: chapters[currentChapter].href,
+                               chapterTitle: chapters[currentChapter].title,
+                               includeChapterTitle: settings.showChapterTitle,
+                               readerText: content.plainText)
+    }
+
+    private func paragraphCommentMarkersForPage(chapter: Int,
+                                                pageRange: NSRange,
+                                                pageLength: Int) -> [ParagraphCommentMarker] {
+        guard paragraphComments.isEnabled,
+              let reference = paragraphComments.currentReference,
+              chapters.indices.contains(chapter),
+              pageLength > 0 else { return [] }
+        let chapterTitle = paragraphComments.currentChapterTitle.isEmpty
+            ? chapters[chapter].title
+            : paragraphComments.currentChapterTitle
+        let pageEnd = NSMaxRange(pageRange)
+        return paragraphCommentAnchors.compactMap { anchor in
+            guard anchor.count > 0, anchor.length > 0 else { return nil }
+            let paragraphEnd = anchor.location + anchor.length
+            guard paragraphEnd > pageRange.location,
+                  paragraphEnd <= pageEnd else { return nil }
+            let localStart = max(0, anchor.location - pageRange.location)
+            let localEnd = min(pageLength, paragraphEnd - pageRange.location)
+            guard localEnd > localStart else { return nil }
+            return ParagraphCommentMarker(bookID: book.id,
+                                          reference: reference,
+                                          segmentID: anchor.segmentID,
+                                          localLocation: localStart,
+                                          localLength: localEnd - localStart,
+                                          paragraphText: anchor.paragraphText,
+                                          count: anchor.count,
+                                          isHot: anchor.isHot,
+                                          chapterTitle: chapterTitle)
+        }
+    }
+
+    /// 滚动模式直接渲染整章富文本，段评锚点与章节坐标一致。
+    var chapterParagraphCommentMarkers: [ParagraphCommentMarker] {
+        guard paragraphComments.isEnabled,
+              let reference = paragraphComments.currentReference,
+              chapters.indices.contains(currentChapter) else { return [] }
+        let chapterTitle = paragraphComments.currentChapterTitle.isEmpty
+            ? chapters[currentChapter].title
+            : paragraphComments.currentChapterTitle
+        return paragraphCommentAnchors.filter { $0.count > 0 && $0.length > 0 }.map {
+            ParagraphCommentMarker(bookID: book.id,
+                                   reference: reference,
+                                   segmentID: $0.segmentID,
+                                   localLocation: $0.location,
+                                   localLength: $0.length,
+                                   paragraphText: $0.paragraphText,
+                                   count: $0.count,
+                                   isHot: $0.isHot,
+                                   chapterTitle: chapterTitle)
+        }
+    }
 
     /// 重新读取规则并应用到原始正文。返回规则指纹是否发生变化。
     @discardableResult

@@ -29,6 +29,7 @@ struct ReaderContainerView: View {
     @State private var detailRoute: BookDetailRoute?
     @State private var noteDraft: ReaderNoteDraft?
     @State private var purifyRequest: ReaderPurifyRequest?
+    @State private var paragraphCommentDetail: ParagraphCommentMarker?
     @State private var selectionMenu: ReaderSelectionMenuState?
     @State private var hideTask: Task<Void, Never>?
     @State private var sliderValue: Double = 0
@@ -240,6 +241,12 @@ struct ReaderContainerView: View {
                 .presentationBackground(vm.theme.background)
                 .presentationDragIndicator(.visible)
         }
+        .sheet(item: $paragraphCommentDetail) { marker in
+            ParagraphCommentSheet(marker: marker, theme: vm.theme)
+                .presentationDetents([.medium, .large])
+                .presentationBackground(vm.theme.background)
+                .presentationDragIndicator(.visible)
+        }
     }
 
     // MARK: - 内容
@@ -264,7 +271,8 @@ struct ReaderContainerView: View {
                              },
                              onImageTap: { preview, _ in
                                  presentImage(preview)
-                             })
+                             },
+                             onCommentTap: presentParagraphComment)
                 .padding(.top, insets.top)
                 .padding(.bottom, insets.bottom)
         } else if vm.settings.transitionType == .curl {
@@ -290,6 +298,7 @@ struct ReaderContainerView: View {
                                       onImageTap: { preview, _ in
                                           presentImage(preview)
                                       },
+                                      onCommentTap: presentParagraphComment,
                                       onTapAction: { point in
                                           handleCurlTap(point, size: size)
                                       })
@@ -310,7 +319,7 @@ struct ReaderContainerView: View {
                 if selectionMenu != nil { selectionMenu = nil }
             }, onImageTap: { preview, _ in
                 presentImage(preview)
-            })
+            }, onCommentTap: presentParagraphComment)
         }
     }
 
@@ -576,6 +585,10 @@ struct ReaderContainerView: View {
                                      set: { vm.setPurificationEnabled($0) })) {
                     Label("替换净化", systemImage: "wand.and.stars")
                 }
+                Toggle(isOn: Binding(get: { vm.paragraphCommentsEnabled },
+                                     set: { vm.setParagraphCommentsEnabled($0) })) {
+                    Label("段评", systemImage: "text.bubble")
+                }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 16, weight: .semibold))
@@ -829,6 +842,11 @@ struct ReaderContainerView: View {
             withAnimation(.easeInOut(duration: 0.18)) { vm.showChrome = false }
         }
         imagePreview = preview
+    }
+
+    private func presentParagraphComment(_ marker: ParagraphCommentMarker) {
+        selectionMenu = nil
+        paragraphCommentDetail = marker
     }
 
     private func updateBrightness() {        guard vm.settings.brightnessFollowTheme || appSettings.dimBrightnessInDarkTheme else {

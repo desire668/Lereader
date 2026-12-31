@@ -346,7 +346,8 @@ final class WebContextService {
                     headers: [String: String] = [:],
                     timeout: TimeInterval = 30,
                     settleTimeout: TimeInterval = 8,
-                    script: String? = nil) async throws -> WebContextRenderedPage {
+                    script: String? = nil,
+                    sessionKey: String? = nil) async throws -> WebContextRenderedPage {
         guard let page = WebContextPage.normalize(urlString) else {
             throw WebContextError.invalidPageURL(urlString)
         }
@@ -357,7 +358,7 @@ final class WebContextService {
             BookSourceService.shared.resolvedHeadersCached(for: $0)
         } ?? [:]
         let mergedHeaders = BookSourceNetwork.mergeHeaders(base: baseHeaders, override: headers)
-        let sourceKey = source?.cookieScope ?? ""
+        let sourceKey = sessionKey ?? source?.cookieScope ?? ""
 
         return try await WebContextPool.shared.withSession(
             for: sourceKey, policy: .standard

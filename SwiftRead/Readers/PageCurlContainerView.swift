@@ -30,6 +30,7 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     let onSelectionMenuRequest: (String, NSRange, CGRect?, Bool) -> Void
     let onSelectionMenuDismiss: () -> Void
     let onImageTap: (ReaderImagePreview, CGRect) -> Void
+    let onCommentTap: (ParagraphCommentMarker) -> Void
     /// 点按分发：坐标为容器（整页）坐标，容器层按 tapZones 求值。
     let onTapAction: (CGPoint) -> Void
 
@@ -106,7 +107,8 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                                 onPurifyRequest: parent.onPurifyRequest,
                                 onSelectionMenuRequest: parent.onSelectionMenuRequest,
                                 onSelectionMenuDismiss: parent.onSelectionMenuDismiss,
-                                onImageTap: parent.onImageTap)
+                                onImageTap: parent.onImageTap,
+                                onCommentTap: parent.onCommentTap)
         }
 
         // MARK: UIPageViewControllerDataSource
@@ -269,6 +271,7 @@ final class CurlPageHost: UIViewController {
     private let onSelectionMenuRequest: (String, NSRange, CGRect?, Bool) -> Void
     private let onSelectionMenuDismiss: () -> Void
     private let onImageTap: (ReaderImagePreview, CGRect) -> Void
+    private let onCommentTap: (ParagraphCommentMarker) -> Void
     private var host: UIHostingController<AnyView>?
 
     init(snapshot: PageSnapshot,
@@ -280,7 +283,8 @@ final class CurlPageHost: UIViewController {
          onPurifyRequest: @escaping (String) -> Void,
          onSelectionMenuRequest: @escaping (String, NSRange, CGRect?, Bool) -> Void,
          onSelectionMenuDismiss: @escaping () -> Void,
-         onImageTap: @escaping (ReaderImagePreview, CGRect) -> Void) {
+         onImageTap: @escaping (ReaderImagePreview, CGRect) -> Void,
+         onCommentTap: @escaping (ParagraphCommentMarker) -> Void) {
         self.snapshot = snapshot
         self.vm = vm
         self.availableSize = availableSize
@@ -291,6 +295,7 @@ final class CurlPageHost: UIViewController {
         self.onSelectionMenuRequest = onSelectionMenuRequest
         self.onSelectionMenuDismiss = onSelectionMenuDismiss
         self.onImageTap = onImageTap
+        self.onCommentTap = onCommentTap
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -361,7 +366,8 @@ final class CurlPageHost: UIViewController {
                                     // 页眉 / 页脚区域由宿主 tap 统一分发（九宫格语义），
                                     // 这里不再另发一次，否则一次点击会被处理两遍。
                                 },
-                                onImageTap: onImageTap)
+                                onImageTap: onImageTap,
+                                onCommentTap: onCommentTap)
         let hosting = UIHostingController(rootView: AnyView(unit))
         hosting.view.backgroundColor = UIColor(vm.theme.background)
         hosting.sizingOptions = []

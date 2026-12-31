@@ -8,6 +8,7 @@ struct ScrollReaderView: View {
     let onSelectionMenuRequest: (String, NSRange, CGRect?) -> Void
     let onSelectionMenuDismiss: () -> Void
     let onImageTap: (ReaderImagePreview, CGRect) -> Void
+    let onCommentTap: (ParagraphCommentMarker) -> Void
 
     @State private var content: NSAttributedString?
     @State private var initialOffset = 0
@@ -31,6 +32,9 @@ struct ScrollReaderView: View {
                                    dictionaryEnabled: vm.settings.dictionaryEnabled,
                                    onTap: toggleChrome,
                                    onImageTap: onImageTap,
+                                   commentMarkers: vm.chapterParagraphCommentMarkers,
+                                   commentStyle: ParagraphCommentConfiguration.standard.style,
+                                   onCommentTap: onCommentTap,
                                    onPurify: onPurifyRequest,
                                    onMenuRequest: onSelectionMenuRequest,
                                    onSelectionChanged: { active in
@@ -93,6 +97,9 @@ private struct ScrollableTextView: UIViewRepresentable {
     let dictionaryEnabled: Bool
     let onTap: () -> Void
     let onImageTap: (ReaderImagePreview, CGRect) -> Void
+    let commentMarkers: [ParagraphCommentMarker]
+    let commentStyle: ParagraphCommentStyle
+    let onCommentTap: (ParagraphCommentMarker) -> Void
     let onPurify: (String) -> Void
     let onMenuRequest: (String, NSRange, CGRect?) -> Void
     let onSelectionChanged: (Bool) -> Void
@@ -114,6 +121,10 @@ private struct ScrollableTextView: UIViewRepresentable {
         textView.delegate = context.coordinator
         textView.attributedText = attributed
 
+        let commentOverlay = ParagraphCommentOverlayView(frame: textView.bounds)
+        textView.addSubview(commentOverlay)
+        context.coordinator.commentOverlay = commentOverlay
+
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tap.delegate = context.coordinator
         tap.cancelsTouchesInView = false
@@ -123,6 +134,7 @@ private struct ScrollableTextView: UIViewRepresentable {
         if initialCharacterOffset > 0 {
             context.coordinator.scroll(to: initialCharacterOffset, in: textView)
         }
+        context.coordinator.updateCommentOverlay(in: textView)
         return textView
     }
 
@@ -135,29 +147,51 @@ private struct ScrollableTextView: UIViewRepresentable {
             textView.isSelectable = selectionEnabled
             if !selectionEnabled { textView.selectedRange = NSRange(location: 0, length: 0) }
         }
-        guard context.coordinator.version != version else { return }
-        context.coordinator.version = version
+        if context.coordinator.version != version {
+            context.coordinator.version = version
 
-        let maxOffset = max(1, textView.contentSize.height - textView.bounds.height)
-        let ratio = min(max(textView.contentOffset.y / maxOffset, 0), 1)
-        let priorSelection = textView.selectedRange
-        textView.attributedText = attributed
-        if priorSelection.length > 0, NSMaxRange(priorSelection) <= attributed.length {
-            textView.selectedRange = priorSelection
+            let maxOffset = max(1, textView.contentSize.height - textView.bounds.height)
+            let ratio = min(max(textView.contentOffset.y / maxOffset, 0), 1)
+            let priorSelection = textView.selectedRange
+            textView.attributedText = attributed
+            if priorSelection.length > 0, NSMaxRange(priorSelection) <= attributed.length {
+                textView.selectedRange = priorSelection
+            }
+            DispatchQueue.main.async {
+                let newMax = max(0, textView.contentSize.height - textView.bounds.height)
+                textView.setContentOffset(CGPoint(x: 0, y: CGFloat(ratio) * newMax), animated: false)
+            }
         }
-        DispatchQueue.main.async {
-            let newMax = max(0, textView.contentSize.height - textView.bounds.height)
-            textView.setContentOffset(CGPoint(x: 0, y: CGFloat(ratio) * newMax), animated: false)
-        }
+        context.coordinator.updateCommentOverlay(in: textView)
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         var parent: ScrollableTextView
         var version = ""
+        weak var commentOverlay: ParagraphCommentOverlayView?
         private var lastRatio: Double = -1
 
         init(_ parent: ScrollableTextView) {
             self.parent = parent
+        }
+
+        func updateCommentOverlay(in textView: UITextView) {
+            let overlay: ParagraphCommentOverlayView
+            if let existing = commentOverlay {
+                overlay = existing
+            } else {
+                overlay = ParagraphCommentOverlayView(frame: textView.bounds)
+                textView.addSubview(overlay)
+                commentOverlay = overlay
+            }
+            textView.layoutIfNeeded()
+            overlay.configure(markers: parent.commentMarkers,
+                              theme: parent.theme,
+                              style: parent.commentStyle,
+                              textView: textView,
+                              scrollsWithContent: true,
+                              onTap: parent.onCommentTap)
+            textView.bringSubviewToFront(overlay)
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
@@ -165,6 +199,10 @@ private struct ScrollableTextView: UIViewRepresentable {
             // 选择文字期间不响应点击，避免选区被清除或误滚动。
             guard textView.selectedRange.length == 0 else { return }
             let location = gesture.location(in: textView)
+            if let overlay = commentOverlay,
+               overlay.containsBubble(at: overlay.convert(location, from: textView)) {
+                return
+            }
             // 插图优先：命中图片就打开全屏，不再切换工具栏或滚动。
             if let hit = PageImageHitTest.hit(at: location, in: textView) {
                 parent.onImageTap(ReaderImagePreview(image: hit.image, source: hit.source), hit.rect)
@@ -176,6 +214,16 @@ private struct ScrollableTextView: UIViewRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldReceive touch: UITouch) -> Bool {
+            var view: UIView? = touch.view
+            while let current = view {
+                if current is ParagraphCommentOverlayView { return false }
+                view = current.superview
+            }
+            return true
         }
 
         func textView(_ textView: UITextView,

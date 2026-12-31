@@ -24,6 +24,7 @@ struct PageUnitView: View {
     let onSelectionChanged: (Bool) -> Void
     let onChromeTap: () -> Void
     var onImageTap: ((ReaderImagePreview, CGRect) -> Void)? = nil
+    var onCommentTap: ((ParagraphCommentMarker) -> Void)? = nil
 
     private var horizontalPadding: CGFloat { 16 }
 
@@ -70,7 +71,10 @@ struct PageUnitView: View {
                                  onPurify: onPurify,
                                  onMenuRequest: onMenuRequest,
                                  onMenuDismiss: onMenuDismiss,
-                                 onSelectionChanged: onSelectionChanged)
+                                 onSelectionChanged: onSelectionChanged,
+                                 commentMarkers: snapshot.paragraphCommentMarkers,
+                                 commentStyle: ParagraphCommentConfiguration.standard.style,
+                                 onCommentTap: onCommentTap)
                         .frame(width: pageSize.width, height: pageSize.height)
                     Spacer(minLength: 0)
                 }

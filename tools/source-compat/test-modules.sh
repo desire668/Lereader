@@ -40,6 +40,7 @@ ALL_MODULES=(
   IncomingFileTests
   BookSourceImportTests
   ComicGestureTests
+  ParagraphCommentTests
 )
 if [ -f "$TESTS/PerformanceRegressionTests.swift" ]; then
   ALL_MODULES+=(PerformanceRegressionTests)
@@ -145,6 +146,9 @@ cp "$ROOT/SwiftRead/Services/BookSource/"{ComicSourceKind,ComicImageListExtracto
 cp "$ROOT/SwiftRead/Services/BookSource/ComicContentService.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Models/BookContentKind.swift" "$WORK/"
 cp "$ROOT/SwiftRead/Services/BookSource/"{BookContentKindDetector,BookSourceContentKindStore}.swift "$WORK/"
+cp "$ROOT/SwiftRead/ParagraphComment/Models/"*.swift "$WORK/"
+cp "$ROOT/SwiftRead/ParagraphComment/Services/"*.swift "$WORK/"
+cp "$ROOT/SwiftRead/ParagraphComment/Support/"*.swift "$WORK/"
 cp "$ROOT/SwiftRead/Services/Cache/"{CachePolicy,CacheScanner}.swift "$WORK/"
 cp "$TESTS/"{PurifierTypeStubs,BookFileStoreTestStub,TXTIndexerTestStubs}.swift "$WORK/"
 cp "$TESTS/"{OfflineTestSupport,BookSourceTestFactory,RemoteBookTestFactory,TestFixtures}.swift "$WORK/"

@@ -117,6 +117,7 @@ struct CacheScanner: Sendable {
         switch kind {
         case .comicPages: return cachesRoot.appendingPathComponent("ComicPages", isDirectory: true)
         case .remoteChapters: return cachesRoot.appendingPathComponent("RemoteChapters", isDirectory: true)
+        case .paragraphComments: return cachesRoot.appendingPathComponent("ParagraphComments", isDirectory: true)
         case .sourceImages: return cachesRoot.appendingPathComponent("RemoteCovers", isDirectory: true)
         case .epubResources: return epubRoot
         // URLCache 落盘在 `<bundleID>` 子目录里；只统计不直接删（删走系统 API）。
