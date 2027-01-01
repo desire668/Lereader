@@ -301,7 +301,7 @@ extension UnitTests {
         // 19b. 数据库删除隔离：SwiftData 内存库 + 真实 LibraryStore
         await MainActor.run {
             do {
-                let schema = Schema([Book.self, Bookmark.self, Highlight.self, ReadingProgress.self, ReplacementRule.self])
+                let schema = Schema([Book.self, ReadingProgress.self, ReplacementRule.self])
                 let container = try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
                 let context = ModelContext(container)
                 context.autosaveEnabled = false
@@ -316,7 +316,6 @@ extension UnitTests {
                     book.publisher = source
                     context.insert(book)
                     context.insert(ReadingProgress(bookID: book.id, chapterIndex: 1))
-                    context.insert(Bookmark(bookID: book.id, chapterIndex: 0, pageIndex: 0, location: 0, chapterTitle: "章一", previewText: "文"))
                     context.insert(ReplacementRule(name: "r-\(title)-\(source)", findText: "a", replacementText: "b",
                                                    scope: .currentBook, bookID: book.id.uuidString))
                     return book
@@ -355,7 +354,6 @@ extension UnitTests {
                 check("初始：本地 EPUB 数量", "\(count(origin: .local, format: .epub))", "3")
                 check("初始：在线书籍数量", "\(count(origin: .remote))", "5")
                 check("初始：阅读进度数量", "\(countModel(ReadingProgress.self))", "11")
-                check("初始：书签数量", "\(countModel(Bookmark.self))", "11")
                 check("初始：替换规则数量", "\(countModel(ReplacementRule.self))", "12")
 
                 // 删除一本在线书：只允许影响这一本书
@@ -367,7 +365,6 @@ extension UnitTests {
                 check("删在线书：与本地同名 TXT 保留", "\(count(origin: .local, format: .txt, title: "斗破苍穹"))", "1")
                 check("删在线书：与本地同名 EPUB 不受影响", "\(count(origin: .local, format: .epub, title: "斗破苍穹"))", "1")
                 check("删在线书：进度只剩该书", "\(countModel(ReadingProgress.self))", "10")
-                check("删在线书：书签只剩该书", "\(countModel(Bookmark.self))", "10")
                 check("删在线书：书籍规则删除 1 条", "\(countModel(ReplacementRule.self))", "11")
                 let globalAlive = ((try? context.fetch(FetchDescriptor<ReplacementRule>())) ?? [])
                     .contains { $0.scopeRaw == ReplacementScope.global.rawValue }
@@ -388,7 +385,6 @@ extension UnitTests {
                 check("多选删除：EPUB 3→2", "\(count(origin: .local, format: .epub))", "2")
                 check("多选删除：在线 4→3", "\(count(origin: .remote))", "3")
                 check("多选删除：进度 9→7", "\(countModel(ReadingProgress.self))", "7")
-                check("多选删除：书签 9→7", "\(countModel(Bookmark.self))", "7")
                 check("多选删除：文件清理共 4 次（4 本书）", "\(BookFileStore.deletedBookIDs.count)", "4")
 
                 // 删除后重新打开（新 context）：删除结果正确持久化

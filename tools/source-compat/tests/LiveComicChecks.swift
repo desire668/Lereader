@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 /// 真实漫画书源端到端检查（联网，不属于离线测试）。
 ///
@@ -134,13 +135,30 @@ struct LiveComicChecks {
                 for (name, value) in plan.headers {
                     request.setValue(value, forHTTPHeaderField: name)
                 }
-                let (imageData, response) = try await URLSession.shared.data(for: request)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                var (imageData, response) = try await URLSession.shared.data(for: request)
+                var status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 400 || status == 403 ||
+                    ComicImageRequestPolicy.isHTMLResponse(
+                        mimeType: (response as? HTTPURLResponse)?.mimeType,
+                        bodyPrefix: imageData) {
+                    var retry = URLRequest(url: URL(string: firstImage)!)
+                    retry.timeoutInterval = 20
+                    retry.httpShouldHandleCookies = false
+                    for (name, value) in plan.retryHeaders {
+                        retry.setValue(value, forHTTPHeaderField: name)
+                    }
+                    (imageData, response) = try await URLSession.shared.data(for: retry)
+                    status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                }
                 check("首图可下载", status == 200 && !imageData.isEmpty,
                       "HTTP \(status)，\(imageData.count) 字节")
                 check("图片是字节而不是拦截页",
                       !ComicImageRequestPolicy.isHTMLResponse(mimeType: (response as? HTTPURLResponse)?.mimeType,
                                                                bodyPrefix: imageData))
+                let decodable = CGImageSourceCreateWithData(imageData as CFData, nil).flatMap {
+                    CGImageSourceCreateImageAtIndex($0, 0, nil)
+                } != nil
+                check("首图可解码", decodable)
             } catch {
                 print("    链路异常：\(error.localizedDescription)")
                 check("端到端链路可用", false, error.localizedDescription)

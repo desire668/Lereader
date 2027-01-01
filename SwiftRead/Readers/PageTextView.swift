@@ -89,7 +89,6 @@ struct PageTextView: UIViewRepresentable {
     let onTap: (CGPoint, CGSize) -> Void
     /// 点中插图：回传图片、资源标识和它在视图里的位置（用于来源动画）。
     var onImageTap: ((ReaderImagePreview, CGRect) -> Void)? = nil
-    let onNote: (NSRange) -> Void
     let onPurify: (String) -> Void
     let onMenuRequest: (String, NSRange, CGRect?) -> Void
     let onMenuDismiss: () -> Void
@@ -187,9 +186,6 @@ struct PageTextView: UIViewRepresentable {
         coordinator.clearSelection()
         coordinator.commentOverlay?.removeFromSuperview()
         coordinator.commentOverlay = nil
-        if ReaderActiveSelection.textView === uiView {
-            ReaderActiveSelection.textView = nil
-        }
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
@@ -262,14 +258,6 @@ struct PageTextView: UIViewRepresentable {
             overlay?.startHandleCenter = nil
             overlay?.endHandleCenter = nil
             parent.onSelectionChanged(false)
-        }
-
-        func selectAllText() {
-            guard let textView, textView.textStorage.length > 0 else { return }
-            selectedRange = NSRange(location: 0, length: textView.textStorage.length)
-            refreshSelection()
-            parent.onSelectionChanged(true)
-            showMenu()
         }
 
         @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
@@ -437,8 +425,6 @@ struct PageTextView: UIViewRepresentable {
             guard let textView, let range = selectedRange, range.length > 0 else { return }
             let text = (textView.text as NSString).substring(with: range)
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            ReaderActiveSelection.textView = textView
-            ReaderActiveSelection.selectAll = { [weak self] in self?.selectAllText() }
             parent.onMenuRequest(text, range, anchorRect(for: range, in: textView))
         }
 

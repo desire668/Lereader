@@ -53,7 +53,8 @@ struct ComicContentService {
                  source: BookSource,
                  forceRefresh: Bool = false) async -> ComicContentResult {
         let key = Self.cacheKey(chapter: chapter, book: book, source: source)
-        if !forceRefresh, let cached = chapterCache.cachedContent(forKey: key) {
+        if !forceRefresh, let cached = chapterCache.cachedContent(forKey: key),
+           !ComicImageRequestPolicy.hasExpiredSignedURL(cached.imageURLs) {
             return ComicContentResult(content: cached)
         }
         let started = Date()
@@ -69,7 +70,12 @@ struct ComicContentService {
     func cachedContent(for chapter: RemoteChapter,
                        book: RemoteBook,
                        source: BookSource) -> ComicChapterContent? {
-        chapterCache.cachedContent(forKey: Self.cacheKey(chapter: chapter, book: book, source: source))
+        guard let cached = chapterCache.cachedContent(
+            forKey: Self.cacheKey(chapter: chapter, book: book, source: source)),
+              !ComicImageRequestPolicy.hasExpiredSignedURL(cached.imageURLs) else {
+            return nil
+        }
+        return cached
     }
 
     static func cacheKey(chapter: RemoteChapter,
@@ -123,7 +129,7 @@ struct ComicContentService {
 
         let referer = book.bookURL.isEmpty ? source.sourceURL : book.bookURL
         let selfFetchingRule = LegadoRuleEngine.jsBody(contentRule) != nil
-        guard let first = await fetch(spec: spec, source: source, referer: referer,
+        guard var first = await fetch(spec: spec, source: source, referer: referer,
                                       book: book, chapter: chapter,
                                       taskID: taskID,
                                       requestContextKey: requestContextKey,
@@ -144,6 +150,41 @@ struct ComicContentService {
         for reference in references where !reference.headers.isEmpty {
             imageHeaders[reference.url] = reference.headers
         }
+
+        // 有些接口会把带旧 auth_key 的图片地址缓存下来（漫客栈的 format=1&quality=1
+        // 就曾返回已过期签名）。发现图片签名失效时，给章节页加 cache-buster 重取一次，
+        // 让站点重新签发图片地址；不写站点域名判断，任何带签名查询参数的源都适用。
+        if ComicImageRequestPolicy.hasExpiredSignedURL(images),
+           let refreshedURL = ComicImageRequestPolicy.cacheBustedURL(spec.url),
+           refreshedURL != spec.url {
+            var refreshedSpec = spec
+            refreshedSpec.url = refreshedURL
+            if let refreshed = await fetch(spec: refreshedSpec, source: source, referer: referer,
+                                            book: book, chapter: chapter,
+                                            taskID: taskID,
+                                            requestContextKey: requestContextKey,
+                                            allowErrorBody: selfFetchingRule) {
+                let refreshedText = BookSourceService.applyReplaceRegex(
+                    evaluate(contentRule, page: refreshed),
+                    rule: replaceRegex,
+                    context: refreshed.context)
+                let refreshedReferences = ComicImageListExtractor.imageReferences(
+                    fromRaw: refreshedText,
+                    baseURL: refreshed.finalURL)
+                let refreshedImages = refreshedReferences.map(\.url)
+                if !refreshedImages.isEmpty {
+                    first = refreshed
+                    text = refreshedText
+                    references = refreshedReferences
+                    images = refreshedImages
+                    imageHeaders = [:]
+                    for reference in refreshedReferences where !reference.headers.isEmpty {
+                        imageHeaders[reference.url] = reference.headers
+                    }
+                }
+            }
+        }
+
         var visited = Set([spec.requestIdentity])
         var pages = 1
 

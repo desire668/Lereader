@@ -5,9 +5,8 @@ struct ReaderPagedView: View {
     let availableSize: CGSize
     /// 安全区高度：页面背景与翻页动画覆盖整屏，正文仍按安全区内的区域排版。
     let contentInsets: EdgeInsets
-    let onNoteRequest: (NSRange, String) -> Void
     let onPurifyRequest: (String) -> Void
-    let onSelectionMenuRequest: (String, NSRange, CGRect?, Bool) -> Void
+    let onSelectionMenuRequest: (String, NSRange, CGRect?) -> Void
     let onSelectionMenuDismiss: () -> Void
     /// 点中正文插图：打开全屏查看。
     let onImageTap: (ReaderImagePreview, CGRect) -> Void
@@ -103,15 +102,11 @@ struct ReaderPagedView: View {
                      headerHeight: vm.headerHeight,
                      footerHeight: vm.footerHeight,
                      onTap: handleTap,
-                     onNote: { range in
-                         let text = (snapshot.attributed.string as NSString).substring(with: range)
-                         onNoteRequest(range, text)
-                     },
                      onPurify: { text in
                          onPurifyRequest(text)
                      },
                      onMenuRequest: { text, range, anchor in
-                         onSelectionMenuRequest(text, range, anchor, true)
+                         onSelectionMenuRequest(text, range, anchor)
                      },
                      onMenuDismiss: onSelectionMenuDismiss,
                      onSelectionChanged: { active in

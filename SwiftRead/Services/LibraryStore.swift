@@ -61,12 +61,6 @@ enum LibraryStore {
         }
         BookFileStore.deleteFiles(for: book)
 
-        if let bookmarks = try? context.fetch(FetchDescriptor<Bookmark>(predicate: #Predicate { $0.bookID == bookID })) {
-            for bookmark in bookmarks { context.delete(bookmark) }
-        }
-        if let highlights = try? context.fetch(FetchDescriptor<Highlight>(predicate: #Predicate { $0.bookID == bookID })) {
-            for highlight in highlights { context.delete(highlight) }
-        }
         if let progress = try? context.fetch(FetchDescriptor<ReadingProgress>(predicate: #Predicate { $0.bookID == bookID })) {
             for item in progress { context.delete(item) }
         }
@@ -142,46 +136,6 @@ enum LibraryStore {
             context.insert(record)
         }
         try? context.save()
-    }
-
-    static func addBookmark(book: Book,
-                            chapterIndex: Int,
-                            pageIndex: Int,
-                            location: Int,
-                            chapterTitle: String,
-                            preview: String,
-                            note: String = "",
-                            context: ModelContext) -> Bookmark {
-        let bookmark = Bookmark(bookID: book.id,
-                                chapterIndex: chapterIndex,
-                                pageIndex: pageIndex,
-                                location: location,
-                                chapterTitle: chapterTitle,
-                                previewText: preview,
-                                note: note)
-        context.insert(bookmark)
-        try? context.save()
-        return bookmark
-    }
-
-    static func addHighlight(book: Book,
-                             chapterIndex: Int,
-                             location: Int,
-                             length: Int,
-                             text: String,
-                             colorHex: String,
-                             note: String = "",
-                             context: ModelContext) -> Highlight {
-        let highlight = Highlight(bookID: book.id,
-                                  chapterIndex: chapterIndex,
-                                  location: location,
-                                  length: length,
-                                  text: text,
-                                  colorHex: colorHex,
-                                  note: note)
-        context.insert(highlight)
-        try? context.save()
-        return highlight
     }
 
     static func recordReadingTime(_ seconds: TimeInterval, for book: Book, context: ModelContext) {

@@ -3,7 +3,7 @@ import SwiftData
 
 enum PersistenceController {
     static let shared: ModelContainer = {
-        let schema = Schema([Book.self, ReadingProgress.self, Bookmark.self, Highlight.self, ReplacementRule.self])
+        let schema = Schema([Book.self, ReadingProgress.self, ReplacementRule.self])
         let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
         do {
             return try ModelContainer(for: schema, configurations: [configuration])

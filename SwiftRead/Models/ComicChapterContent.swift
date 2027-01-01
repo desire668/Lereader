@@ -9,6 +9,12 @@ import Foundation
 /// 两者绝不互相转换。把 `<img>` HTML 塞进正文字符串会让排版引擎把图片地址当段落文字
 /// 显示出来，既不能看图，也会污染缓存与全文搜索。
 struct ComicChapterContent: Codable, Hashable, Sendable {
+    /// 章节清单缓存格式版本。
+    ///
+    /// 解析规则修复后，旧清单里可能仍留着上一版产出的坏图片地址；版本不匹配时
+    /// 直接让清单失效并重新请求章节页，避免修复只对新章节生效。
+    static let currentSchemaVersion = 2
+
     /// 书源 URL（不是 UUID）：书源重装后 ID 会变，URL 才是稳定身份。
     var sourceId: String
     /// 漫画 ID（站点 `/comic/{id}` 里的数字）。
@@ -27,6 +33,8 @@ struct ComicChapterContent: Codable, Hashable, Sendable {
     var isLocked: Bool
     /// 站点给出的受限说明（仅 isLocked 时有值）。
     var lockedNotice: String?
+    /// 缓存格式版本；旧版本清单没有该字段，读取时视为过期。
+    var schemaVersion: Int?
 
     var totalImages: Int { imageURLs.count }
 
@@ -41,7 +49,8 @@ struct ComicChapterContent: Codable, Hashable, Sendable {
          imageHeaders: [String: [String: String]]? = nil,
          fetchTime: Date = Date(),
          isLocked: Bool = false,
-         lockedNotice: String? = nil) {
+         lockedNotice: String? = nil,
+         schemaVersion: Int = ComicChapterContent.currentSchemaVersion) {
         self.sourceId = sourceId
         self.comicId = comicId
         self.chapterId = chapterId
@@ -51,6 +60,7 @@ struct ComicChapterContent: Codable, Hashable, Sendable {
         self.fetchTime = fetchTime
         self.isLocked = isLocked
         self.lockedNotice = lockedNotice
+        self.schemaVersion = schemaVersion
     }
 }
 

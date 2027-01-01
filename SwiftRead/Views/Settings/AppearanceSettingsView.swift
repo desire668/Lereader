@@ -61,7 +61,6 @@ struct AppearanceSettingsView: View {
 
             Section {
                 Toggle("隐藏「发现」", isOn: $appSettings.hideDiscoverTab)
-                Toggle("隐藏「书签」", isOn: $appSettings.hideBookmarksTab)
                 Toggle("隐藏「搜索」", isOn: $appSettings.hideSearchTab)
             } header: {
                 Text("底部菜单栏")

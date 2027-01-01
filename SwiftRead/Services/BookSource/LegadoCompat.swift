@@ -573,7 +573,23 @@ enum LegadoJSONPath {
     }
 
     static func stringValues(_ path: String, in object: Any) -> [String] {
-        values(path, in: object).compactMap(stringify)
+        var output: [String] = []
+        for value in values(path, in: object) {
+            appendStringValues(value, to: &output)
+        }
+        return output
+    }
+
+    /// 数组在 Legado 规则里是逐项结果（最终按换行拼接），不能整段 JSON
+    /// 当成一个字符串交给后续 JS；`split("\n")` 类规则依赖这里的展开。
+    private static func appendStringValues(_ value: Any, to output: inout [String]) {
+        if let array = value as? [Any] {
+            for element in array {
+                appendStringValues(element, to: &output)
+            }
+        } else if let text = stringify(value) {
+            output.append(text)
+        }
     }
 
     static func stringify(_ value: Any) -> String? {

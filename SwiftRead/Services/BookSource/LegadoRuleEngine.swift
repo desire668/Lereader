@@ -1571,13 +1571,14 @@ enum LegadoRuleEngine {
                 current = current.compactMap { ($0 as? [String: Any])?[token] }
             }
         }
-        return current.map { value in
-            if let s = value as? String { return s }
-            if let n = value as? NSNumber { return n.stringValue }
-            if let dict = value as? [String: Any] {
-                return (try? JSONSerialization.data(withJSONObject: dict)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        var output: [String] = []
+        for value in current {
+            if let array = value as? [Any] {
+                output.append(contentsOf: array.compactMap { LegadoJSONPath.stringify($0) })
+            } else if let text = LegadoJSONPath.stringify(value) {
+                output.append(text)
             }
-            return String(describing: value)
         }
+        return output
     }
 }

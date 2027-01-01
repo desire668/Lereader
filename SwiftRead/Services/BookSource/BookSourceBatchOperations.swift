@@ -55,7 +55,7 @@ enum BookSourceBatchOperations {
         } else {
             lines.append("书架中没有来自这些书源的远程书籍。")
         }
-        lines.append("章节缓存、书签与阅读进度不受影响。删除后无法恢复。")
+        lines.append("章节缓存与阅读进度不受影响。删除后无法恢复。")
         return lines.joined(separator: "\n")
     }
 

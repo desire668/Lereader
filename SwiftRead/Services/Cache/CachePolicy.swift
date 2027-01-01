@@ -56,7 +56,7 @@ enum CacheKind: String, CaseIterable, Identifiable, Sendable {
     /// 是否属于「可再生成的缓存」。
     ///
     /// 全部为 true —— 本枚举刻意只收录可安全清理的目录。
-    /// 用户数据（书籍原文件、封面原图、书源 JSON、Cookie、进度、书签、笔记）
+    /// 用户数据（书籍原文件、封面原图、书源 JSON、Cookie、进度）
     /// **不允许**出现在这里，避免将来有人顺手把它们加进「清理全部」。
     var isRegenerable: Bool { true }
 }

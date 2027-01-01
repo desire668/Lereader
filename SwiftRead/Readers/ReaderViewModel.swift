@@ -34,13 +34,6 @@ struct PageSnapshot: Identifiable {
     var id: String { "\(chapterIndex)-\(pageIndex)-\(version)" }
 }
 
-struct ReaderNoteDraft: Identifiable {
-    let id = UUID()
-    let range: NSRange
-    let text: String
-    var note: String = ""
-}
-
 struct BrowserVerificationRequest: Identifiable, Equatable {
     let id = UUID()
     let chapter: Int
@@ -77,8 +70,6 @@ final class ReaderViewModel: ObservableObject {
     @Published var currentPage = 0
     @Published var showChrome = false
     @Published var searchHighlight: NSRange?
-    @Published private(set) var highlights: [Highlight] = []
-    @Published private(set) var bookmarks: [Bookmark] = []
     @Published var toast: String?
     @Published private(set) var pageSize: CGSize = .zero
     /// 当前章正文刷新中（菜单与页面加载提示用）。
@@ -325,7 +316,6 @@ final class ReaderViewModel: ObservableObject {
                 pendingAnchor = max(0, book.lastReadCharOffset)
                 storedAnchorChapter = currentChapter
             }
-            loadAnnotations()
             sessionStart = Date()
             isLoading = false
             if pageSize.width > 1 {
@@ -346,7 +336,7 @@ final class ReaderViewModel: ObservableObject {
 
     /// 换源成功后原地重开文档：按迁移后的章节键与字符位置定位，不退出阅读器。
     ///
-    /// 只重置「文档 + 排版缓存 + 分页」，阅读设置、书签、笔记、净化规则都不动；
+    /// 只重置「文档 + 排版缓存 + 分页」，阅读设置、净化规则都不动；
     /// 旧来源的内容缓存已由 M16 提交流程清理，这里不会再读到旧正文。
     func reloadAfterSourceSwitch() async {
         guard book.isRemote else { return }
@@ -403,7 +393,6 @@ final class ReaderViewModel: ObservableObject {
                 pendingAnchor = nil
             }
             document.setActiveReadingChapter(currentChapter)
-            loadAnnotations()
             isLoading = false
             await relayout(anchor: pendingAnchor, chapter: currentChapter)
         } catch {
@@ -788,20 +777,15 @@ final class ReaderViewModel: ObservableObject {
               let content = contents[chapter],
               let styled = styledContents[chapter] else { return nil }
         let range = ranges[page]
-        let chapterHighlights = highlights
-            .filter { $0.chapterIndex == chapter }
-            .map { (range: $0.range, colorHex: $0.colorHex) }
         let attributed = PageComposer.compose(pageRange: range,
                                               chapter: content,
                                               styled: styled,
                                               settings: settings,
                                               theme: theme,
-                                              highlights: chapterHighlights,
                                               searchHighlight: searchHighlight)
         let commentMarkers = paragraphCommentMarkersForPage(chapter: chapter,
                                                             pageRange: range,
                                                             pageLength: attributed.length)
-        let highlightKey = highlights.filter { $0.chapterIndex == chapter }.map { "\($0.location)-\($0.length)" }.joined(separator: ",")
         let searchKey = searchHighlight.map { "\($0.location)-\($0.length)" } ?? ""
         let commentKey = commentMarkers.map {
             "\($0.segmentID)-\($0.localLocation)-\($0.localLength)-\($0.count)"
@@ -809,7 +793,7 @@ final class ReaderViewModel: ObservableObject {
         // 版本必须包含页面尺寸：旋转后分页范围与正文区域都变了，
         // 若版本相同，UIPageViewController 会认为「还是同一页」而不重建宿主，
         // 继续显示旧尺寸切出来的正文 —— 表现为横屏丢行、返回上一页又正常。
-        let version = "\(chapter)-\(page)|\(settings.layoutSignature)|\(Int(pageSize.width))x\(Int(pageSize.height))|\(theme.id)|\(chapterHighlights.count)|\(highlightKey)|\(searchKey)|\(purificationVersion)|r\(contentRevision)|pc\(commentKey)|cs\(settings.paragraphCommentStyle.rawValue)"
+        let version = "\(chapter)-\(page)|\(settings.layoutSignature)|\(Int(pageSize.width))x\(Int(pageSize.height))|\(theme.id)|\(searchKey)|\(purificationVersion)|r\(contentRevision)|pc\(commentKey)|cs\(settings.paragraphCommentStyle.rawValue)"
         return PageSnapshot(chapterIndex: chapter,
                             chapterCount: chapters.count,
                             pageIndex: page,
@@ -1488,70 +1472,6 @@ final class ReaderViewModel: ObservableObject {
         guard settings.readingMode == .paged, availableSize.width > 1 else { return }
         let generation = layoutGeneration
         Task { await relayout(anchor: anchor, chapter: currentChapter, generation: generation) }
-    }
-
-    // MARK: - 批注
-
-    func loadAnnotations() {
-        guard let context else { return }
-        let bookID = book.id
-        highlights = (try? context.fetch(FetchDescriptor<Highlight>(predicate: #Predicate { $0.bookID == bookID }))) ?? []
-        bookmarks = (try? context.fetch(FetchDescriptor<Bookmark>(predicate: #Predicate { $0.bookID == bookID }))) ?? []
-        bookmarks.sort { $0.createdAt > $1.createdAt }
-    }
-
-    func addHighlight(localRange: NSRange, text: String, note: String = "") {
-        guard let context, let pageRange = currentPageRange else { return }
-        let global = NSRange(location: pageRange.location + localRange.location, length: localRange.length)
-        let chapterText = contents[currentChapter]?.plainText as NSString?
-        let selected = chapterText?.substring(with: global) ?? text
-        LibraryStore.addHighlight(book: book,
-                                  chapterIndex: currentChapter,
-                                  location: global.location,
-                                  length: global.length,
-                                  text: selected,
-                                  colorHex: theme.accent.hexString,
-                                  note: note,
-                                  context: context)
-        loadAnnotations()
-        refreshCurrentPage()
-        showToast("已高亮")
-    }
-
-    func addBookmark() {
-        guard let context, let snapshot = currentSnapshot, let pageRange = currentPageRange else { return }
-        if bookmarks.contains(where: { $0.chapterIndex == currentChapter && abs($0.location - pageRange.location) < 2 }) {
-            showToast("当前页已添加书签")
-            return
-        }
-        let preview = snapshot.attributed.string
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmed
-            .prefix(60)
-        LibraryStore.addBookmark(book: book,
-                                 chapterIndex: currentChapter,
-                                 pageIndex: currentPage,
-                                 location: pageRange.location,
-                                 chapterTitle: snapshot.chapterTitle,
-                                 preview: String(preview),
-                                 context: context)
-        loadAnnotations()
-        showToast("已添加书签")
-    }
-
-    func deleteBookmark(_ bookmark: Bookmark) {
-        guard let context else { return }
-        context.delete(bookmark)
-        try? context.save()
-        loadAnnotations()
-    }
-
-    func deleteHighlight(_ highlight: Highlight) {
-        guard let context else { return }
-        context.delete(highlight)
-        try? context.save()
-        loadAnnotations()
-        refreshCurrentPage()
     }
 
     func showToast(_ message: String) {

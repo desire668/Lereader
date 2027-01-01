@@ -25,9 +25,8 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     @ObservedObject var vm: ReaderViewModel
     let availableSize: CGSize
     let contentInsets: EdgeInsets
-    let onNoteRequest: (NSRange, String) -> Void
     let onPurifyRequest: (String) -> Void
-    let onSelectionMenuRequest: (String, NSRange, CGRect?, Bool) -> Void
+    let onSelectionMenuRequest: (String, NSRange, CGRect?) -> Void
     let onSelectionMenuDismiss: () -> Void
     let onImageTap: (ReaderImagePreview, CGRect) -> Void
     let onCommentTap: (ParagraphCommentMarker) -> Void
@@ -103,7 +102,6 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                                 availableSize: parent.availableSize,
                                 contentInsets: parent.contentInsets,
                                 onTapAction: parent.onTapAction,
-                                onNoteRequest: parent.onNoteRequest,
                                 onPurifyRequest: parent.onPurifyRequest,
                                 onSelectionMenuRequest: parent.onSelectionMenuRequest,
                                 onSelectionMenuDismiss: parent.onSelectionMenuDismiss,
@@ -266,9 +264,8 @@ final class CurlPageHost: UIViewController {
     private let availableSize: CGSize
     private let contentInsets: EdgeInsets
     private let onTapAction: (CGPoint) -> Void
-    private let onNoteRequest: (NSRange, String) -> Void
     private let onPurifyRequest: (String) -> Void
-    private let onSelectionMenuRequest: (String, NSRange, CGRect?, Bool) -> Void
+    private let onSelectionMenuRequest: (String, NSRange, CGRect?) -> Void
     private let onSelectionMenuDismiss: () -> Void
     private let onImageTap: (ReaderImagePreview, CGRect) -> Void
     private let onCommentTap: (ParagraphCommentMarker) -> Void
@@ -279,9 +276,8 @@ final class CurlPageHost: UIViewController {
          availableSize: CGSize,
          contentInsets: EdgeInsets,
          onTapAction: @escaping (CGPoint) -> Void,
-         onNoteRequest: @escaping (NSRange, String) -> Void,
          onPurifyRequest: @escaping (String) -> Void,
-         onSelectionMenuRequest: @escaping (String, NSRange, CGRect?, Bool) -> Void,
+         onSelectionMenuRequest: @escaping (String, NSRange, CGRect?) -> Void,
          onSelectionMenuDismiss: @escaping () -> Void,
          onImageTap: @escaping (ReaderImagePreview, CGRect) -> Void,
          onCommentTap: @escaping (ParagraphCommentMarker) -> Void) {
@@ -290,7 +286,6 @@ final class CurlPageHost: UIViewController {
         self.availableSize = availableSize
         self.contentInsets = contentInsets
         self.onTapAction = onTapAction
-        self.onNoteRequest = onNoteRequest
         self.onPurifyRequest = onPurifyRequest
         self.onSelectionMenuRequest = onSelectionMenuRequest
         self.onSelectionMenuDismiss = onSelectionMenuDismiss
@@ -332,7 +327,6 @@ final class CurlPageHost: UIViewController {
         host?.view.removeFromSuperview()
         host = nil
         let snapshot = self.snapshot
-        let onNoteRequest = self.onNoteRequest
         let onSelectionMenuDismiss = self.onSelectionMenuDismiss
         let unit = PageUnitView(snapshot: snapshot,
                                 settings: vm.settings,
@@ -349,14 +343,9 @@ final class CurlPageHost: UIViewController {
                                     // 互斥保证单动作，双路径保证正文无死区。
                                     self?.forwardTap(fromBodyPoint: point)
                                 },
-                                onNote: { range in
-                                    let text = (snapshot.attributed.string as NSString)
-                                        .substring(with: range)
-                                    onNoteRequest(range, text)
-                                },
                                 onPurify: { [onPurifyRequest] text in onPurifyRequest(text) },
                                 onMenuRequest: { [onSelectionMenuRequest] text, range, anchor in
-                                    onSelectionMenuRequest(text, range, anchor, true)
+                                    onSelectionMenuRequest(text, range, anchor)
                                 },
                                 onMenuDismiss: onSelectionMenuDismiss,
                                 onSelectionChanged: { active in

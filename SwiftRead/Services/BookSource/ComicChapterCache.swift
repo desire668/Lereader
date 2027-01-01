@@ -66,7 +66,8 @@ final class ComicChapterCache: @unchecked Sendable {
     func cachedContent(forKey key: String, now: Date = Date()) -> ComicChapterContent? {
         lock.lock()
         if let entry = memory[key] {
-            if now.timeIntervalSince(entry.lastAccess) < ttl {
+            if now.timeIntervalSince(entry.lastAccess) < ttl,
+               Self.isCurrentFormat(entry.content) {
                 memory[key] = MemoryEntry(content: entry.content, lastAccess: now)
                 lock.unlock()
                 return entry.content
@@ -82,6 +83,7 @@ final class ComicChapterCache: @unchecked Sendable {
               now.timeIntervalSince(modified) < ttl,
               let data = try? Data(contentsOf: file),
               let content = try? JSONDecoder().decode(ComicChapterContent.self, from: data),
+              Self.isCurrentFormat(content),
               !content.isLocked,
               !content.imageURLs.isEmpty else {
             try? FileManager.default.removeItem(at: file)
@@ -98,7 +100,8 @@ final class ComicChapterCache: @unchecked Sendable {
     }
 
     func store(_ content: ComicChapterContent, forKey key: String) {
-        guard !content.isLocked, !content.imageURLs.isEmpty,
+        guard Self.isCurrentFormat(content),
+              !content.isLocked, !content.imageURLs.isEmpty,
               let data = try? JSONEncoder().encode(content) else { return }
         let file = ComicCacheLayout.chapterManifestURL(root: root, chapterKey: key)
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
@@ -137,5 +140,9 @@ final class ComicChapterCache: @unchecked Sendable {
         for key in memory.sorted(by: { $0.value.lastAccess < $1.value.lastAccess }).prefix(overflow).map(\.key) {
             memory.removeValue(forKey: key)
         }
+    }
+
+    private static func isCurrentFormat(_ content: ComicChapterContent) -> Bool {
+        content.schemaVersion == ComicChapterContent.currentSchemaVersion
     }
 }

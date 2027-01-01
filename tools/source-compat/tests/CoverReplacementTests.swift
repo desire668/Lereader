@@ -309,8 +309,7 @@ extension UnitTests {
 
         await Task { @MainActor in
             do {
-                let schema = Schema([Book.self, Bookmark.self, Highlight.self,
-                                     ReadingProgress.self, ReplacementRule.self])
+                let schema = Schema([Book.self, ReadingProgress.self, ReplacementRule.self])
                 let container = try ModelContainer(
                     for: schema,
                     configurations: ModelConfiguration(isStoredInMemoryOnly: true))

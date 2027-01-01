@@ -17,7 +17,6 @@ struct PageUnitView: View {
     let headerHeight: CGFloat
     let footerHeight: CGFloat
     let onTap: (CGPoint, CGSize) -> Void
-    let onNote: (NSRange) -> Void
     let onPurify: (String) -> Void
     let onMenuRequest: (String, NSRange, CGRect?) -> Void
     let onMenuDismiss: () -> Void
@@ -67,7 +66,6 @@ struct PageUnitView: View {
                                  dictionaryEnabled: settings.dictionaryEnabled,
                                  onTap: onTap,
                                  onImageTap: onImageTap,
-                                 onNote: onNote,
                                  onPurify: onPurify,
                                  onMenuRequest: onMenuRequest,
                                  onMenuDismiss: onMenuDismiss,

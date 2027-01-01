@@ -22,13 +22,11 @@ struct ReaderContainerView: View {
 
     @State private var showTOC = false
     @State private var showSearch = false
-    @State private var searchSeed = ""
     @State private var showSettings = false
-    @State private var showAnnotations = false
     /// 阅读器内的「书籍详情」：复用书架的详情 Sheet。
     @State private var detailRoute: BookDetailRoute?
-    @State private var noteDraft: ReaderNoteDraft?
     @State private var purifyRequest: ReaderPurifyRequest?
+    @State private var sharePayload: ShareQuotePayload?
     @State private var paragraphCommentDetail: ParagraphCommentMarker?
     @State private var selectionMenu: ReaderSelectionMenuState?
     @State private var hideTask: Task<Void, Never>?
@@ -149,8 +147,8 @@ struct ReaderContainerView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showSearch, onDismiss: { searchSeed = "" }) {
-            SearchSheet(vm: vm, initialQuery: searchSeed) { result in
+        .sheet(isPresented: $showSearch) {
+            SearchSheet(vm: vm) { result in
                 showSearch = false
                 Task { await vm.jump(to: result) }
             }
@@ -181,15 +179,6 @@ struct ReaderContainerView: View {
                     .presentationDragIndicator(.visible)
             }
         }
-        .sheet(isPresented: $showAnnotations) {
-            AnnotationsSheet(vm: vm, theme: vm.theme) { location in
-                showAnnotations = false
-                Task { await vm.jumpToLocation(chapter: location.chapter, characterOffset: location.offset) }
-            }
-            .presentationDetents([.medium, .large])
-            .presentationBackground(vm.theme.background)
-            .presentationDragIndicator(.visible)
-        }
         .sheet(item: $detailRoute) { route in
             BookDetailSheet(bookID: route.bookID)
                 .id(route.id)
@@ -218,17 +207,6 @@ struct ReaderContainerView: View {
                 pendingVerificationRetry = presentation.recovery
             }
         }
-        .sheet(item: $noteDraft) { draft in
-            NoteEditorSheet(draft: draft, theme: vm.theme) { text in
-                vm.addHighlight(localRange: draft.range, text: draft.text, note: text)
-                noteDraft = nil
-            } onCancel: {
-                noteDraft = nil
-            }
-            .presentationDetents([.height(300)])
-            .presentationBackground(vm.theme.background)
-            .presentationDragIndicator(.visible)
-        }
         .sheet(item: $purifyRequest, onDismiss: {
             vm.reloadPurification()
         }) { request in
@@ -239,6 +217,11 @@ struct ReaderContainerView: View {
                                       theme: vm.theme)
                 .presentationDetents([.large])
                 .presentationBackground(vm.theme.background)
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $sharePayload) { payload in
+            ShareQuoteSheet(payload: payload)
+                .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
         .sheet(item: $paragraphCommentDetail) { marker in
@@ -269,7 +252,7 @@ struct ReaderContainerView: View {
                                  purifyRequest = ReaderPurifyRequest(text: text)
                              },
                              onSelectionMenuRequest: { text, range, anchor in
-                                 presentSelectionMenu(text: text, range: range, anchor: anchor, canAddNote: false)
+                                 presentSelectionMenu(text: text, range: range, anchor: anchor)
                              },
                              onSelectionMenuDismiss: {
                                  if selectionMenu != nil { selectionMenu = nil }
@@ -288,14 +271,11 @@ struct ReaderContainerView: View {
                 PageCurlContainerView(vm: vm,
                                       availableSize: size,
                                       contentInsets: insets,
-                                      onNoteRequest: { range, text in
-                                          noteDraft = ReaderNoteDraft(range: range, text: text)
-                                      },
                                       onPurifyRequest: { text in
                                           purifyRequest = ReaderPurifyRequest(text: text)
                                       },
-                                      onSelectionMenuRequest: { text, range, anchor, canAddNote in
-                                          presentSelectionMenu(text: text, range: range, anchor: anchor, canAddNote: canAddNote)
+                                      onSelectionMenuRequest: { text, range, anchor in
+                                          presentSelectionMenu(text: text, range: range, anchor: anchor)
                                       },
                                       onSelectionMenuDismiss: {
                                           if selectionMenu != nil { selectionMenu = nil }
@@ -314,12 +294,10 @@ struct ReaderContainerView: View {
                 }
             }
         } else {
-            ReaderPagedView(vm: vm, availableSize: size, contentInsets: insets, onNoteRequest: { range, text in
-                noteDraft = ReaderNoteDraft(range: range, text: text)
-            }, onPurifyRequest: { text in
+            ReaderPagedView(vm: vm, availableSize: size, contentInsets: insets, onPurifyRequest: { text in
                 purifyRequest = ReaderPurifyRequest(text: text)
-            }, onSelectionMenuRequest: { text, range, anchor, canAddNote in
-                presentSelectionMenu(text: text, range: range, anchor: anchor, canAddNote: canAddNote)
+            }, onSelectionMenuRequest: { text, range, anchor in
+                presentSelectionMenu(text: text, range: range, anchor: anchor)
             }, onSelectionMenuDismiss: {
                 if selectionMenu != nil { selectionMenu = nil }
             }, onImageTap: { preview, _ in
@@ -379,8 +357,7 @@ struct ReaderContainerView: View {
                                                  menuSize: CGSize(width: menuWidth, height: menuHeight))
 
                 ReaderSelectionMenuBar(theme: vm.theme,
-                                       dictionaryEnabled: vm.settings.dictionaryEnabled,
-                                       canAddNote: menu.canAddNote) { action in
+                                       dictionaryEnabled: vm.settings.dictionaryEnabled) { action in
                     handleSelectionAction(action, state: menu)
                 }
                 .frame(width: menuWidth, height: menuHeight)
@@ -425,13 +402,12 @@ struct ReaderContainerView: View {
         return CGPoint(x: centerX, y: centerY)
     }
 
-    private func presentSelectionMenu(text: String, range: NSRange, anchor: CGRect?, canAddNote: Bool) {
+    private func presentSelectionMenu(text: String, range: NSRange, anchor: CGRect?) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if vm.showChrome { vm.showChrome = false }
         selectionMenu = ReaderSelectionMenuState(text: text,
                                                 range: range,
-                                                anchor: anchor ?? .zero,
-                                                canAddNote: canAddNote)
+                                                anchor: anchor ?? .zero)
     }
 
     private func handleSelectionAction(_ action: ReaderSelectionMenuAction, state: ReaderSelectionMenuState) {
@@ -445,21 +421,17 @@ struct ReaderContainerView: View {
             openURL(prefix: "https://fanyi.baidu.com/#auto/zh/", query: state.text)
         case .search:
             openURL(prefix: "https://cn.bing.com/search?q=", query: state.text)
+        case .share:
+            sharePayload = ShareQuotePayload(text: state.text,
+                                             bookTitle: book.title,
+                                             author: book.author,
+                                             backgroundHex: vm.theme.backgroundHex,
+                                             textHex: vm.theme.textHex,
+                                             secondaryTextHex: vm.theme.secondaryTextHex,
+                                             accentHex: vm.theme.accentHex,
+                                             date: Date())
         case .purify:
             purifyRequest = ReaderPurifyRequest(text: state.text)
-        case .share:
-            presentShareSheet(text: state.text)
-        case .note:
-            noteDraft = ReaderNoteDraft(range: state.range, text: state.text)
-        case .selectAll:
-            if let selectAll = ReaderActiveSelection.selectAll {
-                selectAll()
-            } else {
-                ReaderActiveSelection.textView?.selectAll(nil)
-            }
-        case .find:
-            searchSeed = state.text
-            showSearch = true
         }
     }
 
@@ -479,15 +451,6 @@ struct ReaderContainerView: View {
         guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: prefix + encoded) else { return }
         UIApplication.shared.open(url)
-    }
-
-    private func presentShareSheet(text: String) {
-        let controller = UIActivityViewController(activityItems: [text], applicationActivities: nil)
-        if let popover = controller.popoverPresentationController {
-            popover.sourceView = topViewController()?.view
-            popover.sourceRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        }
-        presentUIKit(controller)
     }
 
     private func presentUIKit(_ controller: UIViewController) {
@@ -544,9 +507,6 @@ struct ReaderContainerView: View {
                     .lineLimit(1)
             }
             Spacer()
-            barButton(systemName: vm.bookmarks.contains(where: { $0.chapterIndex == vm.currentChapter }) ? "bookmark.fill" : "bookmark") {
-                vm.addBookmark()
-            }
             Menu {
                 Button {
                     detailRoute = BookDetailRoute(bookID: book.id)
@@ -555,12 +515,6 @@ struct ReaderContainerView: View {
                 }
                 // 只有远程书籍有「来源」可换，本地 TXT / EPUB 不显示这一项。
                 if book.isRemote {
-                    Button {
-                        vm.prepareForSourceSwitch()
-                        showSourceSwitch = true
-                    } label: {
-                        Label("换源", systemImage: "arrow.triangle.2.circlepath")
-                    }
                     Button {
                         Task { await vm.refreshCurrentChapter() }
                     } label: {
@@ -687,8 +641,11 @@ struct ReaderContainerView: View {
             HStack(spacing: 0) {
                 bottomTool(icon: "list.bullet", title: "目录", glass: glass) { showTOC = true }
                 bottomTool(icon: "magnifyingglass", title: "搜索", glass: glass) { showSearch = true }
-                bottomTool(icon: "bookmark", title: "书签", glass: glass) { showAnnotations = true }
                 bottomTool(icon: "slider.horizontal.3", title: "设置", glass: glass) { showSettings = true }
+                bottomTool(icon: "arrow.triangle.2.circlepath", title: "换源", glass: glass) {
+                    vm.prepareForSourceSwitch()
+                    showSourceSwitch = true
+                }
             }
         }
         .foregroundStyle(glass.foreground)
@@ -890,5 +847,4 @@ struct ReaderSelectionMenuState: Equatable {
     let text: String
     let range: NSRange
     let anchor: CGRect
-    let canAddNote: Bool
 }

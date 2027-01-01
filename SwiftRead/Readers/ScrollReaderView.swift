@@ -242,7 +242,6 @@ private struct ScrollableTextView: UIViewRepresentable {
                       suggestedActions: [UIMenuElement]) -> UIMenu? {
             guard range.length > 0 else { return UIMenu(children: []) }
             let selected = (textView.text as NSString).substring(with: range)
-            ReaderActiveSelection.textView = textView
             // 空 UIMenu 才能隐藏系统菜单；返回 nil 会显示默认系统菜单。
             parent.onMenuRequest(selected, range, selectionAnchor(in: textView, range: range))
             return UIMenu(children: [])

@@ -1332,6 +1332,13 @@ extension UnitTests {
         check("M23 @JSon 前缀不区分大小写",
               BookSourceService.normalizedJSONPath("@JSon:$.data.*"),
               "$.data.*")
+        let m23ArrayJSON = #"{"data":{"current_chapter":{"chapter_img_list":["https://a/1.jpg","https://a/2.jpg"]}}}"#
+        let m23ArrayDoc = HTMLDocument.parse(m23ArrayJSON)
+        let m23ArrayRule = #"$.data.current_chapter.chapter_img_list@js:result.split("\n").map(x=>'<img src="'+x+'">').join("\n")"#
+        check("M23 JSONPath 数组逐行传入 JS",
+              LegadoRuleEngine.value(m23ArrayRule, in: m23ArrayDoc,
+                                     context: m23Ctx, text: m23ArrayJSON),
+              "<img src=\"https://a/1.jpg\">\n<img src=\"https://a/2.jpg\">")
 
         let m23JSONChapterBase = URL(string: "https://m23.example/")!
         let m23JSONPutSource = m23Source("JSON 变量源", url: "https://m23-json-put.example")

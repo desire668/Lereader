@@ -1,5 +1,23 @@
 import Foundation
 import UIKit
+import ImageIO
+
+/// 图片字节解码。
+///
+/// `UIImage(data:)` 对部分 WebP / 高动态范围 / 变体格式会返回 nil；ImageIO 是
+/// 同一份系统解码栈的更底层入口，先走 UIImage，再回退 CGImageSource。
+private enum ComicImageDecoder {
+    static func decode(_ data: Data) -> UIImage? {
+        if let image = UIImage(data: data) { return image }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0,
+              let cgImage = CGImageSourceCreateImageAtIndex(
+                source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}
 
 /// 漫画图片的内存缓存。
 ///
@@ -132,7 +150,7 @@ actor ComicImageLoader {
         if let cached = memory.image(forKey: key) { return cached }
         guard let data = try? Data(contentsOf: diskURL(chapterKey: chapterKey, url: url,
                                                        imageDecodeRule: imageDecodeRule)),
-              let image = UIImage(data: data) else { return nil }
+              let image = ComicImageDecoder.decode(data) else { return nil }
         memory.store(image, forKey: key)
         return image
     }
@@ -373,7 +391,14 @@ actor ComicImageLoader {
                         payload = decoded
                     }
                 }
-                guard let image = UIImage(data: payload) else { return .failure("图片解码失败") }
+                guard let image = ComicImageDecoder.decode(payload) else {
+                    lastFailure = "图片解码失败"
+                    if attempt < ComicImageRequestPolicy.maxAttempts - 1 {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        continue
+                    }
+                    return .failure(lastFailure)
+                }
 
                 memory.store(image, forKey: key)
                 writeDisk(payload, chapterKey: chapterKey, url: url, imageDecodeRule: imageDecodeRule)
@@ -385,6 +410,10 @@ actor ComicImageLoader {
                 if case .emptyResponse = error { return .failure("图片内容为空") }
                 if let status = error.statusCode {
                     lastFailure = "HTTP \(status)"
+                    if attempt == 0,
+                       ComicImageRequestPolicy.shouldTryFallbackHeaders(statusCode: status) {
+                        continue
+                    }
                 } else if case .timeout = error {
                     lastFailure = "请求超时"
                 } else {
@@ -435,7 +464,7 @@ actor ComicImageLoader {
         // 失败忽略：访问时间刷新不了不影响读图，最坏只是提前过期。
         try? FileManager.default.setAttributes(
             [.modificationDate: Date()], ofItemAtPath: file.path)
-        return UIImage(data: data)
+        return ComicImageDecoder.decode(data)
     }
 
     private nonisolated func writeDisk(_ data: Data, chapterKey: String, url: String,

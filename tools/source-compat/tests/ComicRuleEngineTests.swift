@@ -495,6 +495,31 @@ extension UnitTests {
               "\(ComicImageRequestPolicy.shouldRetry(statusCode: nil, error: URLError(.timedOut)))", "true")
         check("403 不重试", "\(ComicImageRequestPolicy.shouldRetry(statusCode: 403, error: nil))", "false")
         check("404 不重试", "\(ComicImageRequestPolicy.shouldRetry(statusCode: 404, error: nil))", "false")
+        check("图片 400 可换无 Referer 头重试",
+              "\(ComicImageRequestPolicy.shouldTryFallbackHeaders(statusCode: 400))", "true")
+        check("图片 403 可换无 Referer 头重试",
+              "\(ComicImageRequestPolicy.shouldTryFallbackHeaders(statusCode: 403))", "true")
+        check("图片 404 不换头重试",
+              "\(ComicImageRequestPolicy.shouldTryFallbackHeaders(statusCode: 404))", "false")
+        let expiredSignedImage = ComicImageRequestPolicy.hasExpiredSignedURL(
+            ["https://cdn.example/1.jpg?auth_key=1600000000-0-0-abc"],
+            now: Date(timeIntervalSince1970: 1_700_000_000))
+        let freshSignedImage = ComicImageRequestPolicy.hasExpiredSignedURL(
+            ["https://cdn.example/1.jpg?auth_key=1800000000-0-0-abc"],
+            now: Date(timeIntervalSince1970: 1_700_000_000))
+        let relativeExpiry = ComicImageRequestPolicy.hasExpiredSignedURL(
+            ["https://cdn.example/1.jpg?expires=3600"],
+            now: Date(timeIntervalSince1970: 1_700_000_000))
+        check("图片过期 auth_key 可识别", "\(expiredSignedImage)", "true")
+        check("图片未过期 auth_key 不误判", "\(freshSignedImage)", "false")
+        check("相对过期参数不误判", "\(relativeExpiry)", "false")
+        let refreshedChapterURL = ComicImageRequestPolicy.cacheBustedURL(
+            "https://site.example/chapter?comic_id=1",
+            now: Date(timeIntervalSince1970: 1_700_000_000)) ?? ""
+        check("章节地址追加 cache-buster",
+              refreshedChapterURL.contains("comic_id=1") && refreshedChapterURL.contains("_=1700000000000")
+                ? "true" : refreshedChapterURL,
+              "true")
         check("HTML 响应可识别",
               "\(ComicImageRequestPolicy.isHTMLResponse(mimeType: "text/html", bodyPrefix: Data()))", "true")
         check("HTML 内容前缀可识别",

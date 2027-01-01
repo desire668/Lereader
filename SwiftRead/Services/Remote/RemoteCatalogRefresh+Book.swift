@@ -156,7 +156,7 @@ enum RemoteCatalogRefreshCoordinator {
     }
 }
 
-/// 阅读记录、书签和划线的章节索引快照。
+/// 阅读记录的章节索引快照。
 ///
 /// 这些记录只存章节序号，目录重排后必须按旧目录到新目录的映射同步；
 /// 无法可靠映射的记录保持原样，宁可暂不改动也不能把它们指向错误章节。
@@ -172,20 +172,7 @@ private struct RemoteCatalogRecordSnapshot {
         let lastUpdated: Date
     }
 
-    struct BookmarkState {
-        let model: Bookmark
-        let chapterIndex: Int
-        let chapterTitle: String
-    }
-
-    struct HighlightState {
-        let model: Highlight
-        let chapterIndex: Int
-    }
-
     var progress: [ProgressState]
-    var bookmarks: [BookmarkState]
-    var highlights: [HighlightState]
 }
 
 @MainActor
@@ -193,12 +180,6 @@ private enum RemoteCatalogRecordCommit {
     static func capture(bookID: UUID,
                         context: ModelContext) throws -> RemoteCatalogRecordSnapshot {
         let progressDescriptor = FetchDescriptor<ReadingProgress>(
-            predicate: #Predicate { $0.bookID == bookID }
-        )
-        let bookmarkDescriptor = FetchDescriptor<Bookmark>(
-            predicate: #Predicate { $0.bookID == bookID }
-        )
-        let highlightDescriptor = FetchDescriptor<Highlight>(
             predicate: #Predicate { $0.bookID == bookID }
         )
         let progress = try context.fetch(progressDescriptor).map {
@@ -212,22 +193,7 @@ private enum RemoteCatalogRecordCommit {
                 lastUpdated: $0.lastUpdated
             )
         }
-        let bookmarks = try context.fetch(bookmarkDescriptor).map {
-            RemoteCatalogRecordSnapshot.BookmarkState(
-                model: $0,
-                chapterIndex: $0.chapterIndex,
-                chapterTitle: $0.chapterTitle
-            )
-        }
-        let highlights = try context.fetch(highlightDescriptor).map {
-            RemoteCatalogRecordSnapshot.HighlightState(
-                model: $0,
-                chapterIndex: $0.chapterIndex
-            )
-        }
-        return RemoteCatalogRecordSnapshot(progress: progress,
-                                           bookmarks: bookmarks,
-                                           highlights: highlights)
+        return RemoteCatalogRecordSnapshot(progress: progress)
     }
 
     static func apply(plan: RemoteCatalogRefreshPlan,
@@ -243,18 +209,6 @@ private enum RemoteCatalogRecordCommit {
                 item.model.lastUpdated = Date()
             }
         }
-
-        for item in snapshot.bookmarks {
-            guard let newIndex = plan.chapterMapping.newIndex(forOldIndex: item.chapterIndex),
-                  plan.chapters.indices.contains(newIndex) else { continue }
-            item.model.chapterIndex = newIndex
-            item.model.chapterTitle = plan.chapters[newIndex].name
-        }
-        for item in snapshot.highlights {
-            guard let newIndex = plan.chapterMapping.newIndex(forOldIndex: item.chapterIndex),
-                  plan.chapters.indices.contains(newIndex) else { continue }
-            item.model.chapterIndex = newIndex
-        }
     }
 
     static func restore(_ snapshot: RemoteCatalogRecordSnapshot) {
@@ -265,13 +219,6 @@ private enum RemoteCatalogRecordCommit {
             item.model.progress = item.progress
             item.model.characterOffset = item.characterOffset
             item.model.lastUpdated = item.lastUpdated
-        }
-        for item in snapshot.bookmarks {
-            item.model.chapterIndex = item.chapterIndex
-            item.model.chapterTitle = item.chapterTitle
-        }
-        for item in snapshot.highlights {
-            item.model.chapterIndex = item.chapterIndex
         }
     }
 }

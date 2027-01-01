@@ -133,7 +133,7 @@ final class CacheService: ObservableObject {
 
     /// 清理全部可再生成缓存。返回每个分类的报告。
     ///
-    /// 不含 WebKit Cookie、书源、书籍原文件、进度、书签、笔记 —— 那些不在
+    /// 不含 WebKit Cookie、书源、书籍原文件、进度 —— 那些不在
     /// `CacheKind` 里，从类型层面就杜绝了误删。
     func cleanAll() async -> [CacheCleanupReport] {
         var reports: [CacheCleanupReport] = []

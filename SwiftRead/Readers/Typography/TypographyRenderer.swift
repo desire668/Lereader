@@ -415,13 +415,12 @@ struct TypographyRenderer {
 }
 
 enum PageComposer {
-    /// 将章节富文本切成一页，并应用主题颜色、用户高亮和搜索高亮。
+    /// 将章节富文本切成一页，并应用主题颜色和搜索高亮。
     static func compose(pageRange: NSRange,
                         chapter: ChapterContent,
                         styled: NSAttributedString,
                         settings: ReadingSettings,
                         theme: ReadingTheme,
-                        highlights: [(range: NSRange, colorHex: String)],
                         searchHighlight: NSRange?) -> NSAttributedString {
         let length = styled.length
         let start = max(0, min(pageRange.location, length))
@@ -440,15 +439,6 @@ enum PageComposer {
         }
 
         applyColors(page, theme: theme)
-
-        for highlight in highlights {
-            let intersection = NSIntersectionRange(highlight.range, range)
-            guard intersection.length > 0 else { continue }
-            let local = NSRange(location: intersection.location - start, length: intersection.length)
-            page.addAttribute(.backgroundColor,
-                              value: UIColor(hex: highlight.colorHex).withAlphaComponent(0.34),
-                              range: local)
-        }
 
         if let searchHighlight {
             let intersection = NSIntersectionRange(searchHighlight, range)

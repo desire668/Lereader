@@ -270,7 +270,7 @@ struct BookDetailView: View {
                 Button("移除书架", role: .destructive) { removeFromShelf() }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("阅读进度与书签会一并删除。")
+                Text("阅读进度会一并删除。")
             }
         }
         .tint(accent)

@@ -3,7 +3,6 @@ import SwiftUI
 enum RootTab: String, CaseIterable, Identifiable {
     case library
     case discover
-    case bookmarks
     case settings
     /// 全局搜索：独立入口，追加在设置右侧。
     case search
@@ -14,7 +13,6 @@ enum RootTab: String, CaseIterable, Identifiable {
         switch self {
         case .library: return "书架"
         case .discover: return "发现"
-        case .bookmarks: return "书签"
         case .settings: return "设置"
         case .search: return "搜索"
         }
@@ -24,7 +22,6 @@ enum RootTab: String, CaseIterable, Identifiable {
         switch self {
         case .library: return "books.vertical"
         case .discover: return "safari"
-        case .bookmarks: return "bookmark"
         case .settings: return "gearshape"
         case .search: return "magnifyingglass"
         }
@@ -33,7 +30,7 @@ enum RootTab: String, CaseIterable, Identifiable {
 
 /// 应用根视图：底部统一 Tab 导航。阅读器以全屏方式呈现，自动覆盖底部导航。
 ///
-/// Tab 顺序：书架 / 发现 / 书签 / 设置 / 搜索。选中状态由 `TabRouter` 持有，
+/// Tab 顺序：书架 / 发现 / 设置 / 搜索。选中状态由 `TabRouter` 持有，
 /// 书源页才能在不破坏其他 Tab 导航栈的前提下跳到搜索页并带上书源上下文。
 struct RootTabView: View {
     @EnvironmentObject private var appSettings: AppSettings
@@ -50,12 +47,11 @@ struct RootTabView: View {
     }
 
     /// 底部菜单栏实际显示的 Tab。书架与设置固定显示，
-    /// 发现 / 书签 / 搜索可在外观设置里隐藏（默认全部显示）。
+    /// 发现 / 搜索可在外观设置里隐藏（默认全部显示）。
     private var visibleTabs: [RootTab] {
         RootTab.allCases.filter { tab in
             switch tab {
             case .discover: return !appSettings.hideDiscoverTab
-            case .bookmarks: return !appSettings.hideBookmarksTab
             case .search: return !appSettings.hideSearchTab
             case .library, .settings: return true
             }
@@ -64,7 +60,7 @@ struct RootTabView: View {
 
     /// 隐藏开关组合的签名：任一变化时触发选中项兜底检查。
     private var hiddenTabsSignature: String {
-        "\(appSettings.hideDiscoverTab)-\(appSettings.hideBookmarksTab)-\(appSettings.hideSearchTab)"
+        "\(appSettings.hideDiscoverTab)-\(appSettings.hideSearchTab)"
     }
 
     var body: some View {
@@ -134,7 +130,6 @@ struct RootTabView: View {
         switch tab {
         case .library: LibraryView()
         case .discover: DiscoverView()
-        case .bookmarks: BookmarksView()
         case .settings: SettingsView()
         case .search: GlobalSearchView()
         }

@@ -247,6 +247,8 @@ struct RemoteBookSourceSearchSheet: View {
     // MARK: - 换源
 
     private func switchTo(_ row: RemoteBookSourceSearchViewModel.Row) {
+        // 本地书籍没有远程书源可切：允许打开面板查看搜索结果，但不执行换源。
+        guard book.isRemote else { return }
         guard !row.isCurrent, !vm.isSwitching else { return }
         Task {
             await vm.select(row) { hit, source in

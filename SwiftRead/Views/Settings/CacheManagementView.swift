@@ -3,7 +3,7 @@ import SwiftUI
 /// 缓存管理：展示真实占用、按大类分组、分类清理与一键清理。
 ///
 /// 不触碰任何用户数据 —— 可清理范围由 `CacheKind` 从类型层面限定，
-/// 书籍原文件、书源 JSON、Cookie、进度、书签、笔记都不在其中。
+/// 书籍原文件、书源 JSON、Cookie、进度都不在其中。
 struct CacheManagementView: View {
     @EnvironmentObject private var appSettings: AppSettings
     @StateObject private var service = CacheService.shared
@@ -39,7 +39,7 @@ struct CacheManagementView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将清理漫画图片、章节正文、书源图片、EPUB 解析、TXT 索引、网络缓存和临时文件。\n\n不会删除：书籍原文件、书源与 Cookie、阅读进度、书签、笔记、字体与主题。")
+            Text("将清理漫画图片、章节正文、书源图片、EPUB 解析、TXT 索引、网络缓存和临时文件。\n\n不会删除：书籍原文件、书源与 Cookie、阅读进度、字体与主题。")
         }
         .confirmationDialog(pendingKind.map { "清理「\($0.title)」？" } ?? "清理缓存",
                             isPresented: Binding(get: { pendingKind != nil },
@@ -115,7 +115,7 @@ struct CacheManagementView: View {
                 infoRow("最近自动清理", value: "尚未执行")
             }
         } footer: {
-            Text("清理范围仅包含可再生成的缓存。书籍原文件、书源与 Cookie、阅读进度、书签、笔记、字体与主题均不会被删除。")
+            Text("清理范围仅包含可再生成的缓存。书籍原文件、书源与 Cookie、阅读进度、字体与主题均不会被删除。")
         }
     }
 

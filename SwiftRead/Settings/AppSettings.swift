@@ -54,10 +54,6 @@ final class AppSettings: ObservableObject {
     @Published var hideDiscoverTab: Bool {
         didSet { persist() }
     }
-    /// 底部菜单栏隐藏开关：隐藏「书签」Tab。
-    @Published var hideBookmarksTab: Bool {
-        didSet { persist() }
-    }
     /// 底部菜单栏隐藏开关：隐藏「搜索」Tab。
     @Published var hideSearchTab: Bool {
         didSet { persist() }
@@ -78,7 +74,6 @@ final class AppSettings: ObservableObject {
         var appAppearanceMode: AppAppearanceMode?
         /// 旧数据中不存在，解码时默认全部显示（false = 不隐藏）。
         var hideDiscoverTab: Bool?
-        var hideBookmarksTab: Bool?
         var hideSearchTab: Bool?
     }
 
@@ -95,7 +90,6 @@ final class AppSettings: ObservableObject {
             nightThemeID = snapshot.nightThemeID
             dimBrightnessInDarkTheme = snapshot.dimBrightnessInDarkTheme
             hideDiscoverTab = snapshot.hideDiscoverTab ?? false
-            hideBookmarksTab = snapshot.hideBookmarksTab ?? false
             hideSearchTab = snapshot.hideSearchTab ?? false
         } else {
             defaults = ReadingSettings()
@@ -108,7 +102,6 @@ final class AppSettings: ObservableObject {
             nightThemeID = "night"
             dimBrightnessInDarkTheme = false
             hideDiscoverTab = false
-            hideBookmarksTab = false
             hideSearchTab = false
         }
     }
@@ -160,7 +153,6 @@ final class AppSettings: ObservableObject {
                                 appAccentHex: appAccentHex,
                                 appAppearanceMode: appAppearanceMode,
                                 hideDiscoverTab: hideDiscoverTab,
-                                hideBookmarksTab: hideBookmarksTab,
                                 hideSearchTab: hideSearchTab)
         if let data = try? JSONEncoder().encode(snapshot) {
             UserDefaults.standard.set(data, forKey: storageKey)

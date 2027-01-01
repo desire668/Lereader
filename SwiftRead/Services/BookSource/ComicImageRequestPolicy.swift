@@ -144,6 +144,46 @@ enum ComicImageRequestPolicy {
         return statusCode >= 500
     }
 
+    /// 图片首轮带 Referer 失败后，是否值得换一套无 Referer 的请求头再试一次。
+    ///
+    /// 有些图床对错误/跨域 Referer 直接返回 400/403，而不是 HTML 挑战页。
+    /// 这类状态码重试“同一请求”没有意义，但去掉 Referer 后通常能拿到图片。
+    static func shouldTryFallbackHeaders(statusCode: Int?) -> Bool {
+        guard let statusCode else { return false }
+        return statusCode == 400 || statusCode == 401 || statusCode == 403
+    }
+
+    /// 图片地址里的签名是否已经过期（或即将过期）。
+    ///
+    /// `auth_key=179...-0-0-...` 是常见的 CDN 签名形态；接口被缓存时可能
+    /// 返回上一轮签名，直接下载会得到 403，需要带着 cache-buster 重取正文页。
+    static func hasExpiredSignedURL(_ urls: [String], now: Date = Date()) -> Bool {
+        let nowEpoch = now.timeIntervalSince1970
+        for url in urls {
+            guard let components = URLComponents(string: url),
+                  let queryItems = components.queryItems else { continue }
+            for item in queryItems where ["auth_key", "expires", "expire", "deadline"].contains(item.name.lowercased()) {
+                guard let raw = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let first = raw.split(separator: "-").first,
+                      let timestamp = TimeInterval(String(first)), timestamp > 0 else { continue }
+                let normalized = timestamp > 1_000_000_000_000 ? timestamp / 1000 : timestamp
+                guard normalized > 1_000_000_000 else { continue }
+                if normalized <= nowEpoch + 30 { return true }
+            }
+        }
+        return false
+    }
+
+    /// 给章节页地址追加一次性 cache-buster，绕过保存了旧签名图片地址的 CDN 缓存。
+    static func cacheBustedURL(_ url: String, now: Date = Date()) -> String? {
+        guard var components = URLComponents(string: url) else { return nil }
+        var items = components.queryItems ?? []
+        items.removeAll { $0.name == "_" }
+        items.append(URLQueryItem(name: "_", value: String(Int(now.timeIntervalSince1970 * 1000))))
+        components.queryItems = items
+        return components.url?.absoluteString
+    }
+
     /// 响应是不是「反盗链的 HTML」而不是图片字节。
     static func isHTMLResponse(mimeType: String?, bodyPrefix: Data) -> Bool {
         if let mimeType, mimeType.lowercased().contains("html") { return true }

@@ -103,7 +103,7 @@ enum ProgressMigrationPolicy: String, Sendable {
 
 /// 旧目录到新目录的章节位置映射。
 ///
-/// 映射不依赖网络和 UI：提交阶段用它同步当前进度、阅读记录、书签和划线索引。
+/// 映射不依赖网络和 UI：提交阶段用它同步当前进度和阅读记录索引。
 struct RemoteCatalogChapterMapping: Sendable {
     var oldToNew: [Int: Int]
 

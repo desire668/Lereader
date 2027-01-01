@@ -263,6 +263,23 @@ extension UnitTests {
             check("过期清单文件已删除",
                   "\(FileManager.default.fileExists(atPath: file.path))", "false")
 
+            // 旧版本清单（无 schemaVersion）可能残留规则修复前的坏图片地址，
+            // 读取时必须失效并删除，让调用方重新请求章节页。
+            let legacyKey = ComicChapterCache.key(sourceURL: "https://comic.example",
+                                                  comicKey: "b1",
+                                                  chapterKey: "c-legacy")
+            let legacyFile = ComicCacheLayout.chapterManifestURL(
+                root: box.caches.appendingPathComponent("ComicPages"),
+                chapterKey: legacyKey)
+            try? FileManager.default.createDirectory(at: legacyFile.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            let legacyJSON = #"{"sourceId":"https://comic.example","comicId":"b1","chapterId":"c-legacy","chapterName":"旧章节","imageURLs":["https://m.kanman.com/api/("],"fetchTime":0,"isLocked":false}"#
+            try? Data(legacyJSON.utf8).write(to: legacyFile)
+            check("旧版本章节清单失效",
+                  "\(reopened.cachedContent(forKey: legacyKey) == nil)", "true")
+            check("旧版本章节清单文件已删除",
+                  "\(FileManager.default.fileExists(atPath: legacyFile.path))", "false")
+
             let locked = ComicChapterContent(sourceId: "https://comic.example",
                                              comicId: "b1",
                                              chapterId: "c2",
