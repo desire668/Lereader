@@ -542,12 +542,19 @@ struct ComicVerticalReader: View {
 
     /// 当前可见的图片序号（用于进度回写与相邻页预加载判定）。
     @State private var visibleIndex = 0
-    /// 首次进入需要滚到上次位置，只做一次。
-    @State private var didRestore = false
+    /// 本章是否正在定位滚动位置。
+    ///
+    /// 切章瞬间 LazyVStack 可能按上一章的旧偏移先创建末尾几张页面并触发
+    /// `onAppear`；若此时回写进度，就会把「翻到下一话」误记成停在最后几张。
+    /// 定位完成前忽略页面的 `onAppear` 回写与到顶 / 到底续章触发。
+    @State private var isPositioning = true
+    /// 已定位完成的章节缓存键；nil 表示当前视图实例还没有定位过。
+    @State private var positionedChapterKey: String?
 
     var body: some View {
         ScrollViewReader { proxy in
             let chapter = vm.currentChapter
+            let chapterKey = vm.chapterCacheKey
             ScrollView(.vertical, showsIndicators: false) {
                 // spacing 必须为 0：条漫是连续长图，任何间距都会在图片之间
                 // 露出页面背景，形成肉眼可见的「一张一张卡片」的缝。
@@ -563,6 +570,8 @@ struct ComicVerticalReader: View {
                                       isActive: abs(index - visibleIndex) <= 2)
                             .id(index)
                             .onAppear {
+                                guard !isPositioning,
+                                      positionedChapterKey == chapterKey else { return }
                                 // LazyVStack 里出现的项即进入可视区域附近：
                                 // 以「出现的最靠后的项」作为当前页，滚动时能持续跟进。
                                 if index >= visibleIndex {
@@ -596,29 +605,21 @@ struct ComicVerticalReader: View {
                                              Task {
                                                  await vm.autoAdvanceToNextChapterIfNeeded(from: chapter)
                                              }
-                                         })
+                                         },
+                                         isTriggerSuspended: isPositioning
+                                             || positionedChapterKey != chapterKey)
                         .frame(width: 1, height: 1)
                         .allowsHitTesting(false)
                 }
             }
             .onAppear {
-                guard !didRestore else { return }
-                didRestore = true
-                // 恢复到上次读到的图片：用 ScrollViewReader 精确定位，
-                // 比记录像素偏移更可靠（图片高度是异步加载后才确定的）。
-                let target = max(vm.currentImage, 0)
-                visibleIndex = target
-                guard target > 0 else { return }
-                DispatchQueue.main.async {
-                    proxy.scrollTo(target, anchor: .top)
-                }
+                positionIfNeeded(proxy, chapterKey: chapterKey)
             }
-            .onChange(of: vm.currentChapter) { _, _ in
-                // 切章后回到章首。
-                visibleIndex = 0
-                DispatchQueue.main.async { proxy.scrollTo(0, anchor: .top) }
+            .onChange(of: chapterKey) { _, newKey in
+                positionIfNeeded(proxy, chapterKey: newKey)
             }
             .onChange(of: vm.currentImage) { _, newValue in
+                guard !isPositioning, positionedChapterKey == chapterKey else { return }
                 // 外部跳转（拖底栏进度条 / 目录跳转）时把滚动位置带过去。
                 //
                 // 不能无条件 scrollTo：用户自己滚动时 `updateVerticalProgress`
@@ -636,6 +637,26 @@ struct ComicVerticalReader: View {
             }
         }
         .ignoresSafeArea()
+    }
+
+    /// 把滚动位置定位到本章应有的图片：新章开头（自动续话）是第 0 张，
+    /// 回上一话是最后一张，重开书籍则是上次读到的位置。
+    ///
+    /// 即使目标是第 0 张也要显式滚动一次：切章后滚动视图可能仍停在上一章的
+    /// 旧偏移上，跳过 scrollTo 会直接落到新章末尾几张。
+    private func positionIfNeeded(_ proxy: ScrollViewProxy, chapterKey: String) {
+        guard positionedChapterKey != chapterKey else { return }
+        isPositioning = true
+        let target = max(vm.currentImage, 0)
+        visibleIndex = target
+        DispatchQueue.main.async {
+            proxy.scrollTo(target, anchor: .top)
+            // 等布局与滚动回调落定后再放行进度回写与续章触发。
+            DispatchQueue.main.async {
+                positionedChapterKey = chapterKey
+                isPositioning = false
+            }
+        }
     }
 
     private func ratio(for index: Int) -> Double {

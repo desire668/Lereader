@@ -109,12 +109,16 @@ struct ComicScrollTapBridge: UIViewRepresentable {
     var onPullDown: (() -> Void)? = nil
     /// 用户向下滚动到底部时回调（纵向模式用于衔接下一话）。
     var onReachBottom: (() -> Void)? = nil
+    /// 切章定位等程序化滚动期间为 true：暂停到顶 / 到底续章判定，
+    /// 避免把程序化定位当成用户滚到章尾，连续跳章或弹回原章。
+    var isTriggerSuspended: Bool = false
 
     func makeCoordinator() -> Coordinator {
         Coordinator(guardState: guardState,
                     onTap: onTap,
                     onPullDown: onPullDown,
-                    onReachBottom: onReachBottom)
+                    onReachBottom: onReachBottom,
+                    isTriggerSuspended: isTriggerSuspended)
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -141,6 +145,7 @@ struct ComicScrollTapBridge: UIViewRepresentable {
         context.coordinator.onTap = onTap
         context.coordinator.onPullDown = onPullDown
         context.coordinator.onReachBottom = onReachBottom
+        context.coordinator.isTriggerSuspended = isTriggerSuspended
         if let probe = uiView as? ComicScrollProbeView {
             _ = context.coordinator.installIfNeeded(from: probe)
         }
@@ -154,6 +159,16 @@ struct ComicScrollTapBridge: UIViewRepresentable {
         var onTap: () -> Void
         var onPullDown: (() -> Void)?
         var onReachBottom: (() -> Void)?
+        var isTriggerSuspended: Bool {
+            didSet {
+                guard oldValue, !isTriggerSuspended else { return }
+                // 定位刚结束时，旧偏移与定位后的偏移之间可能有一次大跳变；
+                // 重置触发状态与基准偏移，只认之后真实的用户滚动。
+                pullDownTriggered = false
+                bottomTriggered = false
+                lastContentOffsetY = scrollView?.contentOffset.y
+            }
+        }
 
         private let guardState: ComicScrollGuard
         private weak var scrollView: UIScrollView?
@@ -167,11 +182,13 @@ struct ComicScrollTapBridge: UIViewRepresentable {
         init(guardState: ComicScrollGuard,
              onTap: @escaping () -> Void,
              onPullDown: (() -> Void)? = nil,
-             onReachBottom: (() -> Void)? = nil) {
+             onReachBottom: (() -> Void)? = nil,
+             isTriggerSuspended: Bool = false) {
             self.guardState = guardState
             self.onTap = onTap
             self.onPullDown = onPullDown
             self.onReachBottom = onReachBottom
+            self.isTriggerSuspended = isTriggerSuspended
         }
 
         /// 返回是否已装到滚动视图上。
@@ -218,6 +235,7 @@ struct ComicScrollTapBridge: UIViewRepresentable {
                 let deltaY = self.lastContentOffsetY.map { offsetY - $0 } ?? 0
                 self.lastContentOffsetY = offsetY
                 let userScrolling = scrollView.isDragging || scrollView.isDecelerating
+                guard !self.isTriggerSuspended else { return }
                 // 顶部继续下拉：contentOffset.y + 顶部 inset 为负。
                 let pull = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
                 if userScrolling, deltaY < 0, pull < -self.pullDownThreshold {
