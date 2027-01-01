@@ -868,6 +868,7 @@ final class BookSourceService {
         var tocBase = response.finalURL
         var tocJSON = jsonRoot
         var tocInitialSpec = spec
+        var tocReferer = source.sourceURL
         // 目录页原始文本：接口型目录（JSON 响应）的 JS 分页规则要读它。
         var tocText: String? = jsonRoot == nil ? nil : detailText
         var tocIssue: TocIssue?
@@ -917,6 +918,7 @@ final class BookSourceService {
                         tocJSON = Self.jsonValue(from: tocPayload)
                         tocText = tocPayload
                         tocInitialSpec = tocSpec
+                        tocReferer = spec.url
                     } catch {
                         // 目录页失败时退回本页解析，避免整条详情链断掉；
                         // 但失败原因必须留下，不能记成「规则不匹配」。
@@ -950,6 +952,58 @@ final class BookSourceService {
                                                        applyOrder: !descendingTOC,
                                                        responseText: tocText ?? detailText,
                                                        configuredRule: tocRule)
+        if parsed.chapters.isEmpty,
+           Self.isHTMLResponseText(tocText ?? detailText),
+           let desktopSpec = desktopHTMLRetrySpec(tocInitialSpec, source: source,
+                                                  context: LegadoRuleContext(
+                                                    source: source,
+                                                    baseURL: URL(string: tocInitialSpec.url),
+                                                    book: ["name": book.name,
+                                                           "author": book.author,
+                                                           "bookUrl": book.bookURL,
+                                                           "origin": book.bookURL],
+                                                    stage: .toc)) {
+            do {
+                let desktopContext = LegadoRuleContext(
+                    source: source,
+                    baseURL: URL(string: desktopSpec.url),
+                    book: ["name": book.name, "author": book.author,
+                           "bookUrl": book.bookURL, "origin": book.bookURL],
+                    stage: .toc,
+                    taskID: tocTaskID,
+                    requestContextKey: tocRequestContextKey
+                )
+                let desktopResponse = try await fetchPage(
+                    spec: desktopSpec,
+                    source: source,
+                    referer: tocReferer,
+                    timeout: BookSourceRuntime.shared.catalogTimeout,
+                    context: desktopContext)
+                let desktopDocument = parseDocument(desktopResponse.text,
+                                                    source: source, bookName: book.name)
+                let desktopJSON = Self.jsonValue(from: desktopResponse.text)
+                let desktopParsed = try await parseChaptersUsingRules(
+                    document: desktopDocument,
+                    json: desktopJSON,
+                    base: desktopResponse.finalURL,
+                    source: source,
+                    book: book,
+                    applyOrder: !descendingTOC,
+                    responseText: desktopResponse.text,
+                    configuredRule: tocRule)
+                if desktopParsed.chapters.count > parsed.chapters.count {
+                    tocDocument = desktopDocument
+                    tocBase = desktopResponse.finalURL
+                    tocJSON = desktopJSON
+                    tocText = desktopResponse.text
+                    tocInitialSpec = desktopSpec
+                    parsed = desktopParsed
+                    tocIssue = nil
+                }
+            } catch {
+                // 桌面版回退失败时继续使用原响应，后续仍可走语义目录兜底。
+            }
+        }
         if parsed.chapters.isEmpty {
             let fallback = semanticFallbackChapters(document: tocDocument,
                                                     base: tocBase,
@@ -2271,6 +2325,41 @@ final class BookSourceService {
         return !document.root.jsoupText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// 规则未命中时的桌面 UA 回退条件。
+    ///
+    /// 不覆盖书源显式声明的 UA，也不重放带请求体的请求；只有普通 GET HTML
+    /// 页面才值得再取一次另一套响应式 DOM。
+    static func isHTMLResponseText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("{"), !trimmed.hasPrefix("[") else {
+            return false
+        }
+        return trimmed.contains("<")
+    }
+
+    static func desktopHTMLRetrySpec(_ spec: LegadoRequestSpec,
+                                     effectiveHeaders: [String: String])
+        -> LegadoRequestSpec? {
+        guard spec.method.uppercased() == "GET",
+              spec.body == nil,
+              spec.webView != true,
+              BookSourceNetwork.headerValue("User-Agent", in: effectiveHeaders) == nil else {
+            return nil
+        }
+        var retry = spec
+        retry.headers["User-Agent"] = BookSourceNetwork.desktopFallbackUserAgent
+        return retry
+    }
+
+    private func desktopHTMLRetrySpec(_ spec: LegadoRequestSpec,
+                                      source: BookSource,
+                                      context: LegadoRuleContext) -> LegadoRequestSpec? {
+        let baseHeaders = resolvedHeadersCached(for: source, context: context)
+        let effectiveHeaders = BookSourceNetwork.mergeHeaders(base: baseHeaders,
+                                                              override: spec.headers)
+        return Self.desktopHTMLRetrySpec(spec, effectiveHeaders: effectiveHeaders)
+    }
+
     /// 独立目录页返回空壳时做一次有界重试。
     ///
     /// 只用于 `tocUrl` / 语义目录入口这类「明确是目录页」的请求；
@@ -2456,12 +2545,12 @@ final class BookSourceService {
             taskID: taskID,
             requestContextKey: requestContextKey
         )
-        let response = try await fetchPage(spec: spec,
+        var response = try await fetchPage(spec: spec,
                                            source: source,
                                            referer: book.bookURL.isEmpty ? source.sourceURL : book.bookURL,
                                            timeout: BookSourceRuntime.shared.contentTimeout,
                                            context: contentContext)
-        let document = parseDocument(response.text, source: source,
+        var document = parseDocument(response.text, source: source,
                                      bookName: book.name, chapterName: chapter.name)
         var context = LegadoRuleContext(source: source, baseURL: response.finalURL,
                                         book: ["name": book.name, "author": book.author,
@@ -2472,7 +2561,7 @@ final class BookSourceService {
                                         requestContextKey: requestContextKey)
 
         // 正文响应也可能是 JSON（松鹤阅读的章节接口），模板 `{{$.data...}}` 需要对象根。
-        let contentJSON = Self.jsonValue(from: response.text)
+        var contentJSON = Self.jsonValue(from: response.text)
         let extractStarted = Date()
         var text = extractContentText(contentRule, document: document, rawText: response.text,
                                       json: contentJSON, context: context)
@@ -2481,6 +2570,49 @@ final class BookSourceService {
         if Self.isWeakChapterText(text),
            let fallback = LegadoContentFallback.text(in: document) {
             text = fallback
+        }
+        if (Self.isWeakChapterText(text)
+            || Self.isNonChapterBody(text, json: contentJSON)
+            || Self.isSerializedResponseText(text)),
+           let desktopSpec = desktopHTMLRetrySpec(spec, source: source,
+                                                  context: contentContext) {
+            if let desktopResponse = try? await fetchPage(
+                spec: desktopSpec,
+                source: source,
+                referer: book.bookURL.isEmpty ? source.sourceURL : book.bookURL,
+                timeout: BookSourceRuntime.shared.contentTimeout,
+                context: contentContext) {
+                let desktopDocument = parseDocument(
+                    desktopResponse.text, source: source,
+                    bookName: book.name, chapterName: chapter.name)
+                let desktopJSON = Self.jsonValue(from: desktopResponse.text)
+                let desktopContext = LegadoRuleContext(
+                    source: source,
+                    baseURL: desktopResponse.finalURL,
+                    book: ["name": book.name, "author": book.author,
+                           "bookUrl": book.bookURL, "origin": book.bookURL],
+                    chapter: ["title": chapter.name, "url": chapter.url],
+                    stage: .content,
+                    taskID: taskID,
+                    requestContextKey: requestContextKey)
+                var desktopText = extractContentText(
+                    contentRule, document: desktopDocument,
+                    rawText: desktopResponse.text, json: desktopJSON,
+                    context: desktopContext)
+                if Self.isWeakChapterText(desktopText),
+                   let fallback = LegadoContentFallback.text(in: desktopDocument) {
+                    desktopText = fallback
+                }
+                if !Self.isWeakChapterText(desktopText),
+                   !Self.isNonChapterBody(desktopText, json: desktopJSON),
+                   !Self.isSerializedResponseText(desktopText) {
+                    response = desktopResponse
+                    document = desktopDocument
+                    contentJSON = desktopJSON
+                    context = desktopContext
+                    text = desktopText
+                }
+            }
         }
         BookSourcePerformanceMonitor.shared.record(
             stage: .contentExtract,
@@ -2737,7 +2869,8 @@ final class BookSourceService {
         if rateMarkers.contains(where: { compact.contains($0) }) {
             throw BookSourceServiceError.rateLimited(retryAfter: nil)
         }
-        let loginMarkers = ["本章暂时锁定", "登录后即可继续读", "需要登录后阅读", "请先登录"]
+        let loginMarkers = ["本章暂时锁定", "登录后即可继续读", "需要登录后阅读", "请先登录",
+                            "登录后可使用此功能", "立即登录"]
         if loginMarkers.contains(where: { compact.contains($0) }) {
             throw BookSourceServiceError.loginRequired
         }
@@ -2752,6 +2885,22 @@ final class BookSourceService {
             || (compact.count <= 40 && compact.contains("参数错误")) {
             throw BookSourceServiceError.emptyResult
         }
+    }
+
+    static func isNonChapterBody(_ text: String, json: Any?) -> Bool {
+        do {
+            try throwIfNotChapterBody(text, json: json)
+            return false
+        } catch {
+            return true
+        }
+    }
+
+    /// 规则脚本没解开接口响应时，可能把整段 JSON 当字符串返回。
+    /// 正常章节正文几乎不会以 JSON 对象开头，这种情况应尝试另一套页面。
+    static func isSerializedResponseText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix(#"{"#) || trimmed.hasPrefix("[{")
     }
 
     /// 章节页的 DOM（供 @webjs 规则里的 title 等选择器使用）。

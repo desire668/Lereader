@@ -136,6 +136,10 @@ extension UnitTests {
               LegadoRuleEngine.value("@js:result.toUpperCase()##A##X",
                                      in: m23Doc, context: m23Ctx, text: "abc"),
               "XBC")
+        check("M23 JS 正则后缀可省略替换段",
+              LegadoRuleEngine.value("@js:result##A",
+                                     in: m23Doc, context: m23Ctx, text: "ABA"),
+              "B")
         check("M23 JS 代码内 ## 不误拆",
               LegadoRuleEngine.value(#"@js:result.replace(/##/g, '-')##a##b"#,
                                      in: m23Doc, context: m23Ctx, text: "a##a"),
@@ -793,6 +797,39 @@ extension UnitTests {
               "true")
         check("M23 空目录页有界重试常量",
               "\(TocPaginationLimits.emptyPageRetries)", "1")
+
+        let m23HTMLSpec = LegadoRequestSpec(url: "https://pager.example/catalogue")
+        let m23DesktopSpec = BookSourceService.desktopHTMLRetrySpec(
+            m23HTMLSpec, effectiveHeaders: [:])
+        check("目录未配置 UA 时允许桌面版回退",
+              m23DesktopSpec?.headers["User-Agent"] ?? "",
+              BookSourceNetwork.desktopFallbackUserAgent)
+        check("目录已配置 UA 时不覆盖",
+              BookSourceService.desktopHTMLRetrySpec(
+                m23HTMLSpec, effectiveHeaders: ["user-agent": "Custom-UA"]) == nil
+                ? "true" : "false",
+              "true")
+        let m23PostSpec = LegadoRequestSpec(url: "https://pager.example/catalogue",
+                                            method: "POST", body: "page=1")
+        check("目录 POST 不切换 UA 重放",
+              BookSourceService.desktopHTMLRetrySpec(
+                m23PostSpec, effectiveHeaders: [:]) == nil ? "true" : "false",
+              "true")
+        check("HTML 目录允许桌面版回退",
+              "\(BookSourceService.isHTMLResponseText("<html><body></body></html>"))",
+              "true")
+        check("JSON 目录不切换桌面版",
+              "\(BookSourceService.isHTMLResponseText(#"{"data":[]}"#))",
+              "false")
+        check("登录提示识别为非正文",
+              "\(BookSourceService.isNonChapterBody("登录后可使用此功能\\n立即登录", json: nil))",
+              "true")
+        check("未解包 JSON 响应识别为异常正文",
+              "\(BookSourceService.isSerializedResponseText(#"{"content":"正文"}"#))",
+              "true")
+        check("正常正文不误判为 JSON 响应",
+              "\(BookSourceService.isSerializedResponseText("大夏帝国西北边陲"))",
+              "false")
 
         check("M23 timeout 可重试", "\(BookSourceNetwork.shouldRetry(.timeout))", "true")
         check("M23 transport 可重试", "\(BookSourceNetwork.shouldRetry(.transport("x")))", "true")

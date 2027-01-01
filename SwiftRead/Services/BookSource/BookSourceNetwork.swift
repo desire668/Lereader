@@ -128,6 +128,12 @@ final class BookSourceNetwork {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
         + "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
+    /// 部分站点按 UA 返回两套 DOM，而书源规则只匹配桌面版。
+    /// 仅在书源未显式配置 UA 且目录或正文规则未命中时作为一次有界回退。
+    static let desktopFallbackUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        + "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
     init(cookieStore: BookSourceCookieStore = .shared) {
         self.cookieStore = cookieStore
         let config = URLSessionConfiguration.default
