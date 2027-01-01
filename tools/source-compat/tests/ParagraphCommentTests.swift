@@ -914,6 +914,12 @@ extension UnitTests {
                                                         chapterTitle: "第3章 梅丽莎",
                                                         chapterIndex: 2)
         check("阿拉伯数字章节号可匹配中文序号", "\(numbered?.chapterID ?? "")", "402761081")
+        let volumePrefixed = QidianChapterTitleMatcher.select(from: catalog,
+                                                              chapterTitle: "【第一卷】第1章 绯红",
+                                                              chapterIndex: 0)
+        check("书源卷前缀章节标题可匹配起点目录",
+              "\(volumePrefixed?.chapterID ?? "")",
+              "402733549")
 
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("qidian-mapping-\(UUID().uuidString)", isDirectory: true)

@@ -137,7 +137,12 @@ enum QidianChapterTitleMatcher {
             of: #"[（(][^）)]*[）)]"#,
             with: "",
             options: [.regularExpression])
+        // 部分书源（如书旗）会在章节名开头带上「【第一卷】」这样的卷标记，
+        // 起点目录里没有该前缀，需要先剥离再解析章节号与标题。
         let normalized = ParagraphCommentMatcher.normalize(withoutNotes)
+            .replacingOccurrences(of: #"^\[[^\]]*\]"#,
+                                  with: "",
+                                  options: [.regularExpression])
         guard let regex = try? NSRegularExpression(
             pattern: #"^第([0-9零〇一二两三四五六七八九十百千万]+)[章节回卷](.*)$"#) else {
             return ParsedTitle(number: nil, bodyKey: normalized, fullKey: normalized)
